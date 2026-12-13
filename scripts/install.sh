@@ -8,7 +8,23 @@ EXT_DIR="${EXT_DIR:-$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claud
 CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-focus}"
 SETTINGS_FILE="${SETTINGS_FILE:-$HOME/.claude/settings.json}"
 
+# A release tarball ships a prebuilt binary at bin/claude-focus; a source
+# checkout doesn't, and builds one with cargo.
+PREBUILT_BIN="$PROJECT_DIR/bin/claude-focus"
+PREBUILT=0
+[ -f "$PREBUILT_BIN" ] && PREBUILT=1
+
 do_build() {
+    if [ "$PREBUILT" -eq 1 ]; then
+        echo "==> Using prebuilt binary ($PREBUILT_BIN)..."
+        # Catch a tarball for the wrong CPU before it replaces a working binary.
+        if ! "$PREBUILT_BIN" --version >/dev/null 2>&1; then
+            echo "    ERROR: the prebuilt binary doesn't run on this machine ($(uname -m))." >&2
+            echo "    Download the tarball for your architecture, or build from source." >&2
+            exit 1
+        fi
+        return
+    fi
     echo "==> Building claude-focus..."
     ( cd "$PROJECT_DIR" && cargo build --release )
 }
@@ -16,8 +32,13 @@ do_build() {
 do_bin() {
     echo "==> Installing binary to $BIN_DIR..."
     mkdir -p "$BIN_DIR"
-    cp "$PROJECT_DIR/target/release/claude-focus" "$BIN_DIR/claude-focus"
-    chmod +x "$BIN_DIR/claude-focus"
+    local src="$PROJECT_DIR/target/release/claude-focus"
+    [ "$PREBUILT" -eq 1 ] && src="$PREBUILT_BIN"
+    # Copy then rename, so a Claude Code hook firing mid-update never runs a
+    # half-written binary.
+    cp "$src" "$BIN_DIR/.claude-focus.new"
+    chmod +x "$BIN_DIR/.claude-focus.new"
+    mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
 
 # Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
@@ -186,8 +207,9 @@ do_enable() {
 preflight() {
     echo "==> Checking dependencies..."
     local missing_hard=0 dep pkg
-    if ! command -v cargo &>/dev/null; then
+    if [ "$PREBUILT" -eq 0 ] && ! command -v cargo &>/dev/null; then
         echo "    [FAIL] cargo not found — install Rust: https://rustup.rs" >&2
+        echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
     for dep in notify-send gdbus pw-play; do
@@ -227,6 +249,7 @@ Usage: install.sh [--bin] [--ext]
 
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
+               (from a release tarball: installs its prebuilt binary, no build)
   --ext        Reinstall the GNOME extension only (relogin notice if it changed)
   -h, --help   Show this help
 

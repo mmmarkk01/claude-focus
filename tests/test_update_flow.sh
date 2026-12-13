@@ -255,6 +255,62 @@ assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome
 assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
 rm -rf "$SB"
 
+echo "== release tarball: package-release.sh + install without cargo =="
+RB="$(mktemp -d)"
+cat > "$RB/fake-bin" <<'BIN'
+#!/usr/bin/env bash
+case "$1" in
+  --version) echo "claude-focus fake" ;;
+  doctor) echo "claude-focus doctor (stub) — DOCTOR RAN" ;;
+esac
+exit 0
+BIN
+chmod +x "$RB/fake-bin"
+OUT="$(bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" x86_64 "$RB/dist" 2>&1)"; RC=$?
+TARBALL="$RB/dist/claude-focus-x86_64-linux.tar.gz"
+assert_eq      "package-release exits 0"        "$RC" "0"
+assert_present "tarball has the stable name"    "$TARBALL"
+LIST="$(tar tzf "$TARBALL")"
+for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION; do
+  assert_contains "tarball contains $f" "$LIST" "claude-focus/$f"
+done
+mkdir -p "$RB/x" && tar -C "$RB/x" -xzf "$TARBALL"
+CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n1)"
+assert_eq "VERSION matches Cargo.toml" "$(cat "$RB/x/claude-focus/VERSION")" "$CARGO_VERSION"
+OUT="$(bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" sparc "$RB/dist" 2>&1)"; RC=$?
+assert_eq "unknown arch rejected" "$RC" "1"
+
+# Install from the unpacked tarball with no cargo anywhere on PATH.
+RCLEAN="$RB/cleanbin"; mkdir -p "$RCLEAN"
+for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+  p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$RCLEAN/$t"
+done
+RH="$RB/home"; mkdir -p "$RH"
+rel_install() {
+  OUT="$(env -u XDG_CONFIG_HOME HOME="$RH" PATH="$RCLEAN" bash "$RB/x/claude-focus/install.sh" "$@" </dev/null 2>&1)"; RC=$?
+}
+rel_install
+assert_eq       "release install exits 0 without cargo" "$RC" "0"
+assert_contains "release install uses prebuilt"         "$OUT" "Using prebuilt binary"
+assert_not_contains "release install never builds"      "$OUT" "Building claude-focus"
+assert_eq       "installed binary is the prebuilt one"  "$(cmp -s "$RB/fake-bin" "$RH/.local/bin/claude-focus" && echo same)" "same"
+assert_present  "release install adds the extension"    "$RH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/prefs.js"
+assert_contains "release install runs doctor"           "$OUT" "DOCTOR RAN"
+assert_eq "no temp binary left behind" "$(find "$RH/.local/bin" -name '.claude-focus.new' | wc -l | tr -d ' ')" "0"
+
+# Updating = running the next tarball's installer with --bin --ext.
+rel_install --bin --ext
+assert_eq       "update from tarball exits 0"           "$RC" "0"
+assert_contains "same tarball: nothing to reload"       "$OUT" "nothing to reload"
+
+# A tarball for the wrong CPU must not replace a working binary.
+printf '#!/usr/bin/env bash\nexit 126\n' > "$RB/x/claude-focus/bin/claude-focus"
+rel_install --bin
+assert_eq       "wrong-arch binary aborts"              "$RC" "1"
+assert_contains "wrong-arch explains"                   "$OUT" "doesn't run on this machine"
+assert_eq       "working binary left in place"          "$(cmp -s "$RB/fake-bin" "$RH/.local/bin/claude-focus" && echo same)" "same"
+rm -rf "$RB"
+
 echo "== Makefile: targets map to the right commands =="
 cd "$REPO" || exit
 assert_contains "bin -> install.sh --bin"        "$(make -n bin 2>&1)"       "scripts/install.sh --bin"

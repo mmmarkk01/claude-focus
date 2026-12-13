@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, staging]
   pull_request:
+  # The release workflow runs these same checks before building assets.
+  workflow_call:
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR.
 concurrency:

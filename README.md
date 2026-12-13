@@ -126,28 +126,49 @@ If it encounters a **tmux server** in the process tree, it queries `tmux list-cl
 ## Requirements
 
 - **Linux** with GNOME desktop (tested on GNOME Shell 46, Ubuntu 24.04)
-- **Rust toolchain** (for building)
+- **Rust toolchain**, only when installing from source (release tarballs are prebuilt)
 - **notify-send** (usually pre-installed on GNOME)
 - **pw-play** (PipeWire) for sound alerts
 - **Claude Code** with hooks support
 
 ## Installation
 
-### Quick Install
+### Prebuilt release (no Rust needed)
+
+Pick your architecture (`uname -m` prints `x86_64` or `aarch64`), then download, verify and install:
 
 ```bash
-git clone <repo-url> ~/git_repos/claude-focus
-cd ~/git_repos/claude-focus
-./scripts/install.sh
+ARCH=$(uname -m)
+curl -fsSLO https://github.com/mmmarkk01/claude-focus/releases/latest/download/claude-focus-$ARCH-linux.tar.gz
+curl -fsSLO https://github.com/mmmarkk01/claude-focus/releases/latest/download/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+tar xzf claude-focus-$ARCH-linux.tar.gz
+./claude-focus/install.sh
 ```
 
-The install script will:
+The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `gdbus`, `pw-play`) still come from your system.
 
-1. Build the Rust binary (`cargo build --release`)
+**Updating:** download the new tarball the same way, then run `./claude-focus/install.sh --bin --ext`. Your config and Claude Code settings are left as they are, and you're only asked to log out if the GNOME extension changed.
+
+**Uninstalling:** `./claude-focus/uninstall.sh` (from any release's tarball).
+
+### From source
+
+```bash
+git clone https://github.com/mmmarkk01/claude-focus ~/git_repos/claude-focus
+cd ~/git_repos/claude-focus
+./scripts/install.sh      # or: make install
+```
+
+Update with `git pull && make update` (see [Updating & Development](#updating--development)).
+
+### What the installer does
+
+1. Build the Rust binary (`cargo build --release`), or use the prebuilt one in a release tarball
 2. Copy it to `~/.local/bin/claude-focus`
 3. Install the GNOME Shell extension to `~/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/`
 4. Create the default config at `~/.config/claude-focus/config.toml` (skips if it already exists)
-5. Merge the Notification hook into `~/.claude/settings.json` (safe merge, won't overwrite existing settings)
+5. Merge the Notification and SessionStart hooks into `~/.claude/settings.json` (safe merge, won't overwrite existing settings)
 6. Enable the GNOME Shell extension
 
 ### Post-Install
@@ -203,6 +224,25 @@ claude-focus carries **two independent version numbers on purpose** — they use
 CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
 The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
+
+## Releasing
+
+Maintainers: a release is cut by pushing a tag, and GitHub Actions does the rest.
+
+1. Bump `version` in `Cargo.toml` (semver) and commit it on the branch you release from.
+2. Tag that commit and push the tag:
+   ```bash
+   git tag v0.2.0 && git push origin v0.2.0
+   ```
+3. `.github/workflows/release.yml` then:
+   - checks that the tag matches `Cargo.toml`
+   - runs the full CI suite
+   - builds static x86_64 and aarch64 binaries
+   - packages them with `scripts/package-release.sh`
+   - test-installs each tarball with no Rust present
+   - publishes a GitHub Release with the tarballs, `SHA256SUMS` and auto-generated notes
+
+The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) work — keep them stable.
 
 ## Using It Globally with Claude Code
 
@@ -413,7 +453,9 @@ claude-focus/
 ├── scripts/
 │   ├── install.sh              # Build + install everything
 │   ├── uninstall.sh            # Remove everything
+│   ├── package-release.sh      # Build a release tarball around a compiled binary
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
 └── .github/workflows/
-    └── ci.yml                  # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
+    ├── ci.yml                  # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
+    └── release.yml             # on a v* tag: CI, static builds, tarballs, GitHub Release
 ```
