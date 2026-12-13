@@ -120,3 +120,33 @@ fn set_keeps_a_symlinked_config_a_symlink() {
         .contains("enabled = false"));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn dangling_symlink_gets_its_target_created() {
+    let home = temp_home("dangling");
+    let real = home.join("dotfiles/claude-focus.toml"); // doesn't exist yet
+    std::fs::create_dir_all(config_file(&home).parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, config_file(&home)).unwrap();
+
+    assert!(run(&home, &["off"]).status.success());
+    let meta = std::fs::symlink_metadata(config_file(&home)).unwrap();
+    assert!(meta.file_type().is_symlink(), "link was replaced by a file");
+    assert!(std::fs::read_to_string(&real)
+        .unwrap()
+        .contains("enabled = false"));
+    // The UI is told to watch the target too.
+    let v = json(&home);
+    assert_eq!(v["watch_paths"].as_array().unwrap().len(), 2);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn unreadable_config_is_an_error_not_missing() {
+    let home = temp_home("latin1");
+    std::fs::create_dir_all(config_file(&home).parent().unwrap()).unwrap();
+    std::fs::write(config_file(&home), b"# caf\xe9\nenabled = false\n").unwrap();
+    let v = json(&home);
+    assert_eq!(v["exists"], true);
+    assert!(v["error"].is_string());
+    let _ = std::fs::remove_dir_all(&home);
+}

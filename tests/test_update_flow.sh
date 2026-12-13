@@ -126,11 +126,13 @@ rm -rf "$SB"
 
 echo "== check-extension-version.sh: any extension/ file counts =="
 VB="$(mktemp -d)"
-(
+if ! (
   cd "$VB" && git init -q && git config user.email t@t && git config user.name t
   mkdir extension && cp "$REPO"/extension/* extension/
-  git add -A && git commit -qm base
-) >/dev/null 2>&1
+  git add -A && git -c commit.gpgsign=false commit -qm base
+); then
+  bad "check-extension-version setup: scratch git commit failed"
+fi
 echo "// x" >> "$VB/extension/prefs.js"
 VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
 assert_eq       "prefs.js change without bump fails" "$VRC" "1"
@@ -227,13 +229,28 @@ echo "== uninstall.sh: removes both hooks, keeps other hooks =="
 make_sandbox
 UH="$SB/home"; mkdir -p "$UH/.claude"
 printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}' > "$UH/.claude/settings.json"
-OUT="$(HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
+OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
 assert_contains "sandbox install registered SessionStart" "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
-OUT="$(HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+# Simulate: another tool's hook sharing an entry with ours, and precise
+# window matching having been accepted at install time.
+python3 - "$UH/.claude/settings.json" "$UH/.local/bin/claude-focus" <<'PY'
+import json, sys
+p, cmd = sys.argv[1], sys.argv[2]
+s = json.load(open(p))
+s["hooks"]["Notification"] = [{"matcher": "*", "hooks": [
+    {"type": "command", "command": cmd},
+    {"type": "command", "command": "shared-entry-tool"}]}]
+s.setdefault("env", {})["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
+json.dump(s, open(p, "w"))
+PY
+OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
 assert_eq           "uninstall exits 0"                  "$RC" "0"
 assert_contains     "uninstall reports both hooks"       "$OUT" "Notification and SessionStart"
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
 assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
+assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/settings.json")" "shared-entry-tool"
+assert_not_contains "terminal-title override removed"    "$(cat "$UH/.claude/settings.json")" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+assert_contains     "uninstall says title is back"       "$OUT" "terminal title is back"
 assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
 assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
 rm -rf "$SB"

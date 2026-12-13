@@ -33,6 +33,7 @@ class PrefsUi {
         this._unwatch = null;
         this._watchedPath = null;
         this._timeoutDebounce = 0;
+        this._pendingTimeoutMs = null;
         this._doctorRows = [];
 
         window.set_default_size(640, 860);
@@ -47,8 +48,24 @@ class PrefsUi {
     destroy() {
         this._unwatch?.();
         this._unwatch = null;
+        // Closing right after a timeout change must still save it.
+        this._flushTimeout(false);
+    }
+
+    // Write the debounced timeout now. `reload` = whether to refresh the UI
+    // afterwards (not when the window is closing).
+    _flushTimeout(reload = true) {
         if (this._timeoutDebounce)
             GLib.source_remove(this._timeoutDebounce);
+        this._timeoutDebounce = 0;
+        const ms = this._pendingTimeoutMs;
+        this._pendingTimeoutMs = null;
+        if (ms === null)
+            return;
+        if (reload)
+            this._set('notification_timeout_ms', ms);
+        else
+            Cli.setValue('notification_timeout_ms', ms);
     }
 
     // ---- General page -------------------------------------------------------
@@ -110,11 +127,14 @@ class PrefsUi {
             if (this._loading)
                 return;
             // Debounce: clicking +/- quickly shouldn't spawn a write per click.
+            // Remember the value now: a reload during the wait must not
+            // replace what the user picked.
+            this._pendingTimeoutMs = Math.round(this._timeoutRow.value * 1000);
             if (this._timeoutDebounce)
                 GLib.source_remove(this._timeoutDebounce);
             this._timeoutDebounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
                 this._timeoutDebounce = 0;
-                this._set('notification_timeout_ms', Math.round(this._timeoutRow.value * 1000));
+                this._flushTimeout();
                 return GLib.SOURCE_REMOVE;
             });
         });
@@ -253,17 +273,25 @@ class PrefsUi {
         this._state = state;
         const ok = state.status === 'ok';
 
-        this._problemGroup.visible = !ok || Boolean(state.error);
+        const warnings = ok ? state.warnings ?? [] : [];
+        this._problemGroup.visible = !ok || Boolean(state.error) || warnings.length > 0;
         if (state.status === 'missing') {
             this._problemRow.title = 'claude-focus is not installed';
             this._problemRow.subtitle = 'The binary was not found in ~/.local/bin or on PATH. Run make install (or scripts/install.sh) from the claude-focus repo.';
         } else if (state.status === 'outdated') {
             this._problemRow.title = 'claude-focus needs updating';
             this._problemRow.subtitle = 'The installed binary is older than this settings window. Run make update from the claude-focus repo.';
+        } else if (state.status === 'ui-outdated') {
+            this._problemRow.title = 'This settings window is out of date';
+            this._problemRow.subtitle = 'The installed claude-focus is newer than this window. Run make update (or the new release\'s install.sh), then reopen this window; log out and back in to update the Quick Settings tile.';
         } else if (state.error) {
             this._problemRow.title = 'The config file has an error';
             this._problemRow.subtitle = GLib.markup_escape_text(
                 `${state.error}\nDefaults are in use. Fix the file by hand, then reopen this window.`, -1);
+        } else if (warnings.length) {
+            // Not fatal: the setting is ignored, and changing it here fixes it.
+            this._problemRow.title = 'A setting in the config file is ignored';
+            this._problemRow.subtitle = GLib.markup_escape_text(warnings.join('\n'), -1);
         }
 
         for (const w of [this._mainGroup, ...this._settingsGroups, this._fileGroup])
@@ -285,12 +313,16 @@ class PrefsUi {
             this._modeRow.selected = Math.max(0, Cli.MODES.findIndex(([m]) => m === c.mode));
             for (const [id, check] of this._typeChecks)
                 check.active = c.notify_types.includes(id);
-            this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
+            // Don't overwrite a change that's still waiting to be saved.
+            if (this._pendingTimeoutMs === null)
+                this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
             this._soundRow.active = c.play_sound;
             this._soundFileRow.subtitle = GLib.markup_escape_text(c.sound_file ?? '(none)', -1);
             this._soundFileRow.sensitive = c.play_sound;
 
-            const [from, to] = (c.quiet_hours ?? '22:00-08:00').split('-');
+            // `config get --json` only reports well-formed windows, but parse
+            // defensively: assigning undefined to .text throws.
+            const [from = '22:00', to = '08:00'] = (c.quiet_hours ?? '22:00-08:00').split('-');
             this._quietRow.enable_expansion = Boolean(c.quiet_hours);
             this._quietRow.expanded = Boolean(c.quiet_hours);
             this._quietFrom.text = from;
@@ -304,10 +336,11 @@ class PrefsUi {
         }
 
         // Pick up changes from the Quick Settings toggle or the terminal.
-        if (state.path !== this._watchedPath) {
+        const paths = Cli.watchPathsOf(state).join('\n');
+        if (paths !== this._watchedPath) {
             this._unwatch?.();
-            this._watchedPath = state.path;
-            this._unwatch = Cli.watchConfig(state.path, () => this.reload());
+            this._watchedPath = paths;
+            this._unwatch = Cli.watchConfig(paths.split('\n'), () => this.reload());
         }
     }
 

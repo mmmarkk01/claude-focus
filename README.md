@@ -202,7 +202,7 @@ claude-focus carries **two independent version numbers on purpose** — they use
 
 CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
-The settings UI and the binary are separate pieces that can briefly disagree (e.g. you ran `make bin` but haven't logged out). `claude-focus config get --json` reports an `api` number; the UI checks it and shows "Update needed" rather than misbehaving if the binary is older than it expects. Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
+The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
 
 ## Using It Globally with Claude Code
 
@@ -351,7 +351,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, and hook from Claude Code settings. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, and both hooks (Notification and SessionStart) from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 

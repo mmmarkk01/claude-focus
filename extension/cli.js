@@ -56,7 +56,10 @@ export async function run(args, cancellable = null) {
 }
 
 // Current settings, or why they can't be shown.
-// status: 'ok' | 'missing' (no binary) | 'outdated' (binary too old)
+// status: 'ok' | 'missing' (no binary) | 'outdated' (binary older than this
+// UI) | 'ui-outdated' (binary newer than this UI: the extension needs
+// reinstalling/reloading). An `api` bump means an incompatible change in
+// either direction, so only an exact match is safe to drive.
 export async function loadState(cancellable = null) {
     const r = await run(['config', 'get', '--json'], cancellable);
     if (r.missing)
@@ -69,6 +72,8 @@ export async function loadState(cancellable = null) {
     }
     if (!r.ok || !data || !(data.api >= REQUIRED_API))
         return {status: 'outdated'};
+    if (data.api !== REQUIRED_API)
+        return {status: 'ui-outdated'};
     return {status: 'ok', ...data};
 }
 
@@ -90,14 +95,19 @@ export function modeLabel(id) {
     return (MODES.find(([m]) => m === id) ?? MODES[0])[1];
 }
 
-// Call `callback` (debounced) whenever the config file changes, including
+// The files to watch for a loaded state: the config path and, when it's a
+// symlink, the file it points at (`config set` replaces the target, which
+// lives in another directory, so watching the link alone misses it).
+export function watchPathsOf(state) {
+    return state.watch_paths ?? [state.path];
+}
+
+// Call `callback` (debounced) whenever any of `paths` changes, including
 // `claude-focus on/off` from a terminal and the atomic rename `config set`
 // does. Returns a function that stops watching.
-export function watchConfig(path, callback) {
-    const monitor = Gio.File.new_for_path(path)
-        .monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+export function watchConfig(paths, callback) {
     let timeoutId = 0;
-    const id = monitor.connect('changed', () => {
+    const onChange = () => {
         if (timeoutId)
             GLib.source_remove(timeoutId);
         timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
@@ -105,11 +115,18 @@ export function watchConfig(path, callback) {
             callback();
             return GLib.SOURCE_REMOVE;
         });
+    };
+    const monitors = paths.map(path => {
+        const monitor = Gio.File.new_for_path(path)
+            .monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+        return [monitor, monitor.connect('changed', onChange)];
     });
     return () => {
         if (timeoutId)
             GLib.source_remove(timeoutId);
-        monitor.disconnect(id);
-        monitor.cancel();
+        for (const [monitor, id] of monitors) {
+            monitor.disconnect(id);
+            monitor.cancel();
+        }
     };
 }

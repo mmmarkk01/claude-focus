@@ -77,15 +77,14 @@ pub fn usage() -> String {
 pub fn run(cmd: ConfigCmd) -> Result<(), String> {
     let path = config::public_config_path();
     match cmd {
-        ConfigCmd::Get { json: true } => {
-            let read = std::fs::read_to_string(&path).ok();
-            let v = get_json(&path, read.as_deref());
-            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-            Ok(())
-        }
-        ConfigCmd::Get { json: false } => {
-            let read = std::fs::read_to_string(&path).ok();
-            print_human(&path, read.as_deref());
+        ConfigCmd::Get { json } => {
+            let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
+            let v = get_json(&path, &target, &read_config(&target));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+            } else {
+                print_human(&v);
+            }
             Ok(())
         }
         ConfigCmd::Path => {
@@ -115,35 +114,72 @@ pub fn set_enabled(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Read the config: Ok(None) only when it doesn't exist. Any other failure
+/// (permissions, a directory, invalid UTF-8) is an error the UI must show,
+/// not "not created yet".
+pub fn read_config(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(c) => Ok(Some(c)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("can't read {}: {e}", path.display())),
+    }
+}
+
 /// The JSON the UI reads. `config` is always present (defaults when the file
 /// is missing or broken) so the UI can render; `error` says why it may be
-/// showing defaults.
-pub fn get_json(path: &Path, contents: Option<&str>) -> serde_json::Value {
-    let (cfg, error): (Config, Option<String>) = match contents {
-        None => (Config::default(), None),
-        Some(c) => match toml::from_str(c) {
+/// showing defaults (writes will fail until it's fixed by hand); `warnings`
+/// lists values the hook ignores but that a `set` can fix. `watch_paths` are
+/// the files to watch for changes (the link and its target, if symlinked).
+pub fn get_json(
+    path: &Path,
+    target: &Path,
+    read: &Result<Option<String>, String>,
+) -> serde_json::Value {
+    let mut warnings: Vec<String> = Vec::new();
+    let (mut cfg, error): (Config, Option<String>) = match read {
+        Ok(None) => (Config::default(), None),
+        Err(e) => (Config::default(), Some(e.clone())),
+        Ok(Some(c)) => match toml::from_str(c) {
             Ok(cfg) => (cfg, None),
             Err(e) => (Config::default(), Some(e.to_string())),
         },
     };
+    // The hook treats a malformed window as "never quiet"; report what it
+    // actually does rather than echoing the bad string back.
+    if let Some(q) = cfg.quiet_hours.as_deref() {
+        if !crate::notify::valid_quiet_hours(q) {
+            warnings.push(format!(
+                "quiet_hours {q:?} isn't \"HH:MM-HH:MM\", so it is ignored"
+            ));
+            cfg.quiet_hours = None;
+        }
+    }
+    let mut watch = vec![path.display().to_string()];
+    if target != path {
+        watch.push(target.display().to_string());
+    }
     serde_json::json!({
         "api": API_VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "path": path.display().to_string(),
-        "exists": contents.is_some(),
+        "watch_paths": watch,
+        "exists": !matches!(read, Ok(None)),
         "error": error,
+        "warnings": warnings,
         "config": cfg,
     })
 }
 
-fn print_human(path: &Path, contents: Option<&str>) {
-    let v = get_json(path, contents);
-    println!("# {}", path.display());
+fn print_human(v: &serde_json::Value) {
+    println!("# {}", v["path"].as_str().unwrap_or_default());
     if !v["exists"].as_bool().unwrap_or(false) {
         println!("# (file not created yet — showing defaults)");
     }
     if let Some(e) = v["error"].as_str() {
         println!("# invalid config, showing defaults: {e}");
+    }
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        println!("# warning: {}", w.as_str().unwrap_or_default());
     }
     for key in KEYS {
         match &v["config"][key] {
@@ -157,16 +193,34 @@ fn print_human(path: &Path, contents: Option<&str>) {
 /// commented template.
 fn update(path: &Path, f: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     // A symlinked config (dotfile managers) must stay a symlink: write to the
-    // file it points at, not over the link.
-    let resolved = std::fs::canonicalize(path).ok();
-    let path = resolved.as_deref().unwrap_or(path);
-    let current = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
-        Err(e) => return Err(format!("can't read {}: {e}", path.display())),
-    };
+    // file it points at, not over the link — even if that file doesn't exist yet.
+    let target = resolve_symlinks(path)?;
+    let path = target.as_path();
+    let current = read_config(path)?.unwrap_or_else(|| TEMPLATE.to_string());
     let next = f(&current)?;
     write_atomic(path, &next).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// Follow a chain of symlinks without requiring the final target to exist
+/// (unlike `canonicalize`), so a dangling dotfiles link gets its target
+/// created instead of being replaced by a regular file.
+pub fn resolve_symlinks(path: &Path) -> Result<std::path::PathBuf, String> {
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let t = std::fs::read_link(&p)
+                    .map_err(|e| format!("can't read symlink {}: {e}", p.display()))?;
+                p = if t.is_absolute() {
+                    t
+                } else {
+                    p.parent().unwrap_or_else(|| Path::new("/")).join(t)
+                };
+            }
+            _ => return Ok(p),
+        }
+    }
+    Err(format!("too many levels of symlinks at {}", path.display()))
 }
 
 /// Pure: return `contents` with `key` set from the user-supplied `value`.
@@ -240,7 +294,39 @@ pub fn apply_unset(contents: &str, key: &str) -> Result<String, String> {
         return Err(unknown_key(key));
     }
     let mut doc = parse_doc(contents)?;
+    // Comments above a key live in that key's decor and would vanish with it;
+    // hand them to the next key (or the end of the file) instead.
+    let keys: Vec<String> = doc.as_table().iter().map(|(k, _)| k.to_string()).collect();
+    let Some(pos) = keys.iter().position(|k| k == key) else {
+        return finish(doc); // already unset
+    };
+    let prefix = doc
+        .as_table()
+        .key(key)
+        .and_then(|k| k.leaf_decor().prefix())
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .to_string();
     doc.remove(key);
+    if !prefix.trim().is_empty() {
+        match keys.get(pos + 1) {
+            Some(next) => {
+                if let Some(mut k) = doc.as_table_mut().key_mut(next) {
+                    let old = k
+                        .leaf_decor()
+                        .prefix()
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    k.leaf_decor_mut().set_prefix(format!("{prefix}{old}"));
+                }
+            }
+            None => {
+                let old = doc.trailing().as_str().unwrap_or("").to_string();
+                doc.set_trailing(format!("{prefix}{old}"));
+            }
+        }
+    }
     finish(doc)
 }
 
@@ -416,6 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn unset_keeps_the_comments_above_the_key() {
+        let out = apply_unset(TEMPLATE, "enabled").unwrap();
+        assert!(out.contains("# Master switch."));
+        assert!(!out.contains("enabled ="));
+        let out = apply_unset(TEMPLATE, "mode").unwrap();
+        assert!(out.contains("# Mode: \"both\""));
+        // Last key: its comments move to the end of the file.
+        let text = "mode = \"both\"\n# my notes\n# sound_file = \"/x.oga\"\nquiet_hours = \"22:00-08:00\"\n";
+        let out = apply_unset(text, "quiet_hours").unwrap();
+        assert!(out.contains("# my notes\n# sound_file = \"/x.oga\"\n"));
+        assert!(!out.contains("quiet_hours ="));
+        // Unsetting a key that isn't there changes nothing.
+        assert_eq!(
+            apply_unset("mode = \"both\"\n", "quiet_hours").unwrap(),
+            "mode = \"both\"\n"
+        );
+    }
+
+    #[test]
     fn unknown_key_rejected() {
         assert!(apply_set("", "colour", "red").is_err());
         assert!(apply_unset("", "colour").is_err());
@@ -437,7 +542,12 @@ mod tests {
     #[test]
     fn json_shape() {
         let p = Path::new("/x/config.toml");
-        let v = get_json(p, Some("enabled = false\nquiet_hours = \"22:00-08:00\"\n"));
+        let ok = |c: &str| Ok(Some(c.to_string()));
+        let v = get_json(
+            p,
+            p,
+            &ok("enabled = false\nquiet_hours = \"22:00-08:00\"\n"),
+        );
         assert_eq!(v["api"], API_VERSION);
         assert_eq!(v["exists"], true);
         assert!(v["error"].is_null());
@@ -445,13 +555,33 @@ mod tests {
         assert_eq!(v["config"]["mode"], "both");
         assert_eq!(v["config"]["quiet_hours"], "22:00-08:00");
 
-        let missing = get_json(p, None);
+        assert_eq!(v["watch_paths"], serde_json::json!(["/x/config.toml"]));
+        assert_eq!(v["warnings"], serde_json::json!([]));
+
+        let missing = get_json(p, p, &Ok(None));
         assert_eq!(missing["exists"], false);
         assert_eq!(missing["config"]["enabled"], true);
         assert!(missing["config"]["quiet_hours"].is_null());
 
-        let broken = get_json(p, Some("[ nope"));
+        let broken = get_json(p, p, &ok("[ nope"));
         assert!(broken["error"].is_string());
+
+        // Unreadable is an error, not "not created yet".
+        let unreadable = get_json(p, p, &Err("can't read: invalid UTF-8".into()));
+        assert_eq!(unreadable["exists"], true);
+        assert!(unreadable["error"].is_string());
+
+        // A malformed window is reported as ignored, matching the hook.
+        let bad_quiet = get_json(p, p, &ok("quiet_hours = \"22:00–08:00\"\n"));
+        assert!(bad_quiet["config"]["quiet_hours"].is_null());
+        assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
+        assert!(bad_quiet["error"].is_null());
+
+        let linked = get_json(p, Path::new("/dots/cf.toml"), &Ok(None));
+        assert_eq!(
+            linked["watch_paths"],
+            serde_json::json!(["/x/config.toml", "/dots/cf.toml"])
+        );
     }
 
     #[test]

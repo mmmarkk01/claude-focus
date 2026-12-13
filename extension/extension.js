@@ -86,6 +86,8 @@ class FocusToggle extends QuickMenuToggle {
             this.subtitle = 'Not installed';
         else if (state.status === 'outdated')
             this.subtitle = 'Update needed';
+        else if (state.status === 'ui-outdated')
+            this.subtitle = 'Log out to finish update';
         else if (state.error)
             this.subtitle = 'Config error';
         else
@@ -199,10 +201,11 @@ export default class FocusByPidExtension extends Extension {
             return; // disabled while we were waiting
         this._state = state;
         this._indicator.sync(state);
-        if (state.status === 'ok' && state.path !== this._watchedPath) {
+        const paths = state.status === 'ok' ? Cli.watchPathsOf(state).join('\n') : null;
+        if (paths && paths !== this._watchedPath) {
             this._unwatch?.();
-            this._watchedPath = state.path;
-            this._unwatch = Cli.watchConfig(state.path, () => this.refresh());
+            this._watchedPath = paths;
+            this._unwatch = Cli.watchConfig(paths.split('\n'), () => this.refresh());
         }
     }
 
