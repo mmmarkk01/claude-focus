@@ -1,3 +1,7 @@
+# Master switch. false = do nothing on notifications (hook stays installed).
+# Toggle from the GNOME Quick Settings menu or `claude-focus on` / `off`.
+enabled = true
+
 # Mode: "both", "focus-only", "notify-only"
 mode = "both"
 

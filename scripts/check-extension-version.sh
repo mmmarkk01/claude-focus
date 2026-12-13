@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Enforce the metadata.json version-bump rule documented in README "Versioning":
-# if extension/extension.js changed versus the given base ref, the integer
-# `version` in extension/metadata.json must have been incremented.
+# if anything under extension/ (extension.js, prefs.js, cli.js, the icon…)
+# changed versus the given base ref, the integer `version` in
+# extension/metadata.json must have been incremented.
 #
 # Usage: check-extension-version.sh <base-ref>
 #   <base-ref>  a git ref to diff against (e.g. origin/staging, or FETCH_HEAD in CI)
@@ -12,7 +13,7 @@
 set -euo pipefail
 
 BASE="${1:-}"
-EXT_JS="extension/extension.js"
+EXT_DIR="extension"
 META="extension/metadata.json"
 
 if [ -z "$BASE" ]; then
@@ -25,9 +26,10 @@ if ! git rev-parse --verify --quiet "$BASE" >/dev/null; then
     exit 0
 fi
 
-# Nothing to enforce unless extension.js actually changed vs the base.
-if git diff --quiet "$BASE" -- "$EXT_JS"; then
-    echo "check-extension-version: $EXT_JS unchanged vs $BASE — nothing to enforce."
+# Nothing to enforce unless an extension file (other than metadata.json
+# itself) actually changed vs the base.
+if git diff --quiet "$BASE" -- "$EXT_DIR" ":(exclude)$EXT_DIR/metadata.json"; then
+    echo "check-extension-version: $EXT_DIR/ unchanged vs $BASE — nothing to enforce."
     exit 0
 fi
 
@@ -60,11 +62,11 @@ if [ -z "$head_v" ]; then
 fi
 
 if [ "$head_v" -gt "$base_v" ]; then
-    echo "check-extension-version: OK — $EXT_JS changed and $META version bumped $base_v → $head_v."
+    echo "check-extension-version: OK — $EXT_DIR/ changed and $META version bumped $base_v → $head_v."
     exit 0
 fi
 
 echo "check-extension-version: FAIL" >&2
-echo "  $EXT_JS changed vs $BASE but $META version did not increase ($base_v → $head_v)." >&2
+echo "  $EXT_DIR/ changed vs $BASE but $META version did not increase ($base_v → $head_v)." >&2
 echo "  Bump the integer \"version\" in $META (see README 'Versioning')." >&2
 exit 1

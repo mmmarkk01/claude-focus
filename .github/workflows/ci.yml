@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, staging]
   pull_request:
+  # The release workflow runs these same checks before building assets.
+  workflow_call:
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR.
 concurrency:
@@ -53,6 +55,12 @@ jobs:
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 
+      - name: Syntax-check the GNOME extension's JavaScript
+        run: |
+          for f in extension/*.js; do
+            node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
+          done
+
       - name: Install shellcheck
         run: |
           sudo apt-get update
@@ -75,5 +83,5 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: git fetch --no-tags origin "$BASE_REF"
 
-      - name: Enforce metadata.json bump when extension.js changes
+      - name: Enforce metadata.json bump when extension/ changes
         run: scripts/check-extension-version.sh FETCH_HEAD

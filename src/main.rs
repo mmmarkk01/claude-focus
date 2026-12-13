@@ -1,4 +1,5 @@
 mod config;
+mod config_cmd;
 mod dbus;
 mod doctor;
 mod focus;
@@ -28,6 +29,10 @@ fn main() {
     // Always exit 0 — never block Claude Code.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match parse_args(&args) {
+        // Config commands are driven by the UI, which needs a real exit code to
+        // tell success from failure. Only the hook path must always exit 0.
+        Command::Config(cmd) => exit_on_err(cmd.and_then(config_cmd::run)),
+        Command::Enable(on) => exit_on_err(config_cmd::set_enabled(on)),
         Command::Hook => run(),
         Command::Version => {
             println!("claude-focus {}", env!("CARGO_PKG_VERSION"));
@@ -45,9 +50,21 @@ fn main() {
     }
 }
 
+fn exit_on_err(r: Result<(), String>) -> ! {
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("claude-focus: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Command {
     Hook,
+    Config(Result<config_cmd::ConfigCmd, String>),
+    Enable(bool),
     Version,
     Test(Option<String>),
     Doctor,
@@ -62,6 +79,9 @@ fn parse_args(args: &[String]) -> Command {
         None | Some("hook") => Command::Hook,
         Some("--version") | Some("-V") => Command::Version,
         Some("doctor") => Command::Doctor,
+        Some("config") => Command::Config(config_cmd::parse(&args[1..])),
+        Some("on") => Command::Enable(true),
+        Some("off") => Command::Enable(false),
         Some("test") => Command::Test(args.get(1).cloned()),
         Some("--help") | Some("-h") => Command::Help,
         Some(_) => Command::Help,
@@ -75,23 +95,18 @@ fn print_help() {
          claude-focus            Run as a Claude Code Notification hook (reads JSON on stdin)\n  \
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
          claude-focus doctor     Check deps, config, extension, and hook registration\n  \
+         claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
+         claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-const ALL_TYPES: [&str; 4] = [
-    "permission_prompt",
-    "idle_prompt",
-    "elicitation_dialog",
-    "auth_success",
-];
-
 /// Build the (type, in_allowlist) list `test` will fire. Pure, for testing.
 fn test_plan(which: Option<&str>, notify_types: &[String]) -> Vec<(String, bool)> {
     let types: Vec<&str> = match which {
         Some(t) => vec![t],
-        None => ALL_TYPES.to_vec(),
+        None => config::ALL_TYPES.to_vec(),
     };
     types
         .into_iter()
@@ -109,6 +124,9 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    if !config.enabled {
+        println!("note: claude-focus is off — real notifications are ignored (`claude-focus on` to enable)");
+    }
     let plan = test_plan(which, &config.notify_types);
     for (ty, in_allowlist) in plan {
         let note = if in_allowlist {
@@ -149,6 +167,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = config::load_config();
+    if !config.enabled {
+        return Ok(());
+    }
 
     let notification_type = hook_input.notification_type.as_deref().unwrap_or("");
     let message = hook_input.message.as_deref().unwrap_or("");
@@ -282,6 +303,30 @@ mod tests {
         assert!(matches!(
             parse_args(&["doctor".to_string()]),
             Command::Doctor
+        ));
+    }
+
+    #[test]
+    fn on_off_parse() {
+        assert!(matches!(
+            parse_args(&["on".to_string()]),
+            Command::Enable(true)
+        ));
+        assert!(matches!(
+            parse_args(&["off".to_string()]),
+            Command::Enable(false)
+        ));
+    }
+
+    #[test]
+    fn config_parses() {
+        assert!(matches!(
+            parse_args(&["config".to_string(), "path".to_string()]),
+            Command::Config(Ok(config_cmd::ConfigCmd::Path))
+        ));
+        assert!(matches!(
+            parse_args(&["config".to_string(), "bogus".to_string()]),
+            Command::Config(Err(_))
         ));
     }
 

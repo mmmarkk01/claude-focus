@@ -8,7 +8,23 @@ EXT_DIR="${EXT_DIR:-$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claud
 CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-focus}"
 SETTINGS_FILE="${SETTINGS_FILE:-$HOME/.claude/settings.json}"
 
+# A release tarball ships a prebuilt binary at bin/claude-focus; a source
+# checkout doesn't, and builds one with cargo.
+PREBUILT_BIN="$PROJECT_DIR/bin/claude-focus"
+PREBUILT=0
+[ -f "$PREBUILT_BIN" ] && PREBUILT=1
+
 do_build() {
+    if [ "$PREBUILT" -eq 1 ]; then
+        echo "==> Using prebuilt binary ($PREBUILT_BIN)..."
+        # Catch a tarball for the wrong CPU before it replaces a working binary.
+        if ! "$PREBUILT_BIN" --version >/dev/null 2>&1; then
+            echo "    ERROR: the prebuilt binary doesn't run on this machine ($(uname -m))." >&2
+            echo "    Download the tarball for your architecture, or build from source." >&2
+            exit 1
+        fi
+        return
+    fi
     echo "==> Building claude-focus..."
     ( cd "$PROJECT_DIR" && cargo build --release )
 }
@@ -16,23 +32,41 @@ do_build() {
 do_bin() {
     echo "==> Installing binary to $BIN_DIR..."
     mkdir -p "$BIN_DIR"
-    cp "$PROJECT_DIR/target/release/claude-focus" "$BIN_DIR/claude-focus"
-    chmod +x "$BIN_DIR/claude-focus"
+    local src="$PROJECT_DIR/target/release/claude-focus"
+    [ "$PREBUILT" -eq 1 ] && src="$PREBUILT_BIN"
+    # Copy then rename, so a Claude Code hook firing mid-update never runs a
+    # half-written binary.
+    cp "$src" "$BIN_DIR/.claude-focus.new"
+    chmod +x "$BIN_DIR/.claude-focus.new"
+    mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
+
+# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
+SHELL_FILES=(metadata.json extension.js cli.js claude-focus-symbolic.svg)
+# Loaded by the separate preferences process: reopening the window is enough.
+PREFS_FILES=(prefs.js)
 
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local changed=0 f
-    for f in metadata.json extension.js; do
+    local shell_changed=0 prefs_changed=0 f
+    for f in "${SHELL_FILES[@]}"; do
         if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            changed=1
+            shell_changed=1
         fi
     done
-    cp "$PROJECT_DIR/extension/metadata.json" "$EXT_DIR/"
-    cp "$PROJECT_DIR/extension/extension.js" "$EXT_DIR/"
-    if [ "$changed" -eq 1 ]; then
+    for f in "${PREFS_FILES[@]}"; do
+        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            prefs_changed=1
+        fi
+    done
+    for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
+        cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
+    done
+    if [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
+    elif [ "$prefs_changed" -eq 1 ]; then
+        echo "    Settings window updated — reopen it to see the change (no log-out needed)."
     else
         echo "    Extension unchanged — nothing to reload."
     fi
@@ -173,20 +207,32 @@ do_enable() {
 preflight() {
     echo "==> Checking dependencies..."
     local missing_hard=0 dep pkg
-    if ! command -v cargo &>/dev/null; then
+    if [ "$PREBUILT" -eq 0 ] && ! command -v cargo &>/dev/null; then
         echo "    [FAIL] cargo not found — install Rust: https://rustup.rs" >&2
+        echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
-    for dep in notify-send gdbus pw-play; do
+    for dep in notify-send gdbus; do
         if ! command -v "$dep" &>/dev/null; then
             case "$dep" in
                 notify-send) pkg="libnotify-bin" ;;
                 gdbus)       pkg="libglib2.0-bin" ;;
-                pw-play)     pkg="pipewire-bin (or set play_sound=false)" ;;
             esac
             echo "    [warn] $dep not found — sudo apt install $pkg"
         fi
     done
+    # Sound works with any player the hook knows (SOUND_PLAYERS in
+    # src/notify.rs, same order); only warn when none is installed.
+    local player found_player=""
+    for player in pw-play paplay canberra-gtk-play ffplay; do
+        if command -v "$player" &>/dev/null; then
+            found_player="$player"
+            break
+        fi
+    done
+    if [ -z "$found_player" ]; then
+        echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
+    fi
     if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! printf '%s' "${XDG_CURRENT_DESKTOP:-}" | grep -qi gnome; then
         echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
     fi
@@ -214,6 +260,7 @@ Usage: install.sh [--bin] [--ext]
 
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
+               (from a release tarball: installs its prebuilt binary, no build)
   --ext        Reinstall the GNOME extension only (relogin notice if it changed)
   -h, --help   Show this help
 

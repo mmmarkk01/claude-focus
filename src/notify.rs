@@ -42,6 +42,16 @@ fn parse_hm(s: &str) -> Option<u32> {
     }
 }
 
+/// Whether `window` is a well-formed `"HH:MM-HH:MM"` quiet-hours value. Used
+/// by `config set` to reject a typo up front instead of silently storing a
+/// window `in_quiet_hours` would treat as "never quiet".
+pub(crate) fn valid_quiet_hours(window: &str) -> bool {
+    window
+        .split_once('-')
+        .map(|(a, b)| parse_hm(a).is_some() && parse_hm(b).is_some())
+        .unwrap_or(false)
+}
+
 /// True if `now_min` (minutes since midnight) is inside the quiet window
 /// `"HH:MM-HH:MM"`. Supports windows that wrap past midnight (e.g.
 /// "22:00-08:00"). End is exclusive. A malformed/None window is "no quiet
@@ -167,7 +177,8 @@ pub fn send_notification(
     }
 }
 
-/// Sound players to try, in order, as (program, leading args). The sound file is
+/// Sound players to try, in order, as (program, leading args). Keep in sync
+/// with scripts/install.sh (preflight) and extension/prefs.js (sound preview). The sound file is
 /// appended as the final argument. PipeWire first (the common modern default),
 /// then PulseAudio, then libcanberra, then ffmpeg as a last resort.
 pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [
