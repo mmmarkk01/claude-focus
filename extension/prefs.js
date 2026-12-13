@@ -389,8 +389,21 @@ class PrefsUi {
         const file = this._state.config?.sound_file;
         if (!file)
             return;
+        // Same order as the hook's SOUND_PLAYERS in src/notify.rs: use the
+        // first player that's installed.
+        const players = [
+            ['pw-play'],
+            ['paplay'],
+            ['canberra-gtk-play', '-f'],
+            ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet'],
+        ];
+        const player = players.find(([prog]) => GLib.find_program_in_path(prog));
+        if (!player) {
+            this._toast('No sound player found (install pipewire-bin or pulseaudio-utils)');
+            return;
+        }
         try {
-            Gio.Subprocess.new(['pw-play', file], Gio.SubprocessFlags.NONE);
+            Gio.Subprocess.new([...player, file], Gio.SubprocessFlags.NONE);
         } catch (e) {
             this._toast(`Could not play sound: ${e.message}`);
         }
