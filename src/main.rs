@@ -5,6 +5,7 @@ mod doctor;
 mod focus;
 mod notify;
 mod process_tree;
+mod update;
 
 use config::Mode;
 use serde::Deserialize;
@@ -33,6 +34,7 @@ fn main() {
         // tell success from failure. Only the hook path must always exit 0.
         Command::Config(cmd) => exit_on_err(cmd.and_then(config_cmd::run)),
         Command::Enable(on) => exit_on_err(config_cmd::set_enabled(on)),
+        Command::Update(cmd) => exit_on_err(cmd.and_then(update::run)),
         Command::Hook => run(),
         Command::Version => {
             println!("claude-focus {}", env!("CARGO_PKG_VERSION"));
@@ -65,6 +67,7 @@ enum Command {
     Hook,
     Config(Result<config_cmd::ConfigCmd, String>),
     Enable(bool),
+    Update(Result<update::UpdateCmd, String>),
     Version,
     Test(Option<String>),
     Doctor,
@@ -80,6 +83,7 @@ fn parse_args(args: &[String]) -> Command {
         Some("--version") | Some("-V") => Command::Version,
         Some("doctor") => Command::Doctor,
         Some("config") => Command::Config(config_cmd::parse(&args[1..])),
+        Some("update") => Command::Update(update::parse(&args[1..])),
         Some("on") => Command::Enable(true),
         Some("off") => Command::Enable(false),
         Some("test") => Command::Test(args.get(1).cloned()),
@@ -96,6 +100,7 @@ fn print_help() {
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
          claude-focus doctor     Check deps, config, extension, and hook registration\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
+         claude-focus update     Install the latest release (`update --check` to just look)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version",
         env!("CARGO_PKG_VERSION")

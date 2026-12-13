@@ -1,0 +1,185 @@
+//! End-to-end `claude-focus update` against a fake release served from disk
+//! (file:// URLs via the CLAUDE_FOCUS_RELEASES_API / _DOWNLOAD_BASE
+//! overrides), so the real download → checksum → unpack → install.sh path
+//! runs without touching GitHub. Needs curl, tar and sha256sum, as the
+//! command itself does.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
+const REPO: &str = env!("CARGO_MANIFEST_DIR");
+
+struct Fake {
+    root: PathBuf,
+}
+
+impl Fake {
+    /// A temp HOME plus a release `tag` whose tarball says VERSION=`version`.
+    fn new(name: &str, tag: &str, version: &str) -> Fake {
+        let root = std::env::temp_dir().join(format!("cf-upd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let fake_bin = root.join("fake-claude-focus");
+        std::fs::write(
+            &fake_bin,
+            format!("#!/usr/bin/env bash\necho \"claude-focus {version} (fake)\"\nexit 0\n"),
+        )
+        .unwrap();
+        make_executable(&fake_bin);
+
+        let dl = root.join("dl").join(tag);
+        let status = Command::new("bash")
+            .arg(Path::new(REPO).join("scripts/package-release.sh"))
+            .arg(&fake_bin)
+            .arg(std::env::consts::ARCH)
+            .arg(&dl)
+            .env("RELEASE_VERSION", version)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let sums = Command::new("sh")
+            .arg("-c")
+            .arg("sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS")
+            .current_dir(&dl)
+            .status()
+            .unwrap();
+        assert!(sums.success());
+        let f = Fake { root };
+        f.set_latest(tag);
+        f
+    }
+
+    fn set_latest(&self, tag: &str) {
+        std::fs::write(
+            self.root.join("api.json"),
+            format!(r#"{{"tag_name":"{tag}","html_url":"https://example.invalid/{tag}"}}"#),
+        )
+        .unwrap();
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn installed(&self) -> PathBuf {
+        self.home().join(".local/bin/claude-focus")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .args(args)
+            .env("HOME", self.home())
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env(
+                "CLAUDE_FOCUS_RELEASES_API",
+                format!("file://{}", self.root.join("api.json").display()),
+            )
+            .env(
+                "CLAUDE_FOCUS_DOWNLOAD_BASE",
+                format!("file://{}", self.root.join("dl").display()),
+            )
+            .output()
+            .unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        let out = self.run(args);
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("not JSON: {}", String::from_utf8_lossy(&out.stdout)))
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn make_executable(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn check_reports_a_newer_release() {
+    let f = Fake::new("check", "v9.9.9", "9.9.9");
+    let v = f.json(&["update", "--check", "--json"]);
+    assert_eq!(v["latest"], "9.9.9");
+    assert_eq!(v["update_available"], true);
+    assert_eq!(v["channel"], "source");
+    assert!(v["error"].is_null());
+}
+
+#[test]
+fn source_build_refuses_without_force() {
+    let f = Fake::new("source", "v9.9.9", "9.9.9");
+    let out = f.run(&["update"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("git pull && make update"));
+    assert!(!f.installed().exists());
+}
+
+#[test]
+fn force_update_installs_the_release() {
+    let f = Fake::new("install", "v9.9.9", "9.9.9");
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["to"], "9.9.9");
+    // A fresh home has no extension yet, so the installer asks for a log-out.
+    assert_eq!(v["relogin_needed"], true);
+    let installed = std::fs::read_to_string(f.installed()).unwrap();
+    assert!(installed.contains("9.9.9 (fake)"));
+    assert!(f
+        .home()
+        .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local/prefs.js")
+        .exists());
+}
+
+#[test]
+fn checksum_mismatch_installs_nothing() {
+    let f = Fake::new("badsum", "v9.9.9", "9.9.9");
+    let sums = f.root.join("dl/v9.9.9/SHA256SUMS");
+    let text = std::fs::read_to_string(&sums).unwrap();
+    std::fs::write(&sums, format!("{}{}", "0".repeat(64), &text[64..])).unwrap();
+    let out = f.run(&["update", "--force"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
+    assert!(!f.installed().exists());
+}
+
+#[test]
+fn release_with_wrong_version_inside_is_refused() {
+    // Tag says 9.9.8, tarball says 9.9.9.
+    let f = Fake::new("mislabel", "v9.9.8", "9.9.9");
+    let out = f.run(&["update", "--force"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to install"));
+    assert!(!f.installed().exists());
+}
+
+#[test]
+fn checks_are_cached_until_refresh() {
+    let f = Fake::new("cache", "v9.9.9", "9.9.9");
+    assert_eq!(f.json(&["update", "--check", "--json"])["latest"], "9.9.9");
+    f.set_latest("v9.9.10");
+    assert_eq!(f.json(&["update", "--check", "--json"])["latest"], "9.9.9");
+    assert_eq!(
+        f.json(&["update", "--check", "--refresh", "--json"])["latest"],
+        "9.9.10"
+    );
+}
+
+#[test]
+fn unreachable_api_is_an_error_in_json_not_a_crash() {
+    let f = Fake::new("offline", "v9.9.9", "9.9.9");
+    std::fs::remove_file(f.root.join("api.json")).unwrap();
+    let v = f.json(&["update", "--check", "--refresh", "--json"]);
+    assert!(v["error"].is_string());
+    assert_eq!(v["update_available"], false);
+}

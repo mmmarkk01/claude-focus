@@ -91,6 +91,32 @@ export const unsetValue = key => serialWrite(['config', 'unset', key]);
 export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
+// {current, latest, update_available, channel, release_url, error} or
+// {error} when the binary predates `update` or the check failed. `refresh`
+// skips the binary's 6-hour cache (it otherwise asks GitHub at most that often).
+export async function checkUpdate(refresh = false, cancellable = null) {
+    const args = ['update', '--check', '--json'];
+    if (refresh)
+        args.push('--refresh');
+    return parseJson(await run(args, cancellable), 'Update checks need a newer claude-focus');
+}
+
+// {updated, from, to, relogin_needed} or {error}.
+export async function installUpdate() {
+    return parseJson(await serialWrite(['update', '--json']), 'Updating needs a newer claude-focus');
+}
+
+function parseJson(r, oldBinaryMessage) {
+    try {
+        const data = JSON.parse(r.stdout);
+        if (data && typeof data === 'object')
+            return data;
+    } catch {
+        // fall through
+    }
+    return {error: r.missing ? r.stderr : (r.stderr && !r.ok ? r.stderr : oldBinaryMessage)};
+}
+
 export function modeLabel(id) {
     return (MODES.find(([m]) => m === id) ?? MODES[0])[1];
 }

@@ -32,7 +32,8 @@ case "$ARCH" in
 esac
 [ -f "$BINARY" ] || { echo "package-release: no binary at $BINARY" >&2; exit 1; }
 
-VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n1)"
+# RELEASE_VERSION overrides (tests build fake releases with other versions).
+VERSION="${RELEASE_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n1)}"
 [ -n "$VERSION" ] || { echo "package-release: can't read version from Cargo.toml" >&2; exit 1; }
 
 STAGE="$(mktemp -d)"
