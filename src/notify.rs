@@ -162,14 +162,48 @@ pub fn send_notification(
 
     if config.play_sound {
         if let Some(ref sound_file) = config.sound_file {
-            let _ = Command::new("pw-play")
-                .arg(sound_file)
-                .process_group(0)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            play_sound(sound_file);
         }
     }
+}
+
+/// Sound players to try, in order, as (program, leading args). The sound file is
+/// appended as the final argument. PipeWire first (the common modern default),
+/// then PulseAudio, then libcanberra, then ffmpeg as a last resort.
+pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [
+    ("pw-play", &[]),
+    ("paplay", &[]),
+    ("canberra-gtk-play", &["-f"]),
+    ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+];
+
+/// Fire-and-forget the first player in `SOUND_PLAYERS` that spawns.
+fn play_sound(sound_file: &str) {
+    play_with_first_available(sound_file, |prog, args| {
+        Command::new(prog)
+            .args(args)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+    });
+}
+
+/// Try each player in order until `spawn` succeeds; return the one that did.
+/// A spawn error (typically NotFound: player not installed) moves on to the next
+/// candidate. Spawning does not wait for playback, so this stays fast. The
+/// spawner is injected so the fallback order is testable without real binaries.
+fn play_with_first_available<F>(sound_file: &str, mut spawn: F) -> Option<&'static str>
+where
+    F: FnMut(&str, &[&str]) -> std::io::Result<()>,
+{
+    SOUND_PLAYERS.iter().find_map(|(prog, lead)| {
+        let mut args: Vec<&str> = lead.to_vec();
+        args.push(sound_file);
+        spawn(prog, &args).ok().map(|_| *prog)
+    })
 }
 
 #[cfg(test)]
@@ -260,5 +294,59 @@ mod tests {
     fn hook_path_suppresses_only_when_silenced() {
         assert!(should_suppress(false, true)); // DND/quiet hours -> suppress
         assert!(!should_suppress(false, false)); // normal -> notify
+    }
+
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn sound_uses_first_player_when_available() {
+        let mut tried = Vec::new();
+        let used = play_with_first_available("/s.oga", |p, a| {
+            tried.push((p.to_string(), a.join(" ")));
+            Ok(())
+        });
+        assert_eq!(used, Some("pw-play"));
+        assert_eq!(tried, vec![("pw-play".to_string(), "/s.oga".to_string())]);
+    }
+
+    #[test]
+    fn sound_falls_back_in_order_until_one_spawns() {
+        let mut tried = Vec::new();
+        let used = play_with_first_available("/s.oga", |p, a| {
+            tried.push(p.to_string());
+            if p == "canberra-gtk-play" {
+                assert_eq!(a, ["-f", "/s.oga"]);
+                Ok(())
+            } else {
+                Err(Error::from(ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(used, Some("canberra-gtk-play"));
+        assert_eq!(tried, ["pw-play", "paplay", "canberra-gtk-play"]);
+    }
+
+    #[test]
+    fn sound_ffplay_is_last_resort_and_gets_no_window_flags() {
+        let used = play_with_first_available("/s.oga", |p, a| {
+            if p == "ffplay" {
+                assert_eq!(a.last(), Some(&"/s.oga"));
+                assert!(a.contains(&"-nodisp") && a.contains(&"-autoexit"));
+                Ok(())
+            } else {
+                Err(Error::from(ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(used, Some("ffplay"));
+    }
+
+    #[test]
+    fn sound_none_available_tries_all_and_returns_none() {
+        let mut n = 0;
+        let used = play_with_first_available("/s.oga", |_, _| {
+            n += 1;
+            Err(Error::from(ErrorKind::NotFound))
+        });
+        assert_eq!(used, None);
+        assert_eq!(n, SOUND_PLAYERS.len());
     }
 }
