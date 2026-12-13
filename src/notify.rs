@@ -177,7 +177,8 @@ pub fn send_notification(
     }
 }
 
-/// Sound players to try, in order, as (program, leading args). The sound file is
+/// Sound players to try, in order, as (program, leading args). Keep in sync
+/// with scripts/install.sh (preflight) and extension/prefs.js (sound preview). The sound file is
 /// appended as the final argument. PipeWire first (the common modern default),
 /// then PulseAudio, then libcanberra, then ffmpeg as a last resort.
 pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [

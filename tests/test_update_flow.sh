@@ -311,6 +311,26 @@ assert_contains "wrong-arch explains"                   "$OUT" "doesn't run on t
 assert_eq       "working binary left in place"          "$(cmp -s "$RB/fake-bin" "$RH/.local/bin/claude-focus" && echo same)" "same"
 rm -rf "$RB"
 
+echo "== install.sh: sound-player preflight accepts any supported player =="
+make_sandbox
+SCLEAN="$SB/soundbin"; mkdir -p "$SCLEAN"
+for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+  p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$SCLEAN/$t"
+done
+cp "$SB/fakebin/cargo" "$SB/fakebin/gnome-extensions" "$SCLEAN/"
+sound_install() {
+  OUT="$(PATH="$SCLEAN" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" EXT_DIR="$EXT_DIR" \
+         CONFIG_DIR="$CONFIG_DIR" SETTINGS_FILE="$SETTINGS_FILE" bash "$INSTALL" </dev/null 2>&1)"; RC=$?
+}
+sound_install
+assert_contains     "no player at all: warns"              "$OUT" "no sound player found"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SCLEAN/paplay"; chmod +x "$SCLEAN/paplay"
+sound_install
+assert_eq           "paplay only: install exits 0"         "$RC" "0"
+assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
+assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
+rm -rf "$SB"
+
 echo "== Makefile: targets map to the right commands =="
 cd "$REPO" || exit
 assert_contains "bin -> install.sh --bin"        "$(make -n bin 2>&1)"       "scripts/install.sh --bin"

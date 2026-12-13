@@ -212,16 +212,27 @@ preflight() {
         echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
-    for dep in notify-send gdbus pw-play; do
+    for dep in notify-send gdbus; do
         if ! command -v "$dep" &>/dev/null; then
             case "$dep" in
                 notify-send) pkg="libnotify-bin" ;;
                 gdbus)       pkg="libglib2.0-bin" ;;
-                pw-play)     pkg="pipewire-bin (or set play_sound=false)" ;;
             esac
             echo "    [warn] $dep not found — sudo apt install $pkg"
         fi
     done
+    # Sound works with any player the hook knows (SOUND_PLAYERS in
+    # src/notify.rs, same order); only warn when none is installed.
+    local player found_player=""
+    for player in pw-play paplay canberra-gtk-play ffplay; do
+        if command -v "$player" &>/dev/null; then
+            found_player="$player"
+            break
+        fi
+    done
+    if [ -z "$found_player" ]; then
+        echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
+    fi
     if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! printf '%s' "${XDG_CURRENT_DESKTOP:-}" | grep -qi gnome; then
         echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
     fi
