@@ -156,10 +156,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         "notify-send on PATH",
         "install libnotify-bin",
     );
+    let player = crate::notify::SOUND_PLAYERS
+        .iter()
+        .map(|(prog, _)| *prog)
+        .find(|prog| on_path(prog));
+    let player_label = match player {
+        Some(p) => format!("sound player on PATH ({p})"),
+        None => "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)".to_string(),
+    };
     line(
-        on_path("pw-play"),
-        "pw-play on PATH",
-        "install pipewire-bin (or set play_sound=false)",
+        player.is_some(),
+        &player_label,
+        "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
     );
     line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 

@@ -85,7 +85,7 @@ Claude Code emits notification
         → checks if notification_type matches configured types
         → attempts auto-focus via GNOME Shell extension (D-Bus)
         → sends desktop notification via notify-send
-        → plays sound via pw-play (PipeWire)
+        → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay)
         → always exits 0 (never blocks Claude Code)
 ```
 
@@ -128,7 +128,7 @@ If it encounters a **tmux server** in the process tree, it queries `tmux list-cl
 - **Linux** with GNOME desktop (tested on GNOME Shell 46, Ubuntu 24.04)
 - **Rust toolchain**, only when installing from source (release tarballs are prebuilt)
 - **notify-send** (usually pre-installed on GNOME)
-- **pw-play** (PipeWire) for sound alerts
+- A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
 
 ## Installation
@@ -405,8 +405,9 @@ This removes the binary, GNOME extension, and both hooks (Notification and Sessi
 
 **No sound?**
 - Check that `play_sound = true` in your config
-- Test `pw-play` directly: `pw-play /usr/share/sounds/freedesktop/stereo/bell.oga`
-- If `pw-play` isn't found, install PipeWire tools (`sudo apt install pipewire-bin`)
+- Run `claude-focus doctor` — it reports which sound player was found
+- Test the player directly, e.g. `pw-play /usr/share/sounds/freedesktop/stereo/bell.oga` (or `paplay …`)
+- If no player is found, install one: `sudo apt install pipewire-bin` (PipeWire) or `sudo apt install pulseaudio-utils` (PulseAudio)
 - Some sound files are very quiet — try `bell.oga` or `alarm-clock-elapsed.oga`
 
 **No notification popup?**
@@ -437,7 +438,7 @@ claude-focus/
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
-│   └── notify.rs               # notify-send + pw-play
+│   └── notify.rs               # notify-send + sound player fallback
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
