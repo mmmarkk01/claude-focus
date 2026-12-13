@@ -68,6 +68,12 @@ class FocusToggle extends QuickMenuToggle {
             if (!this._syncing)
                 ext.toggleEnabled(this.checked);
         });
+        // Re-check on open, so installing/updating the binary or fixing the
+        // config shows up without logging out.
+        this.menu.connect('open-state-changed', (_menu, open) => {
+            if (open)
+                ext.refresh();
+        });
     }
 
     sync(state) {
@@ -201,7 +207,11 @@ export default class FocusByPidExtension extends Extension {
     }
 
     async toggleEnabled(wanted) {
-        if (this._state.status !== 'ok') {
+        // The state may be stale (binary installed or updated since we last
+        // looked, config fixed by hand): check again before giving up.
+        if (this._state.status !== 'ok' || this._state.error)
+            await this.refresh();
+        if (this._state.status !== 'ok' || this._state.error) {
             // Undo the flip; Preferences explains what's wrong and how to fix it.
             this._indicator?.sync(this._state);
             this.showPreferences();

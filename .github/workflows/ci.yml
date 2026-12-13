@@ -53,6 +53,12 @@ jobs:
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 
+      - name: Syntax-check the GNOME extension's JavaScript
+        run: |
+          for f in extension/*.js; do
+            node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
+          done
+
       - name: Install shellcheck
         run: |
           sudo apt-get update

@@ -72,9 +72,18 @@ export async function loadState(cancellable = null) {
     return {status: 'ok', ...data};
 }
 
-export const setValue = (key, value) => run(['config', 'set', key, String(value)]);
-export const unsetValue = key => run(['config', 'unset', key]);
-export const setEnabled = on => run([on ? 'on' : 'off']);
+// Writes run one at a time: each is read-modify-write on the file, so two
+// overlapping ones (quick clicks) could otherwise undo each other.
+let writeChain = Promise.resolve();
+function serialWrite(args) {
+    const result = writeChain.then(() => run(args));
+    writeChain = result;
+    return result;
+}
+
+export const setValue = (key, value) => serialWrite(['config', 'set', key, String(value)]);
+export const unsetValue = key => serialWrite(['config', 'unset', key]);
+export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
 export function modeLabel(id) {

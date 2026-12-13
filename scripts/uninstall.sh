@@ -29,24 +29,29 @@ with open(settings_file) as f:
     settings = json.load(f)
 
 hooks = settings.get('hooks', {})
-notifications = hooks.get('Notification', [])
+removed = []
 
-# Filter out entries containing our hook command
-filtered = [
-    entry for entry in notifications
-    if not any(h.get('command') == hook_command for h in entry.get('hooks', []))
-]
+# install.sh registers the same command under both events; remove ours from
+# each, leaving any other hooks alone.
+for event in ('Notification', 'SessionStart'):
+    entries = hooks.get(event, [])
+    filtered = [
+        entry for entry in entries
+        if not any(h.get('command') == hook_command for h in entry.get('hooks', []))
+    ]
+    if len(filtered) != len(entries):
+        removed.append(event)
+        if filtered:
+            hooks[event] = filtered
+        else:
+            del hooks[event]
 
-if len(filtered) != len(notifications):
-    hooks['Notification'] = filtered
-    # Clean up empty structures
-    if not hooks['Notification']:
-        del hooks['Notification']
+if removed:
     if not hooks:
-        del settings['hooks']
+        settings.pop('hooks', None)
     with open(settings_file, 'w') as f:
         json.dump(settings, f, indent=2)
-    print('    Hook removed from', settings_file)
+    print('    Removed', ' and '.join(removed), 'hook from', settings_file)
 else:
     print('    Hook not found, skipping')
 "

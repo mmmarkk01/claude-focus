@@ -223,6 +223,21 @@ assert_contains "missing cargo names rustup"   "$OUT" "rustup"
 assert_absent   "missing cargo builds nothing" "$BIN_DIR/claude-focus"
 rm -rf "$SB"
 
+echo "== uninstall.sh: removes both hooks, keeps other hooks =="
+make_sandbox
+UH="$SB/home"; mkdir -p "$UH/.claude"
+printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}' > "$UH/.claude/settings.json"
+OUT="$(HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
+assert_contains "sandbox install registered SessionStart" "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
+OUT="$(HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+assert_eq           "uninstall exits 0"                  "$RC" "0"
+assert_contains     "uninstall reports both hooks"       "$OUT" "Notification and SessionStart"
+assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
+assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
+assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
+assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
+rm -rf "$SB"
+
 echo "== Makefile: targets map to the right commands =="
 cd "$REPO" || exit
 assert_contains "bin -> install.sh --bin"        "$(make -n bin 2>&1)"       "scripts/install.sh --bin"

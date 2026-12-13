@@ -102,3 +102,21 @@ fn hook_still_exits_zero_when_off() {
     assert!(child.wait().unwrap().success());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn set_keeps_a_symlinked_config_a_symlink() {
+    let home = temp_home("symlink");
+    let real = home.join("dotfiles/claude-focus.toml");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, "mode = \"both\"\n").unwrap();
+    std::fs::create_dir_all(config_file(&home).parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real, config_file(&home)).unwrap();
+
+    assert!(run(&home, &["off"]).status.success());
+    let meta = std::fs::symlink_metadata(config_file(&home)).unwrap();
+    assert!(meta.file_type().is_symlink(), "link was replaced by a file");
+    assert!(std::fs::read_to_string(&real)
+        .unwrap()
+        .contains("enabled = false"));
+    let _ = std::fs::remove_dir_all(&home);
+}

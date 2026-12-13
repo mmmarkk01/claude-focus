@@ -153,7 +153,7 @@ The install script will:
 ### Post-Install
 
 - **Desktop notifications and sound** work immediately
-- **Auto-focus** requires a logout/login (or GNOME Shell restart) to load the extension
+- **Auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension
 
 ### Verify the Extension (after re-login)
 
@@ -355,6 +355,14 @@ This removes the binary, GNOME extension, and hook from Claude Code settings. Yo
 
 ## Troubleshooting
 
+**Nothing happens at all?**
+- Check it isn't switched off: `claude-focus config` should show `enabled = true` (turn it on with `claude-focus on` or the Quick Settings tile). `claude-focus doctor` warns when it's off.
+
+**No Claude Focus tile in Quick Settings?**
+- Log out and back in after installing or updating the extension
+- Check for errors: `journalctl /usr/bin/gnome-shell -b | grep claude-focus` — if the tile fails to load, auto-focus keeps working
+- If the tile says **Not installed** or **Update needed**, run `make install` / `make update`, then open the tile's menu again
+
 **No sound?**
 - Check that `play_sound = true` in your config
 - Test `pw-play` directly: `pw-play /usr/share/sounds/freedesktop/stereo/bell.oga`
@@ -392,6 +400,7 @@ claude-focus/
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
+│   ├── session_start.rs        # SessionStart title tagging
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
@@ -406,5 +415,5 @@ claude-focus/
 │   ├── uninstall.sh            # Remove everything
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
 └── .github/workflows/
-    └── ci.yml                  # fmt · clippy · build · tests · smoke · shellcheck
+    └── ci.yml                  # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
 ```

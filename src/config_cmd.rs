@@ -156,6 +156,10 @@ fn print_human(path: &Path, contents: Option<&str>) {
 /// Read → transform → validate → atomic write. A missing file starts from the
 /// commented template.
 fn update(path: &Path, f: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+    // A symlinked config (dotfile managers) must stay a symlink: write to the
+    // file it points at, not over the link.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_deref().unwrap_or(path);
     let current = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => TEMPLATE.to_string(),
