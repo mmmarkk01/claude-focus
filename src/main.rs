@@ -250,7 +250,12 @@ fn dispatch(
     let outcome = if should_focus {
         let target = focus::FocusTarget {
             pid: process_tree::find_terminal_pid(),
-            session_marker: session_id.and_then(focus::session_marker),
+            session_marker: focus::notification_marker(
+                session_id,
+                std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
+                    .ok()
+                    .as_deref(),
+            ),
             duration_ms: config.notification_timeout_ms,
         };
         let focuser = focus::detect_focuser();

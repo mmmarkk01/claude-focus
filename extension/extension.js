@@ -29,6 +29,9 @@ const IFACE_XML = `
       <arg type="b" direction="out" name="found"/>
       <arg type="b" direction="out" name="already_focused"/>
     </method>
+    <method name="ExtensionVersion">
+      <arg type="u" direction="out" name="version"/>
+    </method>
   </interface>
 </node>`;
 
@@ -329,6 +332,12 @@ export default class FocusByPidExtension extends Extension {
 
         this._highlightWindow(win, duration_ms || 3000);
         return true;
+    }
+
+    // The metadata.json version of the code the Shell is running, so `doctor`
+    // can tell when an update is installed but not yet loaded (until relogin).
+    ExtensionVersion() {
+        return this.metadata.version ?? 0;
     }
 
     HighlightBySession(marker, pid, duration_ms) {

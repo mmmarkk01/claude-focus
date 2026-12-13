@@ -47,6 +47,23 @@ pub fn session_marker(session_id: &str) -> Option<String> {
     Some(format!("[cf:{short}]"))
 }
 
+/// The marker to match a notification's window by: only when precise matching
+/// is on, i.e. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches the hook (Claude
+/// Code passes the `env` from settings.json to hooks). Without it Claude's own
+/// title replaces the SessionStart tag, so a marker would match nothing and,
+/// worse, would make the extension treat even a lone window as a guess, which
+/// never suppresses the banner. With no marker the extension behaves exactly as
+/// before Phase 4 (PID match, a lone window counts as certain).
+pub fn notification_marker(
+    session_id: Option<&str>,
+    disable_terminal_title: Option<&str>,
+) -> Option<String> {
+    if disable_terminal_title.map(str::trim) != Some("1") {
+        return None;
+    }
+    session_id.and_then(session_marker)
+}
+
 /// Parse gdbus's textual reply for `HighlightBySession`, e.g. `"(true, false)"`,
 /// into a `FocusOutcome`. Anything unexpected → `Unavailable` (never panics,
 /// never false-suppresses).
@@ -78,8 +95,11 @@ pub fn parse_legacy_outcome(stdout: &str) -> FocusOutcome {
 /// the old extension until the user logs out). Other failures, such as the
 /// extension not running at all, don't qualify: retrying would fail the same way.
 pub fn is_unknown_method_error(stderr: &str) -> bool {
-    stderr.contains("org.freedesktop.DBus.Error.UnknownMethod")
+    stderr.contains(UNKNOWN_METHOD)
 }
+
+/// The D-Bus error name gdbus prints when the called method doesn't exist.
+pub const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 
 /// Whether the GNOME Shell extension backend should be used: GNOME desktop (from
 /// `XDG_CURRENT_DESKTOP`) AND `gdbus` present. GNOME-on-X11 works too (the
@@ -153,6 +173,19 @@ mod tests {
     #[test]
     fn marker_handles_short_ids() {
         assert_eq!(session_marker("abc").as_deref(), Some("[cf:abc]"));
+    }
+
+    #[test]
+    fn notification_marker_only_with_precise_matching_on() {
+        let id = Some("50613d2b-7490");
+        assert_eq!(
+            notification_marker(id, Some("1")).as_deref(),
+            Some("[cf:50613d2b]")
+        );
+        assert_eq!(notification_marker(id, None), None);
+        assert_eq!(notification_marker(id, Some("0")), None);
+        assert_eq!(notification_marker(id, Some("")), None);
+        assert_eq!(notification_marker(None, Some("1")), None);
     }
 
     #[test]

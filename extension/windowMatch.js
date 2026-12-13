@@ -16,7 +16,10 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 //            the banner (4.3b), and a guess must never do that.
 //
 // 1. A window whose title carries `marker` (set by the SessionStart hook) is
-//    the session's window: certain.
+//    the session's window: certain, if it's the only one. Two can carry it
+//    when a window kept the title of a session that ended there and the
+//    session was resumed in another window; then we pick the most recently
+//    focused, which is a guess.
 // 2. Otherwise fall back to the windows with this PID, most recently focused
 //    first. That's a guess when there's more than one of them (gnome-terminal
 //    runs every window in one server process), and also when a marker was
@@ -31,7 +34,7 @@ export function resolveWindow(windows, marker, pid) {
         });
         if (tagged.length > 0) {
             tagged.sort(byMostRecentlyFocused);
-            return {win: tagged[0], certain: true};
+            return {win: tagged[0], certain: tagged.length === 1};
         }
     }
 

@@ -66,3 +66,13 @@ test('pid 0 (unknown) never matches windows that report pid 0', () => {
     const r = resolveWindow([win('nopid', {pid: 0})], '', 0);
     assert.equal(r.win, null);
 });
+
+test('two windows carrying the same marker: most recent, but not certain', () => {
+    // e.g. a window kept the title of a session that ended there, and the
+    // session was resumed (same id) in another window.
+    const stale = win('stale', {title: `claude · proj ${MARKER}`, time: 9});
+    const live = win('live', {title: `claude · proj ${MARKER}`, time: 1});
+    const r = resolveWindow([live, stale], MARKER, 100);
+    assert.equal(r.win, stale);
+    assert.equal(r.certain, false);
+});

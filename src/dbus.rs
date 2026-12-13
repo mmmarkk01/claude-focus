@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 
 use crate::focus::{
     is_unknown_method_error, parse_focus_outcome, parse_legacy_outcome, FocusOutcome, FocusTarget,
-    Focuser,
+    Focuser, UNKNOWN_METHOD,
 };
 
 const DEST: &str = "org.gnome.Shell.Extensions.FocusByPid";
@@ -85,16 +85,22 @@ fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
-/// One `sh -c` line that runs the session call and, only if it fails, the
-/// legacy one — so focus-only mode keeps its fire-and-forget spawn and still
-/// works against an extension that hasn't been reloaded yet.
+/// One `sh -c` line that runs the session call and, only if that fails with
+/// UnknownMethod, the legacy one, matching `focus()`'s rule. Focus-only mode
+/// thus keeps its fire-and-forget spawn and still works against an extension
+/// that hasn't been reloaded, without a second call after, say, a timeout
+/// (the Shell may still run the first call late, and both would act).
 fn detached_script(session: &[String], legacy: Option<&[String]>) -> String {
     let cmd = |argv: &[String]| {
         let words: Vec<String> = argv.iter().map(|w| sh_quote(w)).collect();
         format!("gdbus {}", words.join(" "))
     };
     match legacy {
-        Some(legacy) => format!("{} || {}", cmd(session), cmd(legacy)),
+        Some(legacy) => format!(
+            "err=$({} 2>&1 >/dev/null) || case \"$err\" in *{UNKNOWN_METHOD}*) {};; esac",
+            cmd(session),
+            cmd(legacy)
+        ),
         None => cmd(session),
     }
 }
@@ -191,10 +197,65 @@ mod tests {
         assert_eq!(sh_quote(""), "''");
     }
 
+    /// Run `detached_script` with a fake `gdbus` on PATH whose first call fails
+    /// with `first_err` (or succeeds when empty); returns the calls it got.
+    fn run_detached_with_fake_gdbus(first_err: &str) -> String {
+        let dir = std::env::temp_dir().join(format!(
+            "cf-fake-gdbus-{}-{}",
+            std::process::id(),
+            first_err.len()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls");
+        let _ = std::fs::remove_file(&log);
+        let fake = dir.join("gdbus");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+                 if [ \"$1\" = first ] && [ -n '{first_err}' ]; then echo '{first_err}' >&2; exit 1; fi\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = detached_script(&["first".into()], Some(&["legacy".into()]));
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", path)
+            .status()
+            .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        calls
+    }
+
     #[test]
-    fn detached_script_falls_back_only_on_failure() {
-        let s = detached_script(&["x".into()], Some(&["y".into()]));
-        assert_eq!(s, "gdbus 'x' || gdbus 'y'");
+    fn detached_falls_back_on_unknown_method() {
+        let calls = run_detached_with_fake_gdbus(
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such method",
+        );
+        assert_eq!(calls, "first\nlegacy\n");
+    }
+
+    #[test]
+    fn detached_does_not_fall_back_on_other_failures() {
+        assert_eq!(
+            run_detached_with_fake_gdbus("Error: Timeout was reached"),
+            "first\n"
+        );
+    }
+
+    #[test]
+    fn detached_does_not_fall_back_on_success() {
+        assert_eq!(run_detached_with_fake_gdbus(""), "first\n");
+    }
+
+    #[test]
+    fn detached_script_without_legacy_is_one_call() {
         assert_eq!(detached_script(&["x".into()], None), "gdbus 'x'");
     }
 

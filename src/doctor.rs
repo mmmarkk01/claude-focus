@@ -81,11 +81,69 @@ fn dbus_introspect() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// Whether the running extension has `HighlightBySession`. Without it (an
-/// extension loaded before an update, until the user logs out) the binary falls
-/// back to `HighlightByPid`: focus still works, but not per-session.
-pub fn supports_session_matching(introspection: &str) -> bool {
-    introspection.contains("\"HighlightBySession\"")
+/// The `metadata.json` version of the extension the Shell is running, asked over
+/// D-Bus. `None` when it can't say: extensions before v5 have no
+/// `ExtensionVersion` method.
+fn loaded_extension_version(introspection: &str) -> Option<u32> {
+    if !introspection.contains("\"ExtensionVersion\"") {
+        return None;
+    }
+    let out = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout",
+            "1",
+            "--dest",
+            "org.gnome.Shell.Extensions.FocusByPid",
+            "--object-path",
+            "/org/gnome/Shell/Extensions/FocusByPid",
+            "--method",
+            "org.gnome.Shell.Extensions.FocusByPid.ExtensionVersion",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    parse_uint32_reply(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parse gdbus's reply for a single `u`, e.g. `"(uint32 5,)"`.
+pub fn parse_uint32_reply(stdout: &str) -> Option<u32> {
+    stdout
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim_end_matches(',')
+        .trim()
+        .trim_start_matches("uint32")
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The integer `version` of an extension `metadata.json`.
+pub fn metadata_version(metadata_json: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(metadata_json)
+        .ok()?
+        .get("version")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+/// The first extension version that reports itself over D-Bus.
+const FIRST_SELF_REPORTING_VERSION: u32 = 5;
+
+/// Whether the Shell is running an older extension than the one installed (an
+/// update before the relogin that loads it). `loaded = None` means a pre-v5
+/// extension, which is stale only once a self-reporting one is installed.
+/// Unknown installed version → not stale (can't tell, so don't warn).
+pub fn extension_stale(loaded: Option<u32>, installed: Option<u32>) -> bool {
+    match (loaded, installed) {
+        (_, None) => false,
+        (None, Some(i)) => i >= FIRST_SELF_REPORTING_VERSION,
+        (Some(l), Some(i)) => l < i,
+    }
 }
 
 fn extension_enabled() -> bool {
@@ -190,10 +248,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             "log out/in or restart GNOME Shell to load the extension",
         );
         if let Some(xml) = introspection {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let installed = std::fs::read_to_string(format!(
+                "{home}/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json"
+            ))
+            .ok()
+            .and_then(|m| metadata_version(&m));
+            let loaded = loaded_extension_version(&xml);
+            let label = match loaded {
+                Some(v) => format!("running extension is the installed one (v{v})"),
+                None => "running extension is the installed one".to_string(),
+            };
             warn_line(
-                supports_session_matching(&xml),
-                "running extension matches windows per session",
-                "the Shell is still running an older extension (windows are matched by PID only) — log out/in to load the new one",
+                !extension_stale(loaded, installed),
+                &label,
+                "GNOME Shell is still running an older extension than the one installed (window matching is less precise until then) — log out/in to load it",
             );
         }
     }
@@ -252,11 +321,35 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn session_matching_detected_from_introspection_xml() {
-        let new = r#"<node><interface name="org.gnome.Shell.Extensions.FocusByPid"><method name="HighlightByPid"/><method name="HighlightBySession"/></interface></node>"#;
-        let old = r#"<node><interface name="org.gnome.Shell.Extensions.FocusByPid"><method name="HighlightByPid"/></interface></node>"#;
-        assert!(super::supports_session_matching(new));
-        assert!(!super::supports_session_matching(old));
+    fn parses_gdbus_uint32_reply() {
+        assert_eq!(super::parse_uint32_reply("(uint32 5,)\n"), Some(5));
+        assert_eq!(super::parse_uint32_reply("(5,)"), Some(5));
+        assert_eq!(super::parse_uint32_reply(""), None);
+        assert_eq!(super::parse_uint32_reply("(true,)"), None);
+    }
+
+    #[test]
+    fn reads_metadata_version() {
+        assert_eq!(
+            super::metadata_version(r#"{"uuid":"x","version":5}"#),
+            Some(5)
+        );
+        assert_eq!(super::metadata_version(r#"{"version":"5"}"#), None);
+        assert_eq!(super::metadata_version("not json"), None);
+    }
+
+    #[test]
+    fn stale_when_loaded_is_older_than_installed() {
+        use super::extension_stale;
+        assert!(extension_stale(Some(5), Some(6)));
+        assert!(!extension_stale(Some(6), Some(6)));
+        assert!(!extension_stale(Some(7), Some(6)));
+        // Pre-v5 extensions can't report their version: stale once v5+ is installed.
+        assert!(extension_stale(None, Some(5)));
+        assert!(!extension_stale(None, Some(4)));
+        // Installed version unknown: don't warn.
+        assert!(!extension_stale(None, None));
+        assert!(!extension_stale(Some(5), None));
     }
 
     use super::*;

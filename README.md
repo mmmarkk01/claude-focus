@@ -25,9 +25,12 @@ tagging each terminal's title with the Claude session id and matching that:
 - If no marker is present (you didn't opt in, older Claude Code, or a terminal
   that already has distinct PIDs), it falls back to PID + most-recently-focused —
   exactly the previous behavior. **Nothing regresses.**
+- The marker is only sent when precise matching is on (below). Without it,
+  Claude's own title replaces the tag anyway, so matching works exactly as before.
 - Right after an update, GNOME Shell keeps running the old extension until you
-  log out. Until then the binary uses the old extension's PID matching, so focus
-  keeps working; `claude-focus doctor` warns that the old extension is still loaded.
+  log out. Focus keeps working meanwhile (against an extension too old to match
+  by session, the binary falls back to its PID matching), and
+  `claude-focus doctor` warns that an older extension is still loaded.
 
 ### Enabling precise matching (opt-in)
 
