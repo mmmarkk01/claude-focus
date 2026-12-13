@@ -21,8 +21,7 @@ make_sandbox() {
   PROJECT_DIR="$SB/project"; BIN_DIR="$SB/bin"; EXT_DIR="$SB/ext"
   CONFIG_DIR="$SB/config"; SETTINGS_FILE="$SB/claude/settings.json"
   mkdir -p "$PROJECT_DIR/extension" "$PROJECT_DIR/config"
-  cp "$REPO/extension/metadata.json"  "$PROJECT_DIR/extension/"
-  cp "$REPO/extension/extension.js"   "$PROJECT_DIR/extension/"
+  cp "$REPO"/extension/* "$PROJECT_DIR/extension/"
   cp "$REPO/config/claude-focus.toml" "$PROJECT_DIR/config/"
   mkdir -p "$SB/fakebin"
   # Fake cargo writes an executable stub binary that answers `doctor` (so the
@@ -55,6 +54,10 @@ assert_eq       "full install exits 0"              "$RC" "0"
 assert_present  "full install creates binary"        "$BIN_DIR/claude-focus"
 assert_present  "full install creates extension.js"  "$EXT_DIR/extension.js"
 assert_present  "full install creates metadata.json" "$EXT_DIR/metadata.json"
+assert_present  "full install creates prefs.js"      "$EXT_DIR/prefs.js"
+assert_present  "full install creates cli.js"        "$EXT_DIR/cli.js"
+assert_present  "full install creates icon"         "$EXT_DIR/claude-focus-symbolic.svg"
+assert_contains "config template has master switch" "$(cat "$CONFIG_DIR/config.toml")" "enabled = true"
 assert_present  "full install creates config"        "$CONFIG_DIR/config.toml"
 assert_present  "full install writes settings"       "$SETTINGS_FILE"
 assert_contains "settings reference the hook path"   "$(cat "$SETTINGS_FILE")" "$BIN_DIR/claude-focus"
@@ -112,7 +115,30 @@ assert_contains "unchanged --ext says nothing to reload" "$OUT" "nothing to relo
 echo "// changed" >> "$PROJECT_DIR/extension/extension.js"
 run_install --ext                                   # now the source differs
 assert_contains "changed --ext says relogin" "$OUT" "Log out/in to load"
+echo "// prefs only" >> "$PROJECT_DIR/extension/prefs.js"
+run_install --ext                                   # only the settings window changed
+assert_contains     "prefs-only --ext says reopen"      "$OUT" "reopen it"
+assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
+echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
+run_install --ext                                   # cli.js is loaded by the Shell too
+assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
 rm -rf "$SB"
+
+echo "== check-extension-version.sh: any extension/ file counts =="
+VB="$(mktemp -d)"
+(
+  cd "$VB" && git init -q && git config user.email t@t && git config user.name t
+  mkdir extension && cp "$REPO"/extension/* extension/
+  git add -A && git commit -qm base
+) >/dev/null 2>&1
+echo "// x" >> "$VB/extension/prefs.js"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "prefs.js change without bump fails" "$VRC" "1"
+assert_contains "failure names the rule"             "$VOUT" "did not increase"
+sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "prefs.js change with bump passes"   "$VRC" "0"
+rm -rf "$VB"
 
 echo "== install.sh: malformed settings.json fails loudly, leaves file intact =="
 make_sandbox
@@ -165,7 +191,18 @@ run_install                                  # first install: hook appended
 run_install                                  # second install: already present
 assert_eq       "reinstall exits 0"               "$RC" "0"
 assert_contains "reinstall says already present"  "$OUT" "already present"
-assert_eq       "hook present exactly once"       "$(grep -c "$BIN_DIR/claude-focus" "$SETTINGS_FILE")" "1"
+# Count per event: Notification and SessionStart both use the same command,
+# so a raw line count would see two even when each is present once.
+hook_count() {
+  python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(sum(h.get("command") == sys.argv[3]
+          for e in s["hooks"].get(sys.argv[2], []) for h in e.get("hooks", [])))
+' "$SETTINGS_FILE" "$1" "$BIN_DIR/claude-focus"
+}
+assert_eq       "Notification hook present exactly once" "$(hook_count Notification)" "1"
+assert_eq       "SessionStart hook present exactly once" "$(hook_count SessionStart)" "1"
 rm -rf "$SB"
 
 echo "== install.sh: preflight hard-fails when cargo is missing =="

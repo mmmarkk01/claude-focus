@@ -1,8 +1,13 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import St from 'gi://St';
 import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Cli from './cli.js';
 
 const IFACE_XML = `
 <node>
@@ -30,10 +35,95 @@ const BORDER_WIDTH = 3;
 const BORDER_COLOR = '#00ff41';
 const FADE_DURATION = 300;
 
-export default class FocusByPidExtension {
+// The Quick Settings tile: click = on/off, chevron = mode, sound, test, settings.
+const FocusToggle = GObject.registerClass(
+class FocusToggle extends QuickMenuToggle {
+    _init(ext) {
+        super._init({title: 'Claude Focus', subtitle: '', gicon: ext.focusIcon, toggleMode: true});
+        this._ext = ext;
+        this._syncing = false;
+
+        this.menu.setHeader(ext.focusIcon, 'Claude Focus');
+
+        this._modeItems = new Map();
+        for (const [id, label] of Cli.MODES) {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.connect('activate', () => ext.setValue('mode', id));
+            this.menu.addMenuItem(item);
+            this._modeItems.set(id, item);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._sound = new PopupMenu.PopupSwitchMenuItem('Play sound', false);
+        this._sound.connect('toggled', (_item, state) => ext.setValue('play_sound', state));
+        this.menu.addMenuItem(this._sound);
+        this._test = this.menu.addAction('Send test notification', () => ext.sendTest());
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addAction('Claude Focus Settings…', () => ext.showPreferences());
+
+        // `checked` flips on click (toggleMode). sync() also sets it, so ignore
+        // the notifications our own updates cause.
+        this.connect('notify::checked', () => {
+            if (!this._syncing)
+                ext.toggleEnabled(this.checked);
+        });
+    }
+
+    sync(state) {
+        const ok = state.status === 'ok';
+        const cfg = ok ? state.config : null;
+        this._syncing = true;
+        this.checked = ok && cfg.enabled;
+        this._syncing = false;
+        if (state.status === 'missing')
+            this.subtitle = 'Not installed';
+        else if (state.status === 'outdated')
+            this.subtitle = 'Update needed';
+        else if (state.error)
+            this.subtitle = 'Config error';
+        else
+            this.subtitle = cfg.enabled ? Cli.modeLabel(cfg.mode) : 'Off';
+
+        for (const [id, item] of this._modeItems) {
+            item.setOrnament(ok && cfg.mode === id
+                ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
+            item.setSensitive(ok);
+        }
+        this._sound.setToggleState(ok && cfg.play_sound);
+        this._sound.setSensitive(ok);
+        this._test.setSensitive(ok);
+    }
+});
+
+const FocusIndicator = GObject.registerClass(
+class FocusIndicator extends SystemIndicator {
+    _init(ext) {
+        super._init();
+        // Small icon in the top bar, shown only while claude-focus is on.
+        this._icon = this._addIndicator();
+        this._icon.gicon = ext.focusIcon;
+        this._icon.visible = false;
+
+        this.toggle = new FocusToggle(ext);
+        this.quickSettingsItems.push(this.toggle);
+    }
+
+    sync(state) {
+        this._icon.visible = state.status === 'ok' && state.config.enabled;
+        this.toggle.sync(state);
+    }
+});
+
+export default class FocusByPidExtension extends Extension {
     _dbusId = null;
     _highlights = [];
     _timeouts = [];
+    _indicator = null;
+    _cancellable = null;
+    _unwatch = null;
+    _watchedPath = null;
+    _state = {status: 'missing'};
 
     enable() {
         this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
@@ -48,9 +138,19 @@ export default class FocusByPidExtension {
             null,
             null
         );
+
+        // The settings UI is optional: if this Shell's Quick Settings API
+        // differs, log and carry on — auto-focus over D-Bus must keep working.
+        try {
+            this._enableUi();
+        } catch (e) {
+            console.error(`claude-focus: Quick Settings toggle unavailable: ${e}`);
+            this._disableUi();
+        }
     }
 
     disable() {
+        this._disableUi();
         this._clearHighlights();
         if (this._impl) {
             this._impl.unexport();
@@ -60,6 +160,74 @@ export default class FocusByPidExtension {
             Gio.DBus.session.unown_name(this._dbusId);
             this._dbusId = null;
         }
+    }
+
+    _enableUi() {
+        this.focusIcon = Gio.icon_new_for_string(
+            this.dir.get_child('claude-focus-symbolic.svg').get_path());
+        this._cancellable = new Gio.Cancellable();
+        this._indicator = new FocusIndicator(this);
+        Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator, 2);
+        this._indicator.sync(this._state);
+        this.refresh();
+    }
+
+    _disableUi() {
+        this._cancellable?.cancel();
+        this._cancellable = null;
+        this._unwatch?.();
+        this._unwatch = null;
+        this._watchedPath = null;
+        if (this._indicator) {
+            this._indicator.quickSettingsItems.forEach(item => item.destroy());
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+    }
+
+    // Re-read settings from the binary and update the tile. Also (re)starts
+    // watching the config file so `claude-focus on/off` in a terminal shows up.
+    async refresh() {
+        const state = await Cli.loadState(this._cancellable);
+        if (!this._indicator)
+            return; // disabled while we were waiting
+        this._state = state;
+        this._indicator.sync(state);
+        if (state.status === 'ok' && state.path !== this._watchedPath) {
+            this._unwatch?.();
+            this._watchedPath = state.path;
+            this._unwatch = Cli.watchConfig(state.path, () => this.refresh());
+        }
+    }
+
+    async toggleEnabled(wanted) {
+        if (this._state.status !== 'ok') {
+            // Undo the flip; Preferences explains what's wrong and how to fix it.
+            this._indicator?.sync(this._state);
+            this.showPreferences();
+            return;
+        }
+        await this._report(Cli.setEnabled(wanted));
+    }
+
+    showPreferences() {
+        Main.panel.closeQuickSettings();
+        this.openPreferences();
+    }
+
+    async setValue(key, value) {
+        await this._report(Cli.setValue(key, value));
+    }
+
+    async sendTest() {
+        await this._report(Cli.sendTest());
+    }
+
+    async _report(pending) {
+        const r = await pending;
+        if (!r.ok)
+            Main.notifyError('Claude Focus', r.stderr || 'Command failed');
+        await this.refresh();
     }
 
     _clearHighlights() {

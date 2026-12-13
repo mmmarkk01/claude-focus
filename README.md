@@ -10,7 +10,7 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere
 3. **Bring the terminal to the foreground** (auto-focus, requires GNOME Shell extension — see below)
 
-All three behaviors are independently configurable.
+All three behaviors are independently configurable, and the whole thing can be switched on and off — from the GNOME Quick Settings menu, a settings window, or the command line (see [Turning it on/off and configuring it](#turning-it-onoff-and-configuring-it)).
 
 ## Right window, every time (multiple sessions)
 
@@ -45,6 +45,32 @@ the SessionStart hook and this env var are set.
 If the matched window is already focused, the extension skips the border/raise,
 and in `mode = both` the banner + sound are suppressed too — no flash or beep for
 the window you're already looking at. `test` always alerts.
+
+## Turning it on/off and configuring it
+
+**Quick Settings tile.** After installing (and one log-out/in), a **Claude Focus** tile appears in the top-right system menu:
+
+- **Click the tile** to turn claude-focus on or off. While it's on, a small target icon shows in the top bar.
+- **Click the arrow** for the mode (Focus + notify / Focus only / Notify only), *Play sound*, *Send test notification*, and *Claude Focus Settings…*.
+
+**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file; *Diagnostics* has a test button and the `claude-focus doctor` results.
+
+**Command line.** The UI drives these same commands, so they work over SSH or without GNOME:
+
+```bash
+claude-focus off                      # stop alerting (the hook stays installed)
+claude-focus on
+claude-focus config                   # show the effective settings
+claude-focus config set mode notify-only
+claude-focus config set notify_types permission_prompt,idle_prompt
+claude-focus config set quiet_hours 22:00-08:00
+claude-focus config unset quiet_hours # back to the default
+claude-focus config get --json        # machine-readable (what the UI reads)
+```
+
+`config set` checks the value before writing, keeps the comments in your file, and writes atomically. A bad value exits non-zero and changes nothing. Changes take effect on the next notification — nothing to restart. The tile and the settings window watch the file, so a change made in one place shows up in the others.
+
+"Off" means the Notification hook returns immediately. The SessionStart title tagging keeps running, so precise window matching works as soon as you turn it back on.
 
 ## How It Works
 
@@ -145,7 +171,8 @@ gdbus introspect --session \
 Already installed and just want your local changes live? The two artifacts update very differently:
 
 - **The binary** (`src/*.rs`) hot-swaps instantly — the Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the very next notification. No restart.
-- **The GNOME extension** (`extension.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when the extension actually changed.
+- **The GNOME extension** (`extension.js`, `cli.js`, the icon) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed.
+- **The settings window** (`prefs.js`) runs in its own process: just close and reopen it. `make ext` says so instead of asking for a log-out when only `prefs.js` changed.
 
 A `Makefile` wraps `scripts/install.sh` with granular targets:
 
@@ -153,7 +180,7 @@ A `Makefile` wraps `scripts/install.sh` with granular targets:
 |---|---|---|
 | `make update` | rebuild + reinstall binary **and** extension | everyday "deploy what I changed" |
 | `make bin` | rebuild + reinstall the binary only | the common Rust change — live instantly |
-| `make ext` | reinstall the extension only | changed `extension.js` (prints log-out/in notice if needed) |
+| `make ext` | reinstall the extension only | changed anything in `extension/` (prints log-out/in notice only if the Shell needs it) |
 | `make install` | full install (binary + extension + config + hook + enable) | first-time setup |
 | `make watch` | auto-rebuild + reinstall the binary on every source save | tight inner loop (needs `cargo install cargo-watch`) |
 | `make uninstall` | remove everything (config preserved) | |
@@ -171,9 +198,11 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change something GNOME Shell loads — `extension/extension.js` or `extension/metadata.json` itself — increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
+**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
 
-CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if `extension.js` changed without the `metadata.json` integer being bumped.
+CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
+
+The settings UI and the binary are separate pieces that can briefly disagree (e.g. you ran `make bin` but haven't logged out). `claude-focus config get --json` reports an `api` number; the UI checks it and shows "Update needed" rather than misbehaving if the binary is older than it expects. Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
 
 ## Using It Globally with Claude Code
 
@@ -240,9 +269,12 @@ If you want different behavior for a specific project, create a `.claude/setting
 
 ## Configuration
 
-Edit `~/.config/claude-focus/config.toml`:
+Use the settings window or `claude-focus config set` (above), or edit `~/.config/claude-focus/config.toml` by hand:
 
 ```toml
+# Master switch. false = do nothing on notifications (hook stays installed).
+enabled = true
+
 # Mode: "both", "focus-only", "notify-only"
 mode = "both"
 
@@ -266,6 +298,7 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 
 | Option | Values | Default | Description |
 |---|---|---|---|
+| `enabled` | `true` / `false` | `true` | Master switch. `false` = ignore notifications (the hook stays installed) |
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
@@ -347,20 +380,25 @@ This removes the binary, GNOME extension, and hook from Claude Code settings. Yo
 
 ```
 claude-focus/
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml)
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit)
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
+│   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
 │   └── notify.rs               # notify-send + pw-play
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
+│   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
-│   └── extension.js            # D-Bus service for window activation by PID
+│   ├── extension.js            # D-Bus window activation + Quick Settings tile
+│   ├── prefs.js                # Settings window (libadwaita)
+│   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   └── claude-focus-symbolic.svg  # Tile / top-bar icon
 ├── config/
 │   └── claude-focus.toml       # Default config template
 ├── scripts/

@@ -20,19 +20,32 @@ do_bin() {
     chmod +x "$BIN_DIR/claude-focus"
 }
 
+# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
+SHELL_FILES=(metadata.json extension.js cli.js claude-focus-symbolic.svg)
+# Loaded by the separate preferences process: reopening the window is enough.
+PREFS_FILES=(prefs.js)
+
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local changed=0 f
-    for f in metadata.json extension.js; do
+    local shell_changed=0 prefs_changed=0 f
+    for f in "${SHELL_FILES[@]}"; do
         if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            changed=1
+            shell_changed=1
         fi
     done
-    cp "$PROJECT_DIR/extension/metadata.json" "$EXT_DIR/"
-    cp "$PROJECT_DIR/extension/extension.js" "$EXT_DIR/"
-    if [ "$changed" -eq 1 ]; then
+    for f in "${PREFS_FILES[@]}"; do
+        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            prefs_changed=1
+        fi
+    done
+    for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
+        cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
+    done
+    if [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
+    elif [ "$prefs_changed" -eq 1 ]; then
+        echo "    Settings window updated — reopen it to see the change (no log-out needed)."
     else
         echo "    Extension unchanged — nothing to reload."
     fi

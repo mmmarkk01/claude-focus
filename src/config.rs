@@ -1,7 +1,7 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Deserialize, Clone, PartialEq, Default)]
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     #[default]
@@ -10,8 +10,14 @@ pub enum Mode {
     NotifyOnly,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Config {
+    /// Master switch. When false the Notification hook does nothing (the hook
+    /// stays registered; SessionStart title tagging still runs). Missing key =
+    /// on, so configs written before this field existed keep working.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
     #[serde(default)]
     pub mode: Mode,
 
@@ -29,6 +35,18 @@ pub struct Config {
 
     #[serde(default)]
     pub quiet_hours: Option<String>,
+}
+
+/// Every notification type Claude Code emits that claude-focus understands.
+pub const ALL_TYPES: [&str; 4] = [
+    "permission_prompt",
+    "idle_prompt",
+    "elicitation_dialog",
+    "auth_success",
+];
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_notify_types() -> Vec<String> {
@@ -50,6 +68,7 @@ fn default_sound_file() -> Option<String> {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            enabled: true,
             mode: Mode::default(),
             notify_types: default_notify_types(),
             notification_timeout_ms: default_timeout(),
@@ -146,6 +165,18 @@ mod tests {
             config_path_from("/home/u", None),
             std::path::PathBuf::from("/home/u/.config/claude-focus/config.toml")
         );
+    }
+
+    #[test]
+    fn enabled_defaults_to_true_when_missing() {
+        // Configs written before the master switch existed must stay on.
+        assert!(parse_config_or_default("mode = \"both\"\n").enabled);
+        assert!(Config::default().enabled);
+    }
+
+    #[test]
+    fn enabled_false_parses() {
+        assert!(!parse_config_or_default("enabled = false\n").enabled);
     }
 
     #[test]

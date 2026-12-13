@@ -125,6 +125,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // Master switch: off is a deliberate choice, so it's a warning, not a fail.
+    warn_line(
+        effective.enabled,
+        "claude-focus is on",
+        "it's switched off — notifications are ignored. Turn on: claude-focus on",
+    );
+
     // Sound file exists when play_sound is on (read-only — does not touch the
     // notify.rs emission path, which Phase 2.7 owns).
     if effective.play_sound {

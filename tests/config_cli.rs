@@ -1,0 +1,104 @@
+//! Integration tests for the commands the GNOME UI drives: `on`, `off`,
+//! `config get --json`, `config set`. Hermetic: each test gets its own HOME.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
+
+fn temp_home(tag: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("cf-cfg-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).expect("create temp HOME");
+    home
+}
+
+fn run(home: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PATH", "")
+        .output()
+        .expect("run claude-focus")
+}
+
+fn json(home: &Path) -> serde_json::Value {
+    let out = run(home, &["config", "get", "--json"]);
+    assert!(out.status.success());
+    serde_json::from_slice(&out.stdout).expect("valid JSON")
+}
+
+fn config_file(home: &Path) -> PathBuf {
+    home.join(".config/claude-focus/config.toml")
+}
+
+#[test]
+fn off_then_on_round_trips_through_json() {
+    let home = temp_home("onoff");
+    assert_eq!(json(&home)["exists"], false);
+    assert_eq!(json(&home)["config"]["enabled"], true);
+
+    assert!(run(&home, &["off"]).status.success());
+    let v = json(&home);
+    assert_eq!(v["exists"], true);
+    assert_eq!(v["config"]["enabled"], false);
+    // First write seeds the commented template.
+    let text = std::fs::read_to_string(config_file(&home)).unwrap();
+    assert!(text.contains("# Mode:"));
+
+    assert!(run(&home, &["on"]).status.success());
+    assert_eq!(json(&home)["config"]["enabled"], true);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn invalid_set_exits_nonzero_and_leaves_file_untouched() {
+    let home = temp_home("invalid");
+    assert!(run(&home, &["config", "set", "mode", "notify-only"])
+        .status
+        .success());
+    let before = std::fs::read_to_string(config_file(&home)).unwrap();
+
+    let out = run(&home, &["config", "set", "mode", "loud"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid mode"));
+    assert_eq!(std::fs::read_to_string(config_file(&home)).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn json_reports_api_version() {
+    let home = temp_home("api");
+    let v = json(&home);
+    assert!(v["api"].as_u64().unwrap() >= 1);
+    assert!(v["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("claude-focus/config.toml"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn hook_still_exits_zero_when_off() {
+    use std::io::Write;
+    let home = temp_home("hookoff");
+    assert!(run(&home, &["off"]).status.success());
+    let mut child = Command::new(BIN)
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PATH", "")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"notification_type":"permission_prompt"}"#)
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&home);
+}

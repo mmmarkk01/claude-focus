@@ -1,0 +1,403 @@
+// Preferences window (opened from the Quick Settings menu or the Extensions
+// app). Runs in its own process, so changes here apply the next time the window
+// opens — no log-out needed. Every change is written through the claude-focus
+// binary (`config set`), which validates it and keeps the file's comments.
+
+import Adw from 'gi://Adw';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Gtk from 'gi://Gtk';
+import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
+import * as Cli from './cli.js';
+
+Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
+
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export default class ClaudeFocusPreferences extends ExtensionPreferences {
+    fillPreferencesWindow(window) {
+        const ui = new PrefsUi(window, this.metadata);
+        window.connect('close-request', () => {
+            ui.destroy();
+            return false;
+        });
+    }
+}
+
+class PrefsUi {
+    constructor(window, metadata) {
+        this._window = window;
+        this._metadata = metadata;
+        this._loading = false;
+        this._state = {status: 'missing'};
+        this._unwatch = null;
+        this._watchedPath = null;
+        this._timeoutDebounce = 0;
+        this._doctorRows = [];
+
+        window.set_default_size(640, 860);
+        window.search_enabled = false;
+        window.add(this._buildGeneral());
+        window.add(this._buildDiagnostics());
+
+        this.reload();
+        this.runDoctor();
+    }
+
+    destroy() {
+        this._unwatch?.();
+        this._unwatch = null;
+        if (this._timeoutDebounce)
+            GLib.source_remove(this._timeoutDebounce);
+    }
+
+    // ---- General page -------------------------------------------------------
+
+    _buildGeneral() {
+        const page = new Adw.PreferencesPage({title: 'General', icon_name: 'preferences-system-symbolic'});
+
+        // Shown instead of the settings when the binary is missing/outdated.
+        this._problemGroup = new Adw.PreferencesGroup();
+        this._problemRow = new Adw.ActionRow({title: '', subtitle: '', subtitle_selectable: true});
+        this._problemRow.add_prefix(new Gtk.Image({icon_name: 'dialog-warning-symbolic'}));
+        this._problemGroup.add(this._problemRow);
+        page.add(this._problemGroup);
+
+        const main = new Adw.PreferencesGroup();
+        this._enabledRow = new Adw.SwitchRow({title: 'Claude Focus'});
+        this._enabledRow.connect('notify::active', () =>
+            this._write(() => Cli.setEnabled(this._enabledRow.active)));
+        main.add(this._enabledRow);
+        page.add(main);
+        this._mainGroup = main;
+
+        // Groups below the master switch fade (but stay editable) while it's off.
+        this._settingsGroups = [];
+
+        const behaviour = new Adw.PreferencesGroup({title: 'Behaviour'});
+        this._modeRow = new Adw.ComboRow({
+            title: 'Mode',
+            subtitle: 'What happens when Claude needs you',
+            model: Gtk.StringList.new(Cli.MODES.map(([, label]) => label)),
+        });
+        this._modeRow.connect('notify::selected', () =>
+            this._set('mode', Cli.MODES[this._modeRow.selected][0]));
+        behaviour.add(this._modeRow);
+        page.add(behaviour);
+        this._settingsGroups.push(behaviour);
+
+        const types = new Adw.PreferencesGroup({
+            title: 'Alert me for',
+            description: 'Which Claude Code events trigger an alert',
+        });
+        this._typeChecks = new Map();
+        for (const [id, title, subtitle] of Cli.TYPES) {
+            const check = new Gtk.CheckButton({valign: Gtk.Align.CENTER});
+            const row = new Adw.ActionRow({title, subtitle, activatable_widget: check});
+            row.add_prefix(check);
+            check.connect('notify::active', () => this._set('notify_types', this._selectedTypes()));
+            types.add(row);
+            this._typeChecks.set(id, check);
+        }
+        page.add(types);
+        this._settingsGroups.push(types);
+
+        const alerts = new Adw.PreferencesGroup({title: 'Alerts'});
+        this._timeoutRow = Adw.SpinRow.new_with_range(1, 600, 1);
+        this._timeoutRow.title = 'Banner timeout';
+        this._timeoutRow.subtitle = 'Seconds the notification stays up';
+        this._timeoutRow.connect('notify::value', () => {
+            if (this._loading)
+                return;
+            // Debounce: clicking +/- quickly shouldn't spawn a write per click.
+            if (this._timeoutDebounce)
+                GLib.source_remove(this._timeoutDebounce);
+            this._timeoutDebounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                this._timeoutDebounce = 0;
+                this._set('notification_timeout_ms', Math.round(this._timeoutRow.value * 1000));
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+        alerts.add(this._timeoutRow);
+
+        this._soundRow = new Adw.SwitchRow({title: 'Play sound'});
+        this._soundRow.connect('notify::active', () => this._set('play_sound', this._soundRow.active));
+        alerts.add(this._soundRow);
+
+        this._soundFileRow = new Adw.ActionRow({title: 'Sound file', subtitle_lines: 1});
+        const preview = new Gtk.Button({
+            icon_name: 'media-playback-start-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Preview sound',
+            css_classes: ['flat'],
+        });
+        preview.connect('clicked', () => this._previewSound());
+        const choose = new Gtk.Button({
+            icon_name: 'document-open-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Choose sound file',
+            css_classes: ['flat'],
+        });
+        choose.connect('clicked', () => this._chooseSound());
+        this._soundFileRow.add_suffix(preview);
+        this._soundFileRow.add_suffix(choose);
+        alerts.add(this._soundFileRow);
+        page.add(alerts);
+        this._settingsGroups.push(alerts);
+
+        const quiet = new Adw.PreferencesGroup({
+            title: 'Quiet hours',
+            description: 'No banner or sound during this window; auto-focus still runs',
+        });
+        this._quietRow = new Adw.ExpanderRow({title: 'Quiet hours', show_enable_switch: true});
+        this._quietFrom = new Adw.EntryRow({title: 'From (HH:MM)', show_apply_button: true});
+        this._quietTo = new Adw.EntryRow({title: 'To (HH:MM)', show_apply_button: true});
+        this._quietRow.add_row(this._quietFrom);
+        this._quietRow.add_row(this._quietTo);
+        this._quietRow.connect('notify::enable-expansion', () => {
+            if (this._loading)
+                return;
+            if (this._quietRow.enable_expansion)
+                this._applyQuietHours();
+            else
+                this._write(() => Cli.unsetValue('quiet_hours'));
+        });
+        this._quietFrom.connect('apply', () => this._applyQuietHours());
+        this._quietTo.connect('apply', () => this._applyQuietHours());
+        quiet.add(this._quietRow);
+        page.add(quiet);
+        this._settingsGroups.push(quiet);
+
+        const file = new Adw.PreferencesGroup();
+        this._fileRow = new Adw.ActionRow({title: 'Config file', subtitle_selectable: true});
+        const open = new Gtk.Button({label: 'Open', valign: Gtk.Align.CENTER});
+        open.connect('clicked', () => {
+            if (this._state.path)
+                new Gtk.FileLauncher({file: Gio.File.new_for_path(this._state.path)})
+                    .launch(this._window, null, null);
+        });
+        this._fileRow.add_suffix(open);
+        file.add(this._fileRow);
+        page.add(file);
+        this._fileGroup = file;
+
+        return page;
+    }
+
+    // ---- Diagnostics page ---------------------------------------------------
+
+    _buildDiagnostics() {
+        const page = new Adw.PreferencesPage({title: 'Diagnostics', icon_name: 'utilities-terminal-symbolic'});
+
+        const test = new Adw.PreferencesGroup({title: 'Test'});
+        const testRow = new Adw.ActionRow({
+            title: 'Send test notification',
+            subtitle: 'Fires a permission-prompt alert through the real path',
+        });
+        const send = new Gtk.Button({label: 'Send', valign: Gtk.Align.CENTER, css_classes: ['suggested-action']});
+        send.connect('clicked', async () => {
+            const r = await Cli.sendTest();
+            if (!r.ok)
+                this._toast(r.stderr || 'Test failed');
+        });
+        testRow.add_suffix(send);
+        test.add(testRow);
+        page.add(test);
+
+        this._doctorGroup = new Adw.PreferencesGroup({
+            title: 'Health check',
+            description: 'Output of claude-focus doctor',
+        });
+        const rerun = new Gtk.Button({label: 'Re-run', valign: Gtk.Align.CENTER, css_classes: ['flat']});
+        rerun.connect('clicked', () => this.runDoctor());
+        this._doctorGroup.set_header_suffix(rerun);
+        page.add(this._doctorGroup);
+
+        const about = new Adw.PreferencesGroup();
+        this._versionRow = new Adw.ActionRow({title: 'Version', subtitle_selectable: true});
+        about.add(this._versionRow);
+        page.add(about);
+
+        return page;
+    }
+
+    async runDoctor() {
+        const r = await Cli.run(['doctor']);
+        for (const row of this._doctorRows)
+            this._doctorGroup.remove(row);
+        this._doctorRows = [];
+
+        const results = r.missing ? [] : parseDoctor(r.stdout);
+        if (results.length === 0) {
+            results.push({level: 'FAIL', label: 'Could not run claude-focus doctor', note: r.stderr});
+        }
+        for (const {level, label, note} of results) {
+            const row = new Adw.ActionRow({title: GLib.markup_escape_text(label, -1), subtitle: GLib.markup_escape_text(note, -1)});
+            const icon = {
+                PASS: 'emblem-ok-symbolic',
+                WARN: 'dialog-warning-symbolic',
+                FAIL: 'dialog-error-symbolic',
+            }[level];
+            const image = new Gtk.Image({icon_name: icon});
+            image.add_css_class({PASS: 'success', WARN: 'warning', FAIL: 'error'}[level]);
+            row.add_prefix(image);
+            this._doctorGroup.add(row);
+            this._doctorRows.push(row);
+        }
+    }
+
+    // ---- State --------------------------------------------------------------
+
+    async reload() {
+        const state = await Cli.loadState();
+        this._state = state;
+        const ok = state.status === 'ok';
+
+        this._problemGroup.visible = !ok || Boolean(state.error);
+        if (state.status === 'missing') {
+            this._problemRow.title = 'claude-focus is not installed';
+            this._problemRow.subtitle = 'The binary was not found in ~/.local/bin or on PATH. Run make install (or scripts/install.sh) from the claude-focus repo.';
+        } else if (state.status === 'outdated') {
+            this._problemRow.title = 'claude-focus needs updating';
+            this._problemRow.subtitle = 'The installed binary is older than this settings window. Run make update from the claude-focus repo.';
+        } else if (state.error) {
+            this._problemRow.title = 'The config file has an error';
+            this._problemRow.subtitle = GLib.markup_escape_text(
+                `${state.error}\nDefaults are in use. Fix the file by hand, then reopen this window.`, -1);
+        }
+
+        for (const w of [this._mainGroup, ...this._settingsGroups, this._fileGroup])
+            w.sensitive = ok && !state.error;
+        this._versionRow.subtitle = `claude-focus ${ok ? state.version : 'unknown'} · extension v${this._metadata.version}`;
+        if (!ok)
+            return;
+
+        const c = state.config;
+        this._loading = true;
+        try {
+            this._enabledRow.active = c.enabled;
+            this._enabledRow.subtitle = c.enabled
+                ? 'On · alerts when Claude Code needs you'
+                : 'Off · the hook stays installed but does nothing';
+            for (const g of this._settingsGroups)
+                g.opacity = c.enabled ? 1 : 0.55;
+
+            this._modeRow.selected = Math.max(0, Cli.MODES.findIndex(([m]) => m === c.mode));
+            for (const [id, check] of this._typeChecks)
+                check.active = c.notify_types.includes(id);
+            this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
+            this._soundRow.active = c.play_sound;
+            this._soundFileRow.subtitle = GLib.markup_escape_text(c.sound_file ?? '(none)', -1);
+            this._soundFileRow.sensitive = c.play_sound;
+
+            const [from, to] = (c.quiet_hours ?? '22:00-08:00').split('-');
+            this._quietRow.enable_expansion = Boolean(c.quiet_hours);
+            this._quietRow.expanded = Boolean(c.quiet_hours);
+            this._quietFrom.text = from;
+            this._quietTo.text = to;
+            this._quietFrom.remove_css_class('error');
+            this._quietTo.remove_css_class('error');
+
+            this._fileRow.subtitle = GLib.markup_escape_text(state.path, -1);
+        } finally {
+            this._loading = false;
+        }
+
+        // Pick up changes from the Quick Settings toggle or the terminal.
+        if (state.path !== this._watchedPath) {
+            this._unwatch?.();
+            this._watchedPath = state.path;
+            this._unwatch = Cli.watchConfig(state.path, () => this.reload());
+        }
+    }
+
+    _set(key, value) {
+        this._write(() => Cli.setValue(key, value));
+    }
+
+    // `command` is a function so nothing runs while reload() is pushing saved
+    // values into the widgets (which fires their change signals).
+    async _write(command) {
+        if (this._loading)
+            return;
+        const r = await command();
+        if (!r.ok)
+            this._toast(r.stderr || 'Could not save');
+        await this.reload(); // shows the saved value (or reverts on failure)
+    }
+
+    _selectedTypes() {
+        return Cli.TYPES.map(([id]) => id)
+            .filter(id => this._typeChecks.get(id).active)
+            .join(',');
+    }
+
+    _applyQuietHours() {
+        if (this._loading || !this._quietRow.enable_expansion)
+            return;
+        const from = this._quietFrom.text.trim();
+        const to = this._quietTo.text.trim();
+        let valid = true;
+        for (const [row, v] of [[this._quietFrom, from], [this._quietTo, to]]) {
+            if (HHMM.test(v)) {
+                row.remove_css_class('error');
+            } else {
+                row.add_css_class('error');
+                valid = false;
+            }
+        }
+        if (valid)
+            this._set('quiet_hours', `${from}-${to}`);
+        else
+            this._toast('Use 24-hour HH:MM, e.g. 22:00');
+    }
+
+    _previewSound() {
+        const file = this._state.config?.sound_file;
+        if (!file)
+            return;
+        try {
+            Gio.Subprocess.new(['pw-play', file], Gio.SubprocessFlags.NONE);
+        } catch (e) {
+            this._toast(`Could not play sound: ${e.message}`);
+        }
+    }
+
+    async _chooseSound() {
+        const filter = new Gtk.FileFilter({name: 'Audio files'});
+        filter.add_mime_type('audio/*');
+        const filters = new Gio.ListStore({item_type: Gtk.FileFilter});
+        filters.append(filter);
+        const dialog = new Gtk.FileDialog({title: 'Choose sound file', filters});
+        const current = this._state.config?.sound_file;
+        if (current)
+            dialog.initial_file = Gio.File.new_for_path(current);
+        try {
+            const file = await dialog.open(this._window, null);
+            if (file?.get_path())
+                this._set('sound_file', file.get_path());
+        } catch {
+            // Dismissed.
+        }
+    }
+
+    _toast(text) {
+        this._window.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
+    }
+}
+
+// `claude-focus doctor` prints "  [PASS] label" lines, with FAIL/WARN followed
+// by an indented "fix: …" or note line.
+function parseDoctor(stdout) {
+    const out = [];
+    for (const line of stdout.split('\n')) {
+        const m = line.match(/^\s*\[(PASS|FAIL|WARN)\]\s+(.*)$/);
+        if (m) {
+            out.push({level: m[1], label: m[2], note: ''});
+        } else if (out.length && line.trim() && /^\s{4,}/.test(line)) {
+            const last = out[out.length - 1];
+            last.note = (last.note ? `${last.note} ` : '') + line.trim().replace(/^fix:\s*/, 'Fix: ');
+        }
+    }
+    return out;
+}

@@ -42,6 +42,16 @@ fn parse_hm(s: &str) -> Option<u32> {
     }
 }
 
+/// Whether `window` is a well-formed `"HH:MM-HH:MM"` quiet-hours value. Used
+/// by `config set` to reject a typo up front instead of silently storing a
+/// window `in_quiet_hours` would treat as "never quiet".
+pub(crate) fn valid_quiet_hours(window: &str) -> bool {
+    window
+        .split_once('-')
+        .map(|(a, b)| parse_hm(a).is_some() && parse_hm(b).is_some())
+        .unwrap_or(false)
+}
+
 /// True if `now_min` (minutes since midnight) is inside the quiet window
 /// `"HH:MM-HH:MM"`. Supports windows that wrap past midnight (e.g.
 /// "22:00-08:00"). End is exclusive. A malformed/None window is "no quiet

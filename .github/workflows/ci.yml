@@ -75,5 +75,5 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: git fetch --no-tags origin "$BASE_REF"
 
-      - name: Enforce metadata.json bump when extension.js changes
+      - name: Enforce metadata.json bump when extension/ changes
         run: scripts/check-extension-version.sh FETCH_HEAD
