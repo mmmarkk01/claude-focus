@@ -22,7 +22,7 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 7] = [
+pub const KEYS: [&str; 8] = [
     "enabled",
     "mode",
     "notify_types",
@@ -30,6 +30,7 @@ pub const KEYS: [&str; 7] = [
     "play_sound",
     "sound_file",
     "quiet_hours",
+    "check_for_updates",
 ];
 
 const MODES: [&str; 3] = ["both", "focus-only", "notify-only"];
@@ -227,7 +228,7 @@ pub fn resolve_symlinks(path: &Path) -> Result<std::path::PathBuf, String> {
 pub fn apply_set(contents: &str, key: &str, value: &str) -> Result<String, String> {
     let mut doc = parse_doc(contents)?;
     let new: Value = match key {
-        "enabled" | "play_sound" => parse_bool(value)?.into(),
+        "enabled" | "play_sound" | "check_for_updates" => parse_bool(value)?.into(),
         "mode" => {
             if !MODES.contains(&value) {
                 return Err(format!(

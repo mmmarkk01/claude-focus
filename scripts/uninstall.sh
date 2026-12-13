@@ -17,6 +17,9 @@ rm -f "$BIN_DIR/claude-focus"
 echo "==> Removing GNOME Shell extension..."
 rm -rf "$EXT_DIR"
 
+echo "==> Removing update-check cache..."
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"
+
 echo "==> Removing hook from Claude Code settings..."
 if [ -f "$SETTINGS_FILE" ]; then
     python3 -c "

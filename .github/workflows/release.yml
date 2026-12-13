@@ -61,6 +61,10 @@ jobs:
           sudo apt-get install -y musl-tools
 
       - name: Build static binary
+        env:
+          # Marks the binary as a release build, so `claude-focus update` will
+          # replace it (source builds are left to git pull && make update).
+          CLAUDE_FOCUS_CHANNEL: release
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Check it is static and runs
@@ -114,8 +118,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          # A tag like v0.3.0-rc1 is published as a pre-release, so it never
+          # becomes "latest" (what the install links and `claude-focus update` use).
+          pre=()
+          case "$TAG" in *-*) pre=(--prerelease) ;; esac
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "claude-focus $TAG" \
             --generate-notes \
-            --verify-tag
+            --verify-tag \
+            "${pre[@]}"

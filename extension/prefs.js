@@ -43,6 +43,7 @@ class PrefsUi {
 
         this.reload();
         this.runDoctor();
+        this.checkUpdates(false);
     }
 
     destroy() {
@@ -209,6 +210,41 @@ class PrefsUi {
     _buildDiagnostics() {
         const page = new Adw.PreferencesPage({title: 'Diagnostics', icon_name: 'utilities-terminal-symbolic'});
 
+        const updates = new Adw.PreferencesGroup({title: 'Updates'});
+        const checkNow = new Gtk.Button({label: 'Check now', valign: Gtk.Align.CENTER, css_classes: ['flat']});
+        checkNow.connect('clicked', () => this.checkUpdates(true));
+        updates.set_header_suffix(checkNow);
+        this._updateRow = new Adw.ActionRow({title: 'Checking for updates…'});
+        this._updateNotes = new Gtk.Button({
+            icon_name: 'web-browser-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Release notes',
+            css_classes: ['flat'],
+            visible: false,
+        });
+        this._updateNotes.connect('clicked', () => {
+            if (this._updateInfo?.release_url)
+                new Gtk.UriLauncher({uri: this._updateInfo.release_url}).launch(this._window, null, null);
+        });
+        this._updateInstall = new Gtk.Button({
+            label: 'Install',
+            valign: Gtk.Align.CENTER,
+            css_classes: ['suggested-action'],
+            visible: false,
+        });
+        this._updateInstall.connect('clicked', () => this._installUpdate());
+        this._updateRow.add_suffix(this._updateNotes);
+        this._updateRow.add_suffix(this._updateInstall);
+        updates.add(this._updateRow);
+        this._autoUpdateRow = new Adw.SwitchRow({
+            title: 'Check automatically',
+            subtitle: 'The Quick Settings tile asks GitHub about every 6 hours',
+        });
+        this._autoUpdateRow.connect('notify::active', () =>
+            this._set('check_for_updates', this._autoUpdateRow.active));
+        updates.add(this._autoUpdateRow);
+        page.add(updates);
+
         const test = new Adw.PreferencesGroup({title: 'Test'});
         const testRow = new Adw.ActionRow({
             title: 'Send test notification',
@@ -239,6 +275,55 @@ class PrefsUi {
         page.add(about);
 
         return page;
+    }
+
+    // ---- Updates --------------------------------------------------------------
+
+    async checkUpdates(refresh) {
+        this._updateRow.title = 'Checking for updates…';
+        this._updateRow.subtitle = '';
+        const info = await Cli.checkUpdate(refresh);
+        this._updateInfo = info;
+        const esc = t => GLib.markup_escape_text(String(t), -1);
+        this._updateInstall.visible = false;
+        this._updateNotes.visible = Boolean(info.release_url);
+        if (info.error) {
+            this._updateRow.title = "Couldn't check for updates";
+            this._updateRow.subtitle = esc(info.error);
+        } else if (!info.latest) {
+            this._updateRow.title = 'No release published yet';
+            this._updateRow.subtitle = esc(`You have claude-focus ${info.current}`);
+        } else if (info.update_available) {
+            this._updateRow.title = esc(`Update available: ${info.latest}`);
+            if (info.channel === 'release') {
+                this._updateRow.subtitle = esc(`You have ${info.current}`);
+                this._updateInstall.visible = true;
+                this._updateInstall.sensitive = true;
+                this._updateInstall.label = 'Install';
+            } else {
+                this._updateRow.subtitle = esc(`You have ${info.current}, built from source: update with git pull && make update`);
+            }
+        } else {
+            this._updateRow.title = 'Up to date';
+            this._updateRow.subtitle = esc(`claude-focus ${info.current}`);
+        }
+    }
+
+    async _installUpdate() {
+        this._updateInstall.sensitive = false;
+        this._updateInstall.label = 'Installing…';
+        const r = await Cli.installUpdate();
+        this._updateInstall.visible = false;
+        if (r.error) {
+            this._toast(r.error);
+            await this.checkUpdates(false);
+            return;
+        }
+        this._updateRow.title = GLib.markup_escape_text(`Updated to ${r.to}`, -1);
+        this._updateRow.subtitle = r.relogin_needed
+            ? 'Log out and back in to finish (the GNOME extension changed), then reopen this window.'
+            : 'Close and reopen this window to use the new version.';
+        this.runDoctor();
     }
 
     async runDoctor() {
@@ -294,7 +379,7 @@ class PrefsUi {
             this._problemRow.subtitle = GLib.markup_escape_text(warnings.join('\n'), -1);
         }
 
-        for (const w of [this._mainGroup, ...this._settingsGroups, this._fileGroup])
+        for (const w of [this._mainGroup, ...this._settingsGroups, this._fileGroup, this._autoUpdateRow])
             w.sensitive = ok && !state.error;
         this._versionRow.subtitle = `claude-focus ${ok ? state.version : 'unknown'} · extension v${this._metadata.version}`;
         if (!ok)
@@ -331,6 +416,8 @@ class PrefsUi {
             this._quietTo.remove_css_class('error');
 
             this._fileRow.subtitle = GLib.markup_escape_text(state.path, -1);
+            // Older binaries don't report the key: treat as on (the default).
+            this._autoUpdateRow.active = c.check_for_updates ?? true;
         } finally {
             this._loading = false;
         }

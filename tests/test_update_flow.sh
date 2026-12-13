@@ -58,6 +58,7 @@ assert_present  "full install creates prefs.js"      "$EXT_DIR/prefs.js"
 assert_present  "full install creates cli.js"        "$EXT_DIR/cli.js"
 assert_present  "full install creates icon"         "$EXT_DIR/claude-focus-symbolic.svg"
 assert_contains "config template has master switch" "$(cat "$CONFIG_DIR/config.toml")" "enabled = true"
+assert_contains "config template has update checks" "$(cat "$CONFIG_DIR/config.toml")" "check_for_updates = true"
 assert_present  "full install creates config"        "$CONFIG_DIR/config.toml"
 assert_present  "full install writes settings"       "$SETTINGS_FILE"
 assert_contains "settings reference the hook path"   "$(cat "$SETTINGS_FILE")" "$BIN_DIR/claude-focus"
@@ -243,7 +244,8 @@ s["hooks"]["Notification"] = [{"matcher": "*", "hooks": [
 s.setdefault("env", {})["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
 json.dump(s, open(p, "w"))
 PY
-OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+mkdir -p "$UH/.cache/claude-focus" && echo '{}' > "$UH/.cache/claude-focus/update-check.json"
+OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
 assert_eq           "uninstall exits 0"                  "$RC" "0"
 assert_contains     "uninstall reports both hooks"       "$OUT" "Notification and SessionStart"
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
@@ -252,6 +254,7 @@ assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/set
 assert_not_contains "terminal-title override removed"    "$(cat "$UH/.claude/settings.json")" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
 assert_contains     "uninstall says title is back"       "$OUT" "terminal title is back"
 assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
+assert_absent       "uninstall removes the update cache" "$UH/.cache/claude-focus"
 assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
 rm -rf "$SB"
 

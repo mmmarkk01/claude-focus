@@ -60,6 +60,10 @@ class FocusToggle extends QuickMenuToggle {
         this._test = this.menu.addAction('Send test notification', () => ext.sendTest());
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        // Shown only when a newer release is out; installing happens in
+        // Settings ▸ Diagnostics, which shows progress and the result.
+        this._update = this.menu.addAction('Update available', () => ext.showPreferences());
+        this._update.visible = false;
         this.menu.addAction('Claude Focus Settings…', () => ext.showPreferences());
 
         // `checked` flips on click (toggleMode). sync() also sets it, so ignore
@@ -74,6 +78,15 @@ class FocusToggle extends QuickMenuToggle {
             if (open)
                 ext.refresh();
         });
+    }
+
+    // `info` from Cli.checkUpdate, or null to hide. Source builds are updated
+    // with git, so they don't get the prompt.
+    setUpdate(info) {
+        const show = Boolean(info?.update_available && info.channel === 'release');
+        this._update.visible = show;
+        if (show)
+            this._update.label.text = `Update available: ${info.latest} — open Settings`;
     }
 
     sync(state) {
@@ -98,6 +111,8 @@ class FocusToggle extends QuickMenuToggle {
                 ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE);
             item.setSensitive(ok);
         }
+        if (!ok || cfg.check_for_updates === false)
+            this.setUpdate(null);
         this._sound.setToggleState(ok && cfg.play_sound);
         this._sound.setSensitive(ok);
         this._test.setSensitive(ok);
@@ -132,6 +147,7 @@ export default class FocusByPidExtension extends Extension {
     _unwatch = null;
     _watchedPath = null;
     _state = {status: 'missing'};
+    _updateTimer = 0;
 
     enable() {
         this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
@@ -178,9 +194,32 @@ export default class FocusByPidExtension extends Extension {
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator, 2);
         this._indicator.sync(this._state);
         this.refresh();
+
+        // Look for a new release a minute after login, then every 6 hours.
+        // The binary caches GitHub's answer, so this asks GitHub at most once
+        // per 6 hours; turned off by check_for_updates = false.
+        this._updateTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 60, () => {
+            this._checkUpdates();
+            this._updateTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 6 * 60 * 60, () => {
+                this._checkUpdates();
+                return GLib.SOURCE_CONTINUE;
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    async _checkUpdates() {
+        const st = this._state;
+        if (st.status !== 'ok' || st.config.check_for_updates === false)
+            return;
+        const info = await Cli.checkUpdate(false, this._cancellable);
+        this._indicator?.toggle.setUpdate(info);
     }
 
     _disableUi() {
+        if (this._updateTimer)
+            GLib.source_remove(this._updateTimer);
+        this._updateTimer = 0;
         this._cancellable?.cancel();
         this._cancellable = null;
         this._unwatch?.();

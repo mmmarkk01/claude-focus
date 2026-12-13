@@ -19,3 +19,8 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 # Quiet hours: suppress banner + sound during this local-time window
 # (auto-focus still runs). Format "HH:MM-HH:MM", may wrap past midnight.
 # quiet_hours = "22:00-08:00"
+
+# Let the GNOME Quick Settings tile check GitHub for a newer release (about
+# every 6 hours; it sends nothing but the request). `claude-focus update
+# --check` works either way.
+check_for_updates = true

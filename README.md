@@ -66,6 +66,8 @@ claude-focus config set notify_types permission_prompt,idle_prompt
 claude-focus config set quiet_hours 22:00-08:00
 claude-focus config unset quiet_hours # back to the default
 claude-focus config get --json        # machine-readable (what the UI reads)
+claude-focus update --check           # is a newer release out?
+claude-focus update                   # install it (release installs only)
 ```
 
 `config set` checks the value before writing, keeps the comments in your file, and writes atomically. A bad value exits non-zero and changes nothing. Changes take effect on the next notification — nothing to restart. The tile and the settings window watch the file, so a change made in one place shows up in the others.
@@ -148,7 +150,15 @@ tar xzf claude-focus-$ARCH-linux.tar.gz
 
 The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `gdbus`, `pw-play`) still come from your system.
 
-**Updating:** download the new tarball the same way, then run `./claude-focus/install.sh --bin --ext`. Your config and Claude Code settings are left as they are, and you're only asked to log out if the GNOME extension changed.
+**Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
+1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
+2. runs that release's `install.sh --bin --ext`
+
+Your config and Claude Code settings are left as they are, and you're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext`.
+
+**Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
+
+`claude-focus update` only replaces binaries installed from a release. A build from source says so and leaves itself alone (update it with `git pull && make update`). Pass `--force` to switch it to the prebuilt release.
 
 **Uninstalling:** `./claude-focus/uninstall.sh` (from any release's tarball).
 
@@ -242,7 +252,9 @@ Maintainers: a release is cut by pushing a tag, and GitHub Actions does the rest
    - test-installs each tarball with no Rust present
    - publishes a GitHub Release with the tarballs, `SHA256SUMS` and auto-generated notes
 
-The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) work — keep them stable.
+The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable.
+
+A tag with a hyphen (e.g. `v0.3.0-rc1`) is published as a **pre-release**. GitHub never treats a pre-release as "latest", so neither the install links nor `claude-focus update` will offer it. That makes it a safe way to trial a release (set `Cargo.toml` to the same `0.3.0-rc1` for that run). Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them.
 
 ## Using It Globally with Claude Code
 
@@ -344,6 +356,7 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
 | `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
+| `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
 | `quiet_hours` | `"HH:MM-HH:MM"` or unset | unset | Suppress banner + sound during this local-time window (auto-focus still runs, when `mode` includes focus); may wrap past midnight |
 
 ### Notification Types
@@ -391,7 +404,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, and both hooks (Notification and SessionStart) from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, update-check cache, and both hooks (Notification and SessionStart) from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 
@@ -435,6 +448,7 @@ claude-focus/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
+│   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
@@ -442,6 +456,7 @@ claude-focus/
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
+│   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── session_start.rs        # SessionStart title tagging
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/

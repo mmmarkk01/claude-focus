@@ -35,6 +35,11 @@ pub struct Config {
 
     #[serde(default)]
     pub quiet_hours: Option<String>,
+
+    /// Let the GNOME tile check GitHub for a newer release (about every 6
+    /// hours). Manual checks (`claude-focus update --check`) work either way.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
 }
 
 /// Every notification type Claude Code emits that claude-focus understands.
@@ -75,6 +80,7 @@ impl Default for Config {
             play_sound: false,
             sound_file: default_sound_file(),
             quiet_hours: None,
+            check_for_updates: true,
         }
     }
 }
