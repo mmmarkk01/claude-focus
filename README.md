@@ -428,6 +428,7 @@ This removes the binary, GNOME extension, and both hooks (Notification and Sessi
 
 ```
 claude-focus/
+├── LICENSE                     # MIT
 ├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit)
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
@@ -459,3 +460,7 @@ claude-focus/
     ├── ci.yml                  # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
     └── release.yml             # on a v* tag: CI, static builds, tarballs, GitHub Release
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 mmmarkk01.

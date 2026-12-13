@@ -271,7 +271,7 @@ TARBALL="$RB/dist/claude-focus-x86_64-linux.tar.gz"
 assert_eq      "package-release exits 0"        "$RC" "0"
 assert_present "tarball has the stable name"    "$TARBALL"
 LIST="$(tar tzf "$TARBALL")"
-for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION; do
+for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION LICENSE; do
   assert_contains "tarball contains $f" "$LIST" "claude-focus/$f"
 done
 mkdir -p "$RB/x" && tar -C "$RB/x" -xzf "$TARBALL"
