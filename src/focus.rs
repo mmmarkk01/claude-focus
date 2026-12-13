@@ -61,6 +61,26 @@ pub fn parse_focus_outcome(stdout: &str) -> FocusOutcome {
     }
 }
 
+/// Parse gdbus's reply for the legacy `HighlightByPid`, e.g. `"(true,)"`. That
+/// method can't tell whether the window was already focused, so a match is
+/// `Raised` — it never suppresses the banner.
+pub fn parse_legacy_outcome(stdout: &str) -> FocusOutcome {
+    let inner = stdout.trim().trim_start_matches('(').trim_end_matches(')');
+    match inner.trim_end_matches(',').trim() {
+        "true" => FocusOutcome::Raised,
+        "false" => FocusOutcome::NotFound,
+        _ => FocusOutcome::Unavailable,
+    }
+}
+
+/// Whether a failed gdbus call failed because the running extension has no
+/// such method — i.e. it predates `HighlightBySession` (the Shell still runs
+/// the old extension until the user logs out). Other failures, such as the
+/// extension not running at all, don't qualify: retrying would fail the same way.
+pub fn is_unknown_method_error(stderr: &str) -> bool {
+    stderr.contains("org.freedesktop.DBus.Error.UnknownMethod")
+}
+
 /// Whether the GNOME Shell extension backend should be used: GNOME desktop (from
 /// `XDG_CURRENT_DESKTOP`) AND `gdbus` present. GNOME-on-X11 works too (the
 /// extension is compositor-agnostic), so we gate on the desktop, not the session
@@ -159,6 +179,29 @@ mod tests {
         assert_eq!(parse_focus_outcome(""), FocusOutcome::Unavailable);
         assert_eq!(parse_focus_outcome("nonsense"), FocusOutcome::Unavailable);
         assert_eq!(parse_focus_outcome("(true)"), FocusOutcome::Unavailable);
+    }
+
+    #[test]
+    fn parses_legacy_highlight_by_pid_reply() {
+        assert_eq!(parse_legacy_outcome("(true,)\n"), FocusOutcome::Raised);
+        assert_eq!(parse_legacy_outcome("(false,)\n"), FocusOutcome::NotFound);
+        assert_eq!(parse_legacy_outcome(""), FocusOutcome::Unavailable);
+        assert_eq!(
+            parse_legacy_outcome("(true, true)"),
+            FocusOutcome::Unavailable
+        );
+    }
+
+    #[test]
+    fn only_unknown_method_errors_trigger_the_legacy_retry() {
+        assert!(is_unknown_method_error(
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such method 'HighlightBySession'\n"
+        ));
+        assert!(!is_unknown_method_error(
+            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable\n"
+        ));
+        assert!(!is_unknown_method_error("Error: Timeout was reached\n"));
+        assert!(!is_unknown_method_error(""));
     }
 
     #[test]

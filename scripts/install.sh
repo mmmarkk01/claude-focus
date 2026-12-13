@@ -42,7 +42,7 @@ do_bin() {
 }
 
 # Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
-SHELL_FILES=(metadata.json extension.js cli.js claude-focus-symbolic.svg)
+SHELL_FILES=(metadata.json extension.js cli.js windowMatch.js claude-focus-symbolic.svg)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
 

@@ -25,6 +25,9 @@ tagging each terminal's title with the Claude session id and matching that:
 - If no marker is present (you didn't opt in, older Claude Code, or a terminal
   that already has distinct PIDs), it falls back to PID + most-recently-focused —
   exactly the previous behavior. **Nothing regresses.**
+- Right after an update, GNOME Shell keeps running the old extension until you
+  log out. Until then the binary uses the old extension's PID matching, so focus
+  keeps working; `claude-focus doctor` warns that the old extension is still loaded.
 
 ### Enabling precise matching (opt-in)
 
@@ -45,6 +48,12 @@ the SessionStart hook and this env var are set.
 If the matched window is already focused, the extension skips the border/raise,
 and in `mode = both` the banner + sound are suppressed too — no flash or beep for
 the window you're already looking at. `test` always alerts.
+
+The banner is only dropped when claude-focus is sure the focused window is the
+session's: its title carries the session marker, or (with no marker) it's the
+only window with that PID. A guess never silences an alert. For example, the
+focused gnome-terminal window might be showing another tab while Claude asks for
+you in a background tab.
 
 ## Turning it on/off and configuring it
 
@@ -229,7 +238,7 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
+**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
 
 CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
@@ -458,12 +467,14 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── session_start.rs        # SessionStart title tagging
+│   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
 │   └── claude-focus-symbolic.svg  # Tile / top-bar icon
 ├── config/
 │   └── claude-focus.toml       # Default config template

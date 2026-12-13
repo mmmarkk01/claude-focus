@@ -123,7 +123,8 @@ fn test_plan(which: Option<&str>, notify_types: &[String]) -> Vec<(String, bool)
 /// code, intentionally BYPASSING both the notify_types allowlist AND the config
 /// `mode` gate (`force = true`) — `test` always exercises focus AND notify so
 /// you can confirm each leg. Highlights the invoking terminal (the /proc walk
-/// starts from this process).
+/// starts from this process, and `CLAUDE_CODE_SESSION_ID`, when set, picks the
+/// exact window by its title marker).
 fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let config = config::load_config();
     let cwd = std::env::current_dir()
@@ -132,6 +133,9 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if !config.enabled {
         println!("note: claude-focus is off — real notifications are ignored (`claude-focus on` to enable)");
     }
+    // Run from inside Claude Code (`!claude-focus test`), this targets that
+    // session's own window by its title marker, like a real notification.
+    let session_id = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let plan = test_plan(which, &config.notify_types);
     for (ty, in_allowlist) in plan {
         let note = if in_allowlist {
@@ -140,7 +144,14 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
             "  (not in your notify_types — forcing anyway)"
         };
         println!("→ firing {ty}{note}");
-        dispatch(&ty, "", cwd.as_deref(), None, &config, true);
+        dispatch(
+            &ty,
+            "",
+            cwd.as_deref(),
+            session_id.as_deref(),
+            &config,
+            true,
+        );
         std::thread::sleep(std::time::Duration::from_millis(800));
     }
     Ok(())

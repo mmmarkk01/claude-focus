@@ -61,21 +61,31 @@ fn on_path(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn dbus_name_owned() -> bool {
+/// The running extension's D-Bus introspection XML, or `None` when nothing
+/// owns the name (extension not loaded).
+fn dbus_introspect() -> Option<String> {
     Command::new("gdbus")
         .args([
             "introspect",
             "--session",
+            "--xml",
             "--dest",
             "org.gnome.Shell.Extensions.FocusByPid",
             "--object-path",
             "/org/gnome/Shell/Extensions/FocusByPid",
         ])
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Whether the running extension has `HighlightBySession`. Without it (an
+/// extension loaded before an update, until the user logs out) the binary falls
+/// back to `HighlightByPid`: focus still works, but not per-session.
+pub fn supports_session_matching(introspection: &str) -> bool {
+    introspection.contains("\"HighlightBySession\"")
 }
 
 fn extension_enabled() -> bool {
@@ -173,11 +183,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // D-Bus service owned (depends on gdbus; report once).
     if gdbus {
+        let introspection = dbus_introspect();
         line(
-            dbus_name_owned(),
+            introspection.is_some(),
             "FocusByPid D-Bus service owned",
             "log out/in or restart GNOME Shell to load the extension",
         );
+        if let Some(xml) = introspection {
+            warn_line(
+                supports_session_matching(&xml),
+                "running extension matches windows per session",
+                "the Shell is still running an older extension (windows are matched by PID only) — log out/in to load the new one",
+            );
+        }
     }
 
     // Extension enabled.
@@ -233,6 +251,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn session_matching_detected_from_introspection_xml() {
+        let new = r#"<node><interface name="org.gnome.Shell.Extensions.FocusByPid"><method name="HighlightByPid"/><method name="HighlightBySession"/></interface></node>"#;
+        let old = r#"<node><interface name="org.gnome.Shell.Extensions.FocusByPid"><method name="HighlightByPid"/></interface></node>"#;
+        assert!(super::supports_session_matching(new));
+        assert!(!super::supports_session_matching(old));
+    }
+
     use super::*;
 
     const EXPECTED: &str = "/home/u/.local/bin/claude-focus";
