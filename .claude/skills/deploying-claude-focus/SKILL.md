@@ -10,7 +10,8 @@ description: Use when deploying, installing, or redeploying local claude-focus c
 claude-focus has two deployable artifacts with very different deploy costs. Get this wrong and you'll tell the user a change is "live" when it isn't.
 
 - **Binary** (`src/*.rs`): hot-swaps **instantly**. The Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the next notification. No restart.
-- **GNOME extension** (`extension/extension.js`, `metadata.json`): copying the file is **not enough**. GNOME Shell already has the old code loaded; on **Wayland** you cannot hot-reload (`Alt+F2 → r` is X11-only), so the user **must log out and back in**.
+- **Settings window** (`extension/prefs.js`): runs in its own process — the user just closes and reopens it. No log-out.
+- **GNOME extension** (`extension/extension.js`, `cli.js`, the icon, `metadata.json`): copying the file is **not enough**. GNOME Shell already has the old code loaded; on **Wayland** you cannot hot-reload (`Alt+F2 → r` is X11-only), so the user **must log out and back in**.
 
 ## Quick reference
 
@@ -19,7 +20,8 @@ Run from the repo root. `make help` lists every target; see the README "Updating
 | You changed | Run | Then the user must… |
 |---|---|---|
 | Rust (`src/*.rs`) | `make bin` | nothing — trigger a Claude Code notification to test |
-| Extension (`extension.js`) | `make ext` | **log out / log in** (Wayland) before it's live |
+| Extension (`extension.js`, `cli.js`, icon) | `make ext` | **log out / log in** (Wayland) before it's live |
+| Settings window only (`prefs.js`) | `make ext` | close and reopen the settings window |
 | Both | `make update` | log out / log in (for the extension half) |
 | First-time setup | `make install` | log out / log in once for the extension |
 
@@ -27,7 +29,7 @@ Run from the repo root. `make help` lists every target; see the README "Updating
 
 If you deployed an **extension** change, you MUST tell the user, in your reply, that they have to **log out and back in** for it to take effect — the change is NOT live until they do. Never report an extension change as done / live / ready-to-test without this.
 
-`make ext` helps: it prints `Log out/in to load the updated extension.` when it detects a change, or `Extension unchanged — nothing to reload.` when the files already match.
+`make ext` helps: it prints `Log out/in to load the updated extension.` when a Shell-loaded file changed, `Settings window updated — reopen it…` when only `prefs.js` changed, or `Extension unchanged — nothing to reload.` when the files already match.
 
 ## Gotchas
 

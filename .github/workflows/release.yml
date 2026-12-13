@@ -1,0 +1,130 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching Cargo.toml's version) to publish a GitHub
+# Release with prebuilt tarballs. See README "Releasing".
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    name: tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare tag and crate version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$TAG" != "v$crate" ]; then
+            echo "Tag $TAG doesn't match Cargo.toml version $crate (expected v$crate)." >&2
+            exit 1
+          fi
+
+  ci:
+    name: checks
+    needs: check-version
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: build ${{ matrix.arch }}
+    needs: ci
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build static binary
+        env:
+          # Marks the binary as a release build, so `claude-focus update` will
+          # replace it (source builds are left to git pull && make update).
+          CLAUDE_FOCUS_CHANNEL: release
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check it is static and runs
+        env:
+          BIN: target/${{ matrix.target }}/release/claude-focus
+        run: |
+          file "$BIN"
+          file "$BIN" | grep -q 'statically linked\|static-pie linked'
+          "$BIN" --version
+
+      - name: Package
+        run: |
+          # Stamp files with the tagged commit's time (reproducible tarballs).
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            scripts/package-release.sh "target/${{ matrix.target }}/release/claude-focus" "${{ matrix.arch }}" dist
+
+      - name: Install from the tarball (no cargo on PATH)
+        run: |
+          mkdir -p "$RUNNER_TEMP/try" && tar -C "$RUNNER_TEMP/try" -xzf dist/claude-focus-${{ matrix.arch }}-linux.tar.gz
+          home="$RUNNER_TEMP/home"; mkdir -p "$home"
+          env -u XDG_CONFIG_HOME HOME="$home" PATH=/usr/bin:/bin \
+            "$RUNNER_TEMP/try/claude-focus/install.sh" </dev/null
+          "$home/.local/bin/claude-focus" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: claude-focus-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # A tag like v0.3.0-rc1 is published as a pre-release, so it never
+          # becomes "latest" (what the install links and `claude-focus update` use).
+          pre=()
+          case "$TAG" in *-*) pre=(--prerelease) ;; esac
+          gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "claude-focus $TAG" \
+            --generate-notes \
+            --verify-tag \
+            "${pre[@]}"

@@ -8,7 +8,23 @@ EXT_DIR="${EXT_DIR:-$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claud
 CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-focus}"
 SETTINGS_FILE="${SETTINGS_FILE:-$HOME/.claude/settings.json}"
 
+# A release tarball ships a prebuilt binary at bin/claude-focus; a source
+# checkout doesn't, and builds one with cargo.
+PREBUILT_BIN="$PROJECT_DIR/bin/claude-focus"
+PREBUILT=0
+[ -f "$PREBUILT_BIN" ] && PREBUILT=1
+
 do_build() {
+    if [ "$PREBUILT" -eq 1 ]; then
+        echo "==> Using prebuilt binary ($PREBUILT_BIN)..."
+        # Catch a tarball for the wrong CPU before it replaces a working binary.
+        if ! "$PREBUILT_BIN" --version >/dev/null 2>&1; then
+            echo "    ERROR: the prebuilt binary doesn't run on this machine ($(uname -m))." >&2
+            echo "    Download the tarball for your architecture, or build from source." >&2
+            exit 1
+        fi
+        return
+    fi
     echo "==> Building claude-focus..."
     ( cd "$PROJECT_DIR" && cargo build --release )
 }
@@ -16,23 +32,41 @@ do_build() {
 do_bin() {
     echo "==> Installing binary to $BIN_DIR..."
     mkdir -p "$BIN_DIR"
-    cp "$PROJECT_DIR/target/release/claude-focus" "$BIN_DIR/claude-focus"
-    chmod +x "$BIN_DIR/claude-focus"
+    local src="$PROJECT_DIR/target/release/claude-focus"
+    [ "$PREBUILT" -eq 1 ] && src="$PREBUILT_BIN"
+    # Copy then rename, so a Claude Code hook firing mid-update never runs a
+    # half-written binary.
+    cp "$src" "$BIN_DIR/.claude-focus.new"
+    chmod +x "$BIN_DIR/.claude-focus.new"
+    mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
+
+# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
+SHELL_FILES=(metadata.json extension.js cli.js claude-focus-symbolic.svg)
+# Loaded by the separate preferences process: reopening the window is enough.
+PREFS_FILES=(prefs.js)
 
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local changed=0 f
-    for f in metadata.json extension.js; do
+    local shell_changed=0 prefs_changed=0 f
+    for f in "${SHELL_FILES[@]}"; do
         if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            changed=1
+            shell_changed=1
         fi
     done
-    cp "$PROJECT_DIR/extension/metadata.json" "$EXT_DIR/"
-    cp "$PROJECT_DIR/extension/extension.js" "$EXT_DIR/"
-    if [ "$changed" -eq 1 ]; then
+    for f in "${PREFS_FILES[@]}"; do
+        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            prefs_changed=1
+        fi
+    done
+    for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
+        cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
+    done
+    if [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
+    elif [ "$prefs_changed" -eq 1 ]; then
+        echo "    Settings window updated — reopen it to see the change (no log-out needed)."
     else
         echo "    Extension unchanged — nothing to reload."
     fi
@@ -50,12 +84,33 @@ do_config() {
 }
 
 do_hook() {
-    echo "==> Merging hook into Claude Code settings..."
+    echo "==> Merging hooks into Claude Code settings..."
     mkdir -p "$(dirname "$SETTINGS_FILE")"
-    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" python3 - <<'PY'
+
+    # Opt-in: precise multi-window matching needs Claude's dynamic title OFF so
+    # our session-id title tag persists. Prompt only on a real terminal;
+    # non-interactive installs never change the user's Claude behavior.
+    local disable_title=0 ans=""
+    if [ -t 0 ]; then
+        echo ""
+        echo "    Precise multi-window matching tags each terminal's title with the Claude"
+        echo "    session id and matches it. It needs Claude's own dynamic title OFF"
+        echo "    (CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1); your title becomes e.g."
+        echo "    'claude · myproject [cf:1a2b3c4d]'. Without it, claude-focus still works"
+        echo "    but falls back to best-effort PID matching for gnome-terminal windows."
+        # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
+        # `set -e` would abort the install half-done — treat it as "default N".
+        read -r -p "    Enable precise window matching? [y/N] " ans || true
+        case "$ans" in [Yy]*) disable_title=1 ;; esac
+    else
+        echo "    (non-interactive: leaving Claude's title untouched; PID fallback in use)"
+    fi
+
+    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" DISABLE_TITLE="$disable_title" python3 - <<'PY'
 import json, os, stat, tempfile
 settings_file = os.environ['SETTINGS_FILE']
 hook_command = os.path.join(os.environ['BIN_DIR'], 'claude-focus')
+disable_title = os.environ.get('DISABLE_TITLE') == '1'
 
 settings = {}
 if os.path.exists(settings_file):
@@ -75,17 +130,48 @@ if os.path.exists(settings_file):
             % settings_file
         )
 
-hook_entry = {'matcher': '*', 'hooks': [{'type': 'command', 'command': hook_command}]}
-hooks = settings.setdefault('hooks', {})
-notifications = hooks.setdefault('Notification', [])
-already_present = any(
-    any(h.get('command') == hook_command for h in entry.get('hooks', []))
-    for entry in notifications
-)
-if already_present:
-    print('    Hook already present, skipping')
+changed = False
+
+
+def ensure_hook(event, with_matcher):
+    global changed
+    entries = settings.setdefault('hooks', {}).setdefault(event, [])
+    if not isinstance(entries, list):
+        raise SystemExit(
+            "    ERROR: %s has a non-list hooks.%s.\n"
+            "    Fix it or back it up, then re-run install. Left it untouched."
+            % (settings_file, event)
+        )
+    present = any(
+        any(h.get('command') == hook_command for h in entry.get('hooks', []))
+        for entry in entries
+    )
+    if present:
+        print('    %s hook already present, skipping' % event)
+        return
+    entry = {'hooks': [{'type': 'command', 'command': hook_command}]}
+    if with_matcher:
+        entry['matcher'] = '*'
+    entries.append(entry)
+    print('    %s hook added' % event)
+    changed = True
+
+
+ensure_hook('Notification', True)
+ensure_hook('SessionStart', False)
+
+if disable_title:
+    env = settings.setdefault('env', {})
+    if env.get('CLAUDE_CODE_DISABLE_TERMINAL_TITLE') != '1':
+        env['CLAUDE_CODE_DISABLE_TERMINAL_TITLE'] = '1'
+        print('    Set CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 (precise window matching enabled)')
+        changed = True
+    else:
+        print('    CLAUDE_CODE_DISABLE_TERMINAL_TITLE already set')
 else:
-    notifications.append(hook_entry)
+    print('    Left Claude title behavior unchanged (precise matching off; PID fallback)')
+
+if changed:
     # Atomic write: temp file in the same dir + os.replace, so a crash never
     # truncates the user's Claude settings.
     d = os.path.dirname(settings_file) or '.'
@@ -102,7 +188,9 @@ else:
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
-    print('    Hook added to', settings_file)
+    print('    Wrote', settings_file)
+else:
+    print('    No settings changes needed')
 PY
 }
 
@@ -119,20 +207,32 @@ do_enable() {
 preflight() {
     echo "==> Checking dependencies..."
     local missing_hard=0 dep pkg
-    if ! command -v cargo &>/dev/null; then
+    if [ "$PREBUILT" -eq 0 ] && ! command -v cargo &>/dev/null; then
         echo "    [FAIL] cargo not found — install Rust: https://rustup.rs" >&2
+        echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
-    for dep in notify-send gdbus pw-play; do
+    for dep in notify-send gdbus; do
         if ! command -v "$dep" &>/dev/null; then
             case "$dep" in
                 notify-send) pkg="libnotify-bin" ;;
                 gdbus)       pkg="libglib2.0-bin" ;;
-                pw-play)     pkg="pipewire-bin (or set play_sound=false)" ;;
             esac
             echo "    [warn] $dep not found — sudo apt install $pkg"
         fi
     done
+    # Sound works with any player the hook knows (SOUND_PLAYERS in
+    # src/notify.rs, same order); only warn when none is installed.
+    local player found_player=""
+    for player in pw-play paplay canberra-gtk-play ffplay; do
+        if command -v "$player" &>/dev/null; then
+            found_player="$player"
+            break
+        fi
+    done
+    if [ -z "$found_player" ]; then
+        echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
+    fi
     if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! printf '%s' "${XDG_CURRENT_DESKTOP:-}" | grep -qi gnome; then
         echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
     fi
@@ -160,6 +260,7 @@ Usage: install.sh [--bin] [--ext]
 
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
+               (from a release tarball: installs its prebuilt binary, no build)
   --ext        Reinstall the GNOME extension only (relogin notice if it changed)
   -h, --help   Show this help
 

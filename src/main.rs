@@ -1,8 +1,11 @@
 mod config;
+mod config_cmd;
 mod dbus;
 mod doctor;
+mod focus;
 mod notify;
 mod process_tree;
+mod update;
 
 use config::Mode;
 use serde::Deserialize;
@@ -27,6 +30,11 @@ fn main() {
     // Always exit 0 — never block Claude Code.
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match parse_args(&args) {
+        // Config commands are driven by the UI, which needs a real exit code to
+        // tell success from failure. Only the hook path must always exit 0.
+        Command::Config(cmd) => exit_on_err(cmd.and_then(config_cmd::run)),
+        Command::Enable(on) => exit_on_err(config_cmd::set_enabled(on)),
+        Command::Update(cmd) => exit_on_err(cmd.and_then(update::run)),
         Command::Hook => run(),
         Command::Version => {
             println!("claude-focus {}", env!("CARGO_PKG_VERSION"));
@@ -44,9 +52,22 @@ fn main() {
     }
 }
 
+fn exit_on_err(r: Result<(), String>) -> ! {
+    match r {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("claude-focus: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Command {
     Hook,
+    Config(Result<config_cmd::ConfigCmd, String>),
+    Enable(bool),
+    Update(Result<update::UpdateCmd, String>),
     Version,
     Test(Option<String>),
     Doctor,
@@ -61,6 +82,10 @@ fn parse_args(args: &[String]) -> Command {
         None | Some("hook") => Command::Hook,
         Some("--version") | Some("-V") => Command::Version,
         Some("doctor") => Command::Doctor,
+        Some("config") => Command::Config(config_cmd::parse(&args[1..])),
+        Some("update") => Command::Update(update::parse(&args[1..])),
+        Some("on") => Command::Enable(true),
+        Some("off") => Command::Enable(false),
         Some("test") => Command::Test(args.get(1).cloned()),
         Some("--help") | Some("-h") => Command::Help,
         Some(_) => Command::Help,
@@ -74,23 +99,19 @@ fn print_help() {
          claude-focus            Run as a Claude Code Notification hook (reads JSON on stdin)\n  \
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
          claude-focus doctor     Check deps, config, extension, and hook registration\n  \
+         claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
+         claude-focus update     Install the latest release (`update --check` to just look)\n  \
+         claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-const ALL_TYPES: [&str; 4] = [
-    "permission_prompt",
-    "idle_prompt",
-    "elicitation_dialog",
-    "auth_success",
-];
-
 /// Build the (type, in_allowlist) list `test` will fire. Pure, for testing.
 fn test_plan(which: Option<&str>, notify_types: &[String]) -> Vec<(String, bool)> {
     let types: Vec<&str> = match which {
         Some(t) => vec![t],
-        None => ALL_TYPES.to_vec(),
+        None => config::ALL_TYPES.to_vec(),
     };
     types
         .into_iter()
@@ -108,6 +129,9 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().into_owned());
+    if !config.enabled {
+        println!("note: claude-focus is off — real notifications are ignored (`claude-focus on` to enable)");
+    }
     let plan = test_plan(which, &config.notify_types);
     for (ty, in_allowlist) in plan {
         let note = if in_allowlist {
@@ -116,7 +140,7 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
             "  (not in your notify_types — forcing anyway)"
         };
         println!("→ firing {ty}{note}");
-        dispatch(&ty, "", cwd.as_deref(), &config, true);
+        dispatch(&ty, "", cwd.as_deref(), None, &config, true);
         std::thread::sleep(std::time::Duration::from_millis(800));
     }
     Ok(())
@@ -126,12 +150,31 @@ fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
     doctor::run()
 }
 
+/// SessionStart hook: tag the terminal title so the extension can later match
+/// this exact window. Prints the JSON Claude Code consumes, then exits 0.
+fn run_session_start(input: &HookInput) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(json) =
+        session_start_terminal_sequence(input.session_id.as_deref(), input.cwd.as_deref())
+    {
+        println!("{json}");
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input)?;
 
     let hook_input: HookInput = serde_json::from_str(&input)?;
+
+    if hook_input.hook_event_name.as_deref() == Some("SessionStart") {
+        return run_session_start(&hook_input);
+    }
+
     let config = config::load_config();
+    if !config.enabled {
+        return Ok(());
+    }
 
     let notification_type = hook_input.notification_type.as_deref().unwrap_or("");
     let message = hook_input.message.as_deref().unwrap_or("");
@@ -144,6 +187,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         notification_type,
         message,
         hook_input.cwd.as_deref(),
+        hook_input.session_id.as_deref(),
         &config,
         false,
     );
@@ -158,6 +202,26 @@ fn should_act(notification_type: &str, notify_types: &[String]) -> bool {
     notify_types.iter().any(|t| t == notification_type)
 }
 
+/// The window title set for a Claude session: `claude · <project> [cf:<id8>]`,
+/// or `claude [cf:<id8>]` when there is no project dir. The bracketed marker is
+/// what the extension matches.
+fn session_start_title(cwd: Option<&str>, marker: &str) -> String {
+    match cwd.and_then(notify::project_basename) {
+        Some(project) => format!("claude \u{00b7} {project} {marker}"),
+        None => format!("claude {marker}"),
+    }
+}
+
+/// Build the SessionStart hook's JSON stdout: a top-level `terminalSequence`
+/// carrying an OSC 2 (window title) escape, BEL-terminated. `None` when there is
+/// no session id to tag (then no title is set and matching uses the PID fallback).
+fn session_start_terminal_sequence(session_id: Option<&str>, cwd: Option<&str>) -> Option<String> {
+    let marker = session_id.and_then(focus::session_marker)?;
+    let title = session_start_title(cwd, &marker);
+    let osc = format!("\u{1b}]2;{title}\u{7}");
+    Some(serde_json::json!({ "terminalSequence": osc }).to_string())
+}
+
 /// Perform the focus and/or notify actions for a notification.
 /// Shared by the real hook path (`force = false`, honors `mode`) and the
 /// `test` subcommand (`force = true`, fires BOTH legs regardless of `mode`).
@@ -165,18 +229,33 @@ fn dispatch(
     notification_type: &str,
     message: &str,
     cwd: Option<&str>,
+    session_id: Option<&str>,
     config: &config::Config,
     force: bool,
 ) {
     let should_focus = force || config.mode == Mode::Both || config.mode == Mode::FocusOnly;
     let should_notify = force || config.mode == Mode::Both || config.mode == Mode::NotifyOnly;
 
-    if should_focus {
-        if let Some(pid) = process_tree::find_terminal_pid() {
-            dbus::highlight_window(pid, config.notification_timeout_ms);
+    let outcome = if should_focus {
+        let target = focus::FocusTarget {
+            pid: process_tree::find_terminal_pid(),
+            session_marker: session_id.and_then(focus::session_marker),
+            duration_ms: config.notification_timeout_ms,
+        };
+        let focuser = focus::detect_focuser();
+        if should_notify {
+            // Need the result to gate notify (4.3b): synchronous, bounded call.
+            focuser.focus(&target)
+        } else {
+            // Focus-only: nothing to gate — keep the fast fire-and-forget path.
+            focuser.focus_detached(&target);
+            focus::FocusOutcome::Unavailable
         }
-    }
-    if should_notify {
+    } else {
+        focus::FocusOutcome::Unavailable
+    };
+
+    if should_notify && !focus::focus_suppresses_notify(&outcome, force) {
         notify::send_notification(notification_type, message, cwd, config, force);
     }
 }
@@ -217,13 +296,43 @@ mod tests {
 
     #[test]
     fn version_flag_parses() {
-        assert!(matches!(parse_args(&["--version".to_string()]), Command::Version));
+        assert!(matches!(
+            parse_args(&["--version".to_string()]),
+            Command::Version
+        ));
         assert!(matches!(parse_args(&["-V".to_string()]), Command::Version));
     }
 
     #[test]
     fn doctor_parses() {
-        assert!(matches!(parse_args(&["doctor".to_string()]), Command::Doctor));
+        assert!(matches!(
+            parse_args(&["doctor".to_string()]),
+            Command::Doctor
+        ));
+    }
+
+    #[test]
+    fn on_off_parse() {
+        assert!(matches!(
+            parse_args(&["on".to_string()]),
+            Command::Enable(true)
+        ));
+        assert!(matches!(
+            parse_args(&["off".to_string()]),
+            Command::Enable(false)
+        ));
+    }
+
+    #[test]
+    fn config_parses() {
+        assert!(matches!(
+            parse_args(&["config".to_string(), "path".to_string()]),
+            Command::Config(Ok(config_cmd::ConfigCmd::Path))
+        ));
+        assert!(matches!(
+            parse_args(&["config".to_string(), "bogus".to_string()]),
+            Command::Config(Err(_))
+        ));
     }
 
     #[test]
@@ -236,7 +345,10 @@ mod tests {
 
     #[test]
     fn test_without_type_parses() {
-        assert!(matches!(parse_args(&["test".to_string()]), Command::Test(None)));
+        assert!(matches!(
+            parse_args(&["test".to_string()]),
+            Command::Test(None)
+        ));
     }
 
     #[test]
@@ -255,5 +367,46 @@ mod tests {
     fn test_plan_single_type() {
         let plan = test_plan(Some("idle_prompt"), &[]);
         assert_eq!(plan, vec![("idle_prompt".to_string(), false)]);
+    }
+
+    #[test]
+    fn session_start_title_includes_project_and_marker() {
+        assert_eq!(
+            session_start_title(Some("/home/u/git_repos/claude-focus"), "[cf:50613d2b]"),
+            "claude · claude-focus [cf:50613d2b]"
+        );
+    }
+
+    #[test]
+    fn session_start_title_without_project() {
+        assert_eq!(session_start_title(None, "[cf:abc]"), "claude [cf:abc]");
+        assert_eq!(
+            session_start_title(Some("/"), "[cf:abc]"),
+            "claude [cf:abc]"
+        );
+    }
+
+    #[test]
+    fn session_start_sequence_is_osc2_json_with_marker() {
+        let json = session_start_terminal_sequence(
+            Some("50613d2b-7490-497a-965c-6992e1bc7d45"),
+            Some("/home/u/git_repos/claude-focus"),
+        )
+        .expect("a session id yields a sequence");
+        // Parse it back and check the exact OSC 2 string.
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v["terminalSequence"].as_str().unwrap(),
+            "\u{1b}]2;claude · claude-focus [cf:50613d2b]\u{7}"
+        );
+    }
+
+    #[test]
+    fn session_start_sequence_none_without_session_id() {
+        assert_eq!(session_start_terminal_sequence(None, Some("/tmp")), None);
+        assert_eq!(
+            session_start_terminal_sequence(Some(""), Some("/tmp")),
+            None
+        );
     }
 }

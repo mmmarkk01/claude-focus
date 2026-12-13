@@ -21,8 +21,7 @@ make_sandbox() {
   PROJECT_DIR="$SB/project"; BIN_DIR="$SB/bin"; EXT_DIR="$SB/ext"
   CONFIG_DIR="$SB/config"; SETTINGS_FILE="$SB/claude/settings.json"
   mkdir -p "$PROJECT_DIR/extension" "$PROJECT_DIR/config"
-  cp "$REPO/extension/metadata.json"  "$PROJECT_DIR/extension/"
-  cp "$REPO/extension/extension.js"   "$PROJECT_DIR/extension/"
+  cp "$REPO"/extension/* "$PROJECT_DIR/extension/"
   cp "$REPO/config/claude-focus.toml" "$PROJECT_DIR/config/"
   mkdir -p "$SB/fakebin"
   # Fake cargo writes an executable stub binary that answers `doctor` (so the
@@ -55,6 +54,11 @@ assert_eq       "full install exits 0"              "$RC" "0"
 assert_present  "full install creates binary"        "$BIN_DIR/claude-focus"
 assert_present  "full install creates extension.js"  "$EXT_DIR/extension.js"
 assert_present  "full install creates metadata.json" "$EXT_DIR/metadata.json"
+assert_present  "full install creates prefs.js"      "$EXT_DIR/prefs.js"
+assert_present  "full install creates cli.js"        "$EXT_DIR/cli.js"
+assert_present  "full install creates icon"         "$EXT_DIR/claude-focus-symbolic.svg"
+assert_contains "config template has master switch" "$(cat "$CONFIG_DIR/config.toml")" "enabled = true"
+assert_contains "config template has update checks" "$(cat "$CONFIG_DIR/config.toml")" "check_for_updates = true"
 assert_present  "full install creates config"        "$CONFIG_DIR/config.toml"
 assert_present  "full install writes settings"       "$SETTINGS_FILE"
 assert_contains "settings reference the hook path"   "$(cat "$SETTINGS_FILE")" "$BIN_DIR/claude-focus"
@@ -112,7 +116,32 @@ assert_contains "unchanged --ext says nothing to reload" "$OUT" "nothing to relo
 echo "// changed" >> "$PROJECT_DIR/extension/extension.js"
 run_install --ext                                   # now the source differs
 assert_contains "changed --ext says relogin" "$OUT" "Log out/in to load"
+echo "// prefs only" >> "$PROJECT_DIR/extension/prefs.js"
+run_install --ext                                   # only the settings window changed
+assert_contains     "prefs-only --ext says reopen"      "$OUT" "reopen it"
+assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
+echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
+run_install --ext                                   # cli.js is loaded by the Shell too
+assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
 rm -rf "$SB"
+
+echo "== check-extension-version.sh: any extension/ file counts =="
+VB="$(mktemp -d)"
+if ! (
+  cd "$VB" && git init -q && git config user.email t@t && git config user.name t
+  mkdir extension && cp "$REPO"/extension/* extension/
+  git add -A && git -c commit.gpgsign=false commit -qm base
+); then
+  bad "check-extension-version setup: scratch git commit failed"
+fi
+echo "// x" >> "$VB/extension/prefs.js"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "prefs.js change without bump fails" "$VRC" "1"
+assert_contains "failure names the rule"             "$VOUT" "did not increase"
+sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "prefs.js change with bump passes"   "$VRC" "0"
+rm -rf "$VB"
 
 echo "== install.sh: malformed settings.json fails loudly, leaves file intact =="
 make_sandbox
@@ -165,7 +194,18 @@ run_install                                  # first install: hook appended
 run_install                                  # second install: already present
 assert_eq       "reinstall exits 0"               "$RC" "0"
 assert_contains "reinstall says already present"  "$OUT" "already present"
-assert_eq       "hook present exactly once"       "$(grep -c "$BIN_DIR/claude-focus" "$SETTINGS_FILE")" "1"
+# Count per event: Notification and SessionStart both use the same command,
+# so a raw line count would see two even when each is present once.
+hook_count() {
+  python3 -c '
+import json, sys
+s = json.load(open(sys.argv[1]))
+print(sum(h.get("command") == sys.argv[3]
+          for e in s["hooks"].get(sys.argv[2], []) for h in e.get("hooks", [])))
+' "$SETTINGS_FILE" "$1" "$BIN_DIR/claude-focus"
+}
+assert_eq       "Notification hook present exactly once" "$(hook_count Notification)" "1"
+assert_eq       "SessionStart hook present exactly once" "$(hook_count SessionStart)" "1"
 rm -rf "$SB"
 
 echo "== install.sh: preflight hard-fails when cargo is missing =="
@@ -184,6 +224,114 @@ OUT="$(PATH="$CLEAN" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" \
 assert_eq       "missing cargo exits 1"        "$RC" "1"
 assert_contains "missing cargo names rustup"   "$OUT" "rustup"
 assert_absent   "missing cargo builds nothing" "$BIN_DIR/claude-focus"
+rm -rf "$SB"
+
+echo "== uninstall.sh: removes both hooks, keeps other hooks =="
+make_sandbox
+UH="$SB/home"; mkdir -p "$UH/.claude"
+printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}' > "$UH/.claude/settings.json"
+OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
+assert_contains "sandbox install registered SessionStart" "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
+# Simulate: another tool's hook sharing an entry with ours, and precise
+# window matching having been accepted at install time.
+python3 - "$UH/.claude/settings.json" "$UH/.local/bin/claude-focus" <<'PY'
+import json, sys
+p, cmd = sys.argv[1], sys.argv[2]
+s = json.load(open(p))
+s["hooks"]["Notification"] = [{"matcher": "*", "hooks": [
+    {"type": "command", "command": cmd},
+    {"type": "command", "command": "shared-entry-tool"}]}]
+s.setdefault("env", {})["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
+json.dump(s, open(p, "w"))
+PY
+mkdir -p "$UH/.cache/claude-focus" && echo '{}' > "$UH/.cache/claude-focus/update-check.json"
+OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+assert_eq           "uninstall exits 0"                  "$RC" "0"
+assert_contains     "uninstall reports both hooks"       "$OUT" "Notification and SessionStart"
+assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
+assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
+assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/settings.json")" "shared-entry-tool"
+assert_not_contains "terminal-title override removed"    "$(cat "$UH/.claude/settings.json")" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+assert_contains     "uninstall says title is back"       "$OUT" "terminal title is back"
+assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
+assert_absent       "uninstall removes the update cache" "$UH/.cache/claude-focus"
+assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
+rm -rf "$SB"
+
+echo "== release tarball: package-release.sh + install without cargo =="
+RB="$(mktemp -d)"
+cat > "$RB/fake-bin" <<'BIN'
+#!/usr/bin/env bash
+case "$1" in
+  --version) echo "claude-focus fake" ;;
+  doctor) echo "claude-focus doctor (stub) — DOCTOR RAN" ;;
+esac
+exit 0
+BIN
+chmod +x "$RB/fake-bin"
+OUT="$(bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" x86_64 "$RB/dist" 2>&1)"; RC=$?
+TARBALL="$RB/dist/claude-focus-x86_64-linux.tar.gz"
+assert_eq      "package-release exits 0"        "$RC" "0"
+assert_present "tarball has the stable name"    "$TARBALL"
+LIST="$(tar tzf "$TARBALL")"
+for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION LICENSE; do
+  assert_contains "tarball contains $f" "$LIST" "claude-focus/$f"
+done
+mkdir -p "$RB/x" && tar -C "$RB/x" -xzf "$TARBALL"
+CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -n1)"
+assert_eq "VERSION matches Cargo.toml" "$(cat "$RB/x/claude-focus/VERSION")" "$CARGO_VERSION"
+OUT="$(bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" sparc "$RB/dist" 2>&1)"; RC=$?
+assert_eq "unknown arch rejected" "$RC" "1"
+
+# Install from the unpacked tarball with no cargo anywhere on PATH.
+RCLEAN="$RB/cleanbin"; mkdir -p "$RCLEAN"
+for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+  p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$RCLEAN/$t"
+done
+RH="$RB/home"; mkdir -p "$RH"
+rel_install() {
+  OUT="$(env -u XDG_CONFIG_HOME HOME="$RH" PATH="$RCLEAN" bash "$RB/x/claude-focus/install.sh" "$@" </dev/null 2>&1)"; RC=$?
+}
+rel_install
+assert_eq       "release install exits 0 without cargo" "$RC" "0"
+assert_contains "release install uses prebuilt"         "$OUT" "Using prebuilt binary"
+assert_not_contains "release install never builds"      "$OUT" "Building claude-focus"
+assert_eq       "installed binary is the prebuilt one"  "$(cmp -s "$RB/fake-bin" "$RH/.local/bin/claude-focus" && echo same)" "same"
+assert_present  "release install adds the extension"    "$RH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/prefs.js"
+assert_contains "release install runs doctor"           "$OUT" "DOCTOR RAN"
+assert_eq "no temp binary left behind" "$(find "$RH/.local/bin" -name '.claude-focus.new' | wc -l | tr -d ' ')" "0"
+
+# Updating = running the next tarball's installer with --bin --ext.
+rel_install --bin --ext
+assert_eq       "update from tarball exits 0"           "$RC" "0"
+assert_contains "same tarball: nothing to reload"       "$OUT" "nothing to reload"
+
+# A tarball for the wrong CPU must not replace a working binary.
+printf '#!/usr/bin/env bash\nexit 126\n' > "$RB/x/claude-focus/bin/claude-focus"
+rel_install --bin
+assert_eq       "wrong-arch binary aborts"              "$RC" "1"
+assert_contains "wrong-arch explains"                   "$OUT" "doesn't run on this machine"
+assert_eq       "working binary left in place"          "$(cmp -s "$RB/fake-bin" "$RH/.local/bin/claude-focus" && echo same)" "same"
+rm -rf "$RB"
+
+echo "== install.sh: sound-player preflight accepts any supported player =="
+make_sandbox
+SCLEAN="$SB/soundbin"; mkdir -p "$SCLEAN"
+for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+  p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$SCLEAN/$t"
+done
+cp "$SB/fakebin/cargo" "$SB/fakebin/gnome-extensions" "$SCLEAN/"
+sound_install() {
+  OUT="$(PATH="$SCLEAN" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" EXT_DIR="$EXT_DIR" \
+         CONFIG_DIR="$CONFIG_DIR" SETTINGS_FILE="$SETTINGS_FILE" bash "$INSTALL" </dev/null 2>&1)"; RC=$?
+}
+sound_install
+assert_contains     "no player at all: warns"              "$OUT" "no sound player found"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SCLEAN/paplay"; chmod +x "$SCLEAN/paplay"
+sound_install
+assert_eq           "paplay only: install exits 0"         "$RC" "0"
+assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
+assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
 rm -rf "$SB"
 
 echo "== Makefile: targets map to the right commands =="

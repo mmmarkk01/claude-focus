@@ -17,6 +17,9 @@ rm -f "$BIN_DIR/claude-focus"
 echo "==> Removing GNOME Shell extension..."
 rm -rf "$EXT_DIR"
 
+echo "==> Removing update-check cache..."
+rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"
+
 echo "==> Removing hook from Claude Code settings..."
 if [ -f "$SETTINGS_FILE" ]; then
     python3 -c "
@@ -29,26 +32,51 @@ with open(settings_file) as f:
     settings = json.load(f)
 
 hooks = settings.get('hooks', {})
-notifications = hooks.get('Notification', [])
+removed = []
 
-# Filter out entries containing our hook command
-filtered = [
-    entry for entry in notifications
-    if not any(h.get('command') == hook_command for h in entry.get('hooks', []))
-]
+# install.sh registers the same command under both events. Remove only our
+# own hook from each entry; an entry is dropped only once nothing is left in
+# it, so other tools' hooks that share an entry with ours survive.
+for event in ('Notification', 'SessionStart'):
+    entries = hooks.get(event, [])
+    kept = []
+    found = False
+    for entry in entries:
+        inner = entry.get('hooks', [])
+        others = [h for h in inner if h.get('command') != hook_command]
+        if len(others) != len(inner):
+            found = True
+            if not others:
+                continue
+            entry = dict(entry, hooks=others)
+        kept.append(entry)
+    if found:
+        removed.append(event)
+        if kept:
+            hooks[event] = kept
+        else:
+            del hooks[event]
 
-if len(filtered) != len(notifications):
-    hooks['Notification'] = filtered
-    # Clean up empty structures
-    if not hooks['Notification']:
-        del hooks['Notification']
+# install.sh may have turned off Claude's dynamic terminal title for precise
+# window matching (it asks first); give it back.
+env = settings.get('env', {})
+title_restored = env.get('CLAUDE_CODE_DISABLE_TERMINAL_TITLE') == '1'
+if title_restored:
+    del env['CLAUDE_CODE_DISABLE_TERMINAL_TITLE']
+    if not env:
+        del settings['env']
+
+if removed or title_restored:
     if not hooks:
-        del settings['hooks']
+        settings.pop('hooks', None)
     with open(settings_file, 'w') as f:
         json.dump(settings, f, indent=2)
-    print('    Hook removed from', settings_file)
+if removed:
+    print('    Removed', ' and '.join(removed), 'hook from', settings_file)
 else:
     print('    Hook not found, skipping')
+if title_restored:
+    print('    Removed CLAUDE_CODE_DISABLE_TERMINAL_TITLE (Claude\'s own terminal title is back)')
 "
 fi
 
