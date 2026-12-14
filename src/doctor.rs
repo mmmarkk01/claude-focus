@@ -81,14 +81,23 @@ fn dbus_introspect() -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// The `metadata.json` version of the extension the Shell is running, asked over
-/// D-Bus. `None` when it can't say: extensions before v5 have no
-/// `ExtensionVersion` method.
-fn loaded_extension_version(introspection: &str) -> Option<u32> {
+/// What the running extension says about its own version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadedVersion {
+    /// It has no `ExtensionVersion` method: an extension older than v5.
+    PreSelfReporting,
+    /// It answered with its `metadata.json` version.
+    Reported(u32),
+    /// It has the method, but the call failed or the reply didn't parse.
+    QueryFailed,
+}
+
+/// Ask the running extension for its `metadata.json` version over D-Bus.
+fn loaded_extension_version(introspection: &str) -> LoadedVersion {
     if !introspection.contains("\"ExtensionVersion\"") {
-        return None;
+        return LoadedVersion::PreSelfReporting;
     }
-    let out = Command::new("gdbus")
+    Command::new("gdbus")
         .args([
             "call",
             "--session",
@@ -104,8 +113,9 @@ fn loaded_extension_version(introspection: &str) -> Option<u32> {
         .stderr(Stdio::null())
         .output()
         .ok()
-        .filter(|o| o.status.success())?;
-    parse_uint32_reply(&String::from_utf8_lossy(&out.stdout))
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_uint32_reply(&String::from_utf8_lossy(&o.stdout)))
+        .map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
 }
 
 /// Parse gdbus's reply for a single `u`, e.g. `"(uint32 5,)"`.
@@ -134,15 +144,53 @@ pub fn metadata_version(metadata_json: &str) -> Option<u32> {
 /// The first extension version that reports itself over D-Bus.
 const FIRST_SELF_REPORTING_VERSION: u32 = 5;
 
-/// Whether the Shell is running an older extension than the one installed (an
-/// update before the relogin that loads it). `loaded = None` means a pre-v5
-/// extension, which is stale only once a self-reporting one is installed.
-/// Unknown installed version → not stale (can't tell, so don't warn).
-pub fn extension_stale(loaded: Option<u32>, installed: Option<u32>) -> bool {
-    match (loaded, installed) {
-        (_, None) => false,
-        (None, Some(i)) => i >= FIRST_SELF_REPORTING_VERSION,
-        (Some(l), Some(i)) => l < i,
+/// The doctor line comparing the running extension with the installed one:
+/// `(ok, label, note)`, where `ok = false` prints a WARN. It only says the two
+/// match after actually comparing them; when either version can't be learned
+/// it says the check was unavailable instead of claiming a match or a stale
+/// extension.
+pub fn extension_version_check(
+    loaded: LoadedVersion,
+    installed: Option<u32>,
+) -> (bool, String, String) {
+    const UNAVAILABLE: &str = "extension version check unavailable";
+    let relogin = "log out/in to load it (until then window matching is less precise)";
+    let Some(i) = installed else {
+        return (
+            false,
+            UNAVAILABLE.into(),
+            "couldn't read the version from the installed extension's metadata.json — reinstall the extension (make ext) if it's missing".into(),
+        );
+    };
+    match loaded {
+        LoadedVersion::Reported(l) if l == i => {
+            (true, format!("running extension is the installed one (v{l})"), String::new())
+        }
+        LoadedVersion::Reported(l) if l < i => (
+            false,
+            format!("running extension v{l} is older than the installed v{i}"),
+            relogin.into(),
+        ),
+        LoadedVersion::Reported(l) => (
+            false,
+            format!("running extension v{l} is newer than the installed v{i}"),
+            "the installed files are older than what's running; the next log-in loads them — reinstall the extension (make ext or claude-focus update)".into(),
+        ),
+        LoadedVersion::PreSelfReporting if i >= FIRST_SELF_REPORTING_VERSION => (
+            false,
+            format!("running extension is older than the installed v{i}"),
+            relogin.into(),
+        ),
+        LoadedVersion::PreSelfReporting => (
+            false,
+            UNAVAILABLE.into(),
+            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall the extension (make ext)"),
+        ),
+        LoadedVersion::QueryFailed => (
+            false,
+            UNAVAILABLE.into(),
+            "the running extension didn't answer its version query — re-run doctor; if it persists, log out/in".into(),
+        ),
     }
 }
 
@@ -254,16 +302,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             ))
             .ok()
             .and_then(|m| metadata_version(&m));
-            let loaded = loaded_extension_version(&xml);
-            let label = match loaded {
-                Some(v) => format!("running extension is the installed one (v{v})"),
-                None => "running extension is the installed one".to_string(),
-            };
-            warn_line(
-                !extension_stale(loaded, installed),
-                &label,
-                "GNOME Shell is still running an older extension than the one installed (window matching is less precise until then) — log out/in to load it",
-            );
+            let (ok, label, note) =
+                extension_version_check(loaded_extension_version(&xml), installed);
+            warn_line(ok, &label, &note);
         }
     }
 
@@ -339,17 +380,53 @@ mod tests {
     }
 
     #[test]
-    fn stale_when_loaded_is_older_than_installed() {
-        use super::extension_stale;
-        assert!(extension_stale(Some(5), Some(6)));
-        assert!(!extension_stale(Some(6), Some(6)));
-        assert!(!extension_stale(Some(7), Some(6)));
-        // Pre-v5 extensions can't report their version: stale once v5+ is installed.
-        assert!(extension_stale(None, Some(5)));
-        assert!(!extension_stale(None, Some(4)));
-        // Installed version unknown: don't warn.
-        assert!(!extension_stale(None, None));
-        assert!(!extension_stale(Some(5), None));
+    fn version_check_passes_only_on_an_actual_match() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, _) = check(Reported(5), Some(5));
+        assert!(ok);
+        assert_eq!(label, "running extension is the installed one (v5)");
+    }
+
+    #[test]
+    fn version_check_warns_stale_when_loaded_is_older() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, note) = check(Reported(5), Some(6));
+        assert!(!ok);
+        assert_eq!(label, "running extension v5 is older than the installed v6");
+        assert!(note.contains("log out/in"));
+        // Pre-v5 extensions can't report: stale once a self-reporting one is installed.
+        let (ok, label, _) = check(PreSelfReporting, Some(5));
+        assert!(!ok);
+        assert_eq!(label, "running extension is older than the installed v5");
+    }
+
+    #[test]
+    fn version_check_names_a_newer_running_extension() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, _) = check(Reported(7), Some(6));
+        assert!(!ok);
+        assert_eq!(label, "running extension v7 is newer than the installed v6");
+    }
+
+    #[test]
+    fn version_check_unavailable_is_neither_match_nor_stale() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        for (loaded, installed) in [
+            (Reported(5), None),
+            (PreSelfReporting, None),
+            (QueryFailed, None),
+            // A failed query is not a pre-v5 extension.
+            (QueryFailed, Some(5)),
+            (PreSelfReporting, Some(4)),
+        ] {
+            let (ok, label, note) = check(loaded, installed);
+            assert!(!ok, "{loaded:?}/{installed:?}");
+            assert_eq!(label, "extension version check unavailable");
+            assert!(
+                !note.contains("log out/in to load it"),
+                "{loaded:?}/{installed:?}"
+            );
+        }
     }
 
     use super::*;
