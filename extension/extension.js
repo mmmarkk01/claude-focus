@@ -8,6 +8,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {resolveWindow} from './windowMatch.js';
 
 const IFACE_XML = `
 <node>
@@ -27,6 +28,9 @@ const IFACE_XML = `
       <arg type="u" direction="in" name="duration_ms"/>
       <arg type="b" direction="out" name="found"/>
       <arg type="b" direction="out" name="already_focused"/>
+    </method>
+    <method name="ExtensionVersion">
+      <arg type="u" direction="out" name="version"/>
     </method>
   </interface>
 </node>`;
@@ -330,14 +334,25 @@ export default class FocusByPidExtension extends Extension {
         return true;
     }
 
+    // The metadata.json version of the code the Shell is running, so `doctor`
+    // can tell when an update is installed but not yet loaded (until relogin).
+    ExtensionVersion() {
+        return this.metadata.version ?? 0;
+    }
+
     HighlightBySession(marker, pid, duration_ms) {
-        const win = this._resolveWindow(marker, pid);
+        const windows = global.get_window_actors()
+            .map(actor => actor.get_meta_window())
+            .filter(win => win);
+        const {win, certain} = resolveWindow(windows, marker, pid);
         if (!win) return [false, false];
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
-        if (global.display.get_focus_window() === win) {
-            return [true, true];
-        }
+        // Only report it as focused when the match is certain: the binary
+        // drops the banner on that answer (4.3b), and a PID guess may have
+        // picked the focused window while the session lives in another one.
+        if (global.display.get_focus_window() === win)
+            return [true, certain];
 
         const workspace = win.get_workspace();
         const activeWorkspace = global.workspace_manager.get_active_workspace();
@@ -347,25 +362,6 @@ export default class FocusByPidExtension extends Extension {
         Main.activateWindow(win);
         this._highlightWindow(win, duration_ms || 3000);
         return [true, false];
-    }
-
-    _resolveWindow(marker, pid) {
-        // 1. Precise: a window whose title carries this session's marker.
-        if (marker) {
-            const tagged = global.get_window_actors()
-                .map(actor => actor.get_meta_window())
-                .filter(win => {
-                    if (!win) return false;
-                    const title = win.get_title();
-                    return title !== null && title.includes(marker);
-                });
-            if (tagged.length > 0) {
-                tagged.sort((a, b) => b.get_user_time() - a.get_user_time());
-                return tagged[0];
-            }
-        }
-        // 2. Fallback: today's PID + most-recently-focused selection.
-        return this._findBestWindowByPid(pid);
     }
 
     _findBestWindowByPid(pid) {
