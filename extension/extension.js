@@ -8,8 +8,14 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
-import {resolveWindow} from './windowMatch.js';
+import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
+// Trust model: everything on the session bus is trusted as the logged-in user.
+// The bus only admits that user's processes, and those can already do far worse
+// than raise a window, so callers aren't authenticated (the real one is a
+// short-lived `gdbus`, with nothing about it to verify). What we do limit is
+// what a call can reach: by PID, only windows of known terminals; by marker,
+// only windows titled with a full `[cf:<id8>]` tag. See README "Security".
 const IFACE_XML = `
 <node>
   <interface name="org.gnome.Shell.Extensions.FocusByPid">
@@ -160,6 +166,10 @@ export default class FocusByPidExtension extends Extension {
             '/org/gnome/Shell/Extensions/FocusByPid'
         );
 
+        // Only for manual calls and for older claude-focus binaries: another
+        // process can get this name before us, or while the screen is locked
+        // (disable() releases it), and no flag prevents that. The binary calls
+        // this object through the Shell's own name, org.gnome.Shell, instead.
         this._dbusId = Gio.DBus.session.own_name(
             'org.gnome.Shell.Extensions.FocusByPid',
             Gio.BusNameOwnerFlags.NONE,
@@ -344,7 +354,9 @@ export default class FocusByPidExtension extends Extension {
         const windows = global.get_window_actors()
             .map(actor => actor.get_meta_window())
             .filter(win => win);
-        const {win, certain} = resolveWindow(windows, marker, pid);
+        // PID 0 means "unknown" to resolveWindow, which then matches by marker only.
+        const {win, certain} = resolveWindow(
+            windows, marker, this._isTerminalPid(pid) ? pid : 0);
         if (!win) return [false, false];
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
@@ -364,7 +376,18 @@ export default class FocusByPidExtension extends Extension {
         return [true, false];
     }
 
+    // Whether `pid` is a running terminal emulator, going by its process name.
+    _isTerminalPid(pid) {
+        try {
+            const [, bytes] = GLib.file_get_contents(`/proc/${pid}/comm`);
+            return isKnownTerminal(new TextDecoder().decode(bytes).trimEnd());
+        } catch {
+            return false; // no such process
+        }
+    }
+
     _findBestWindowByPid(pid) {
+        if (!this._isTerminalPid(pid)) return null;
         const actors = global.get_window_actors();
         const matches = [];
         for (const actor of actors) {

@@ -6,9 +6,14 @@ use crate::focus::{
     Focuser, UNKNOWN_METHOD,
 };
 
-const DEST: &str = "org.gnome.Shell.Extensions.FocusByPid";
-const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
-const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
+/// The bus name we call. The extension runs inside GNOME Shell and shares its
+/// connection, so its object answers under the Shell's own name. It also owns
+/// `org.gnome.Shell.Extensions.FocusByPid`, but releases that name on every
+/// screen lock, and whoever takes it could then answer "already focused" and
+/// so silence our alerts.
+pub(crate) const DEST: &str = "org.gnome.Shell";
+pub(crate) const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
+pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
 /// Focus backend that drives the GNOME Shell extension over D-Bus (`gdbus`).
 /// Works on GNOME under both Wayland and X11.
@@ -110,8 +115,9 @@ impl Focuser for GnomeShellFocuser {
         // Synchronous, bounded: `.output()` waits, `--timeout 1` caps the wait.
         match run_gdbus(&Self::session_args(target)) {
             Ok(stdout) => parse_focus_outcome(&stdout),
-            // Retry only when the method is missing; any other failure (no
-            // extension, timeout) would fail again and just double the wait.
+            // Retry only when the method is missing; after a timeout, a retry
+            // would just double the wait. A Shell without the extension also
+            // says UnknownMethod; the retry then fails at once, harmlessly.
             Err(stderr) if is_unknown_method_error(&stderr) => {
                 match Self::legacy_args(target).map(|a| run_gdbus(&a)) {
                     Some(Ok(stdout)) => parse_legacy_outcome(&stdout),

@@ -1,9 +1,49 @@
-// Pure window-resolution logic for HighlightBySession. No `gi://` imports, so
+// Pure window-resolution logic for the D-Bus methods. No `gi://` imports, so
 // it runs under plain node for the tests in tests/extension/ (the Shell-bound
 // code in extension.js can't be imported outside GNOME Shell).
 //
 // `windows` are Meta.Window-like objects: get_title(), get_pid(),
 // get_user_time().
+
+// Terminal emulators we agree to raise by PID. Must list the same names as
+// KNOWN_TERMINALS in src/process_tree.rs (a Rust test compares the two): the
+// binary only ever sends the PID of one of these, so refusing every other PID
+// costs it nothing.
+const KNOWN_TERMINALS = [
+    'gnome-terminal-server',
+    'gnome-terminal',
+    'kitty',
+    'alacritty',
+    'wezterm-gui',
+    'wezterm',
+    'foot',
+    'konsole',
+    'xterm',
+    'tilix',
+    'terminator',
+    'xfce4-terminal',
+    'mate-terminal',
+    'lxterminal',
+    'sakura',
+    'st',
+    'urxvt',
+    'rxvt',
+];
+
+// Whether a /proc/<pid>/comm name is a known terminal. The kernel cuts comm to
+// 15 chars, so a 15-char name also matches a terminal that starts with it.
+// Same rule as is_known_terminal in src/process_tree.rs.
+export function isKnownTerminal(comm) {
+    return KNOWN_TERMINALS.some(t =>
+        comm === t || (comm.length === 15 && t.startsWith(comm)));
+}
+
+// Whether `marker` has the exact shape the binary sends: `[cf:<id8>]`, up to 8
+// characters of the session id (session_marker in src/focus.rs). Anything else
+// is ignored; matched as a bare substring, "e" would raise almost any window.
+export function isSessionMarker(marker) {
+    return /^\[cf:.{1,8}\]$/su.test(marker);
+}
 
 const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 
@@ -23,11 +63,11 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 // 2. Otherwise fall back to the windows with this PID, most recently focused
 //    first. That's a guess when there's more than one of them (gnome-terminal
 //    runs every window in one server process), and also when a marker was
-//    given but no title carries it: the session's tab isn't the visible one,
+//    given but no title carries it (or it's malformed): the session's tab isn't the visible one,
 //    or Claude has rewritten the title, so the window we'd pick may well be a
 //    different session's.
 export function resolveWindow(windows, marker, pid) {
-    if (marker) {
+    if (isSessionMarker(marker)) {
         const tagged = windows.filter(win => {
             const title = win.get_title();
             return typeof title === 'string' && title.includes(marker);

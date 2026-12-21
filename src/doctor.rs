@@ -48,6 +48,7 @@ pub fn disable_title_env_set(settings_json: &str) -> Result<bool, String> {
         .unwrap_or(false))
 }
 
+use crate::dbus::{DEST, IFACE, OBJECT_PATH};
 use std::process::{Command, Stdio};
 
 fn on_path(cmd: &str) -> bool {
@@ -61,8 +62,8 @@ fn on_path(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The running extension's D-Bus introspection XML, or `None` when nothing
-/// owns the name (extension not loaded).
+/// The running extension's D-Bus introspection XML, or `None` when the
+/// extension isn't loaded.
 fn dbus_introspect() -> Option<String> {
     Command::new("gdbus")
         .args([
@@ -70,15 +71,22 @@ fn dbus_introspect() -> Option<String> {
             "--session",
             "--xml",
             "--dest",
-            "org.gnome.Shell.Extensions.FocusByPid",
+            DEST,
             "--object-path",
-            "/org/gnome/Shell/Extensions/FocusByPid",
+            OBJECT_PATH,
         ])
         .stderr(Stdio::null())
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .filter(|xml| has_extension_interface(xml))
+}
+
+/// Whether introspection XML describes the extension's object. GNOME Shell
+/// answers for a path that doesn't exist too, with an empty `<node>`.
+fn has_extension_interface(xml: &str) -> bool {
+    xml.contains(&format!("<interface name=\"{IFACE}\""))
 }
 
 /// What the running extension says about its own version.
@@ -104,11 +112,11 @@ fn loaded_extension_version(introspection: &str) -> LoadedVersion {
             "--timeout",
             "1",
             "--dest",
-            "org.gnome.Shell.Extensions.FocusByPid",
+            DEST,
             "--object-path",
-            "/org/gnome/Shell/Extensions/FocusByPid",
+            OBJECT_PATH,
             "--method",
-            "org.gnome.Shell.Extensions.FocusByPid.ExtensionVersion",
+            &format!("{IFACE}.ExtensionVersion"),
         ])
         .stderr(Stdio::null())
         .output()
@@ -154,7 +162,7 @@ pub fn extension_version_check(
     installed: Option<u32>,
 ) -> (bool, String, String) {
     const UNAVAILABLE: &str = "extension version check unavailable";
-    let relogin = "log out/in to load it (until then window matching is less precise)";
+    let relogin = "log out/in to load it (until then the old version keeps running)";
     let Some(i) = installed else {
         return (
             false,
@@ -287,12 +295,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 
-    // D-Bus service owned (depends on gdbus; report once).
+    // Extension reachable over D-Bus (depends on gdbus; report once).
     if gdbus {
         let introspection = dbus_introspect();
         line(
             introspection.is_some(),
-            "FocusByPid D-Bus service owned",
+            "extension answering on D-Bus",
             "log out/in or restart GNOME Shell to load the extension",
         );
         if let Some(xml) = introspection {
@@ -385,6 +393,15 @@ mod tests {
         let (ok, label, _) = check(Reported(5), Some(5));
         assert!(ok);
         assert_eq!(label, "running extension is the installed one (v5)");
+    }
+
+    #[test]
+    fn empty_introspection_is_not_the_extension() {
+        // What GNOME Shell returns when the extension isn't loaded.
+        assert!(!super::has_extension_interface("<node>\n</node>\n"));
+        assert!(super::has_extension_interface(
+            "<node>\n  <interface name=\"org.gnome.Shell.Extensions.FocusByPid\">\n"
+        ));
     }
 
     #[test]
