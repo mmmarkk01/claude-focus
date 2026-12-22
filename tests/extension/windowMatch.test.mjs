@@ -1,7 +1,7 @@
 // Tests for extension/windowMatch.js (pure; runs under `node --test`).
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {resolveWindow} from '../../extension/windowMatch.js';
+import {isKnownTerminal, isSessionMarker, resolveWindow} from '../../extension/windowMatch.js';
 
 const win = (name, {title = '', pid = 100, time = 0} = {}) => ({
     name,
@@ -75,4 +75,26 @@ test('two windows carrying the same marker: most recent, but not certain', () =>
     const r = resolveWindow([live, stale], MARKER, 100);
     assert.equal(r.win, stale);
     assert.equal(r.certain, false);
+});
+
+test('a malformed marker never matches a title, and leaves the PID match a guess', () => {
+    for (const bad of ['e', 'Online banking', '[cf:', '[cf:]', '[cf:123456789]', `x${MARKER}`, `${MARKER}x`]) {
+        // The title contains the bad marker, so only the shape check rejects it.
+        const w = win('w', {title: `Online banking ${bad}`, pid: 100});
+        assert.equal(resolveWindow([w], bad, 0).win, null, bad);
+        assert.deepEqual(resolveWindow([w], bad, 100), {win: w, certain: false}, bad);
+    }
+});
+
+test('isSessionMarker accepts what the binary sends', () => {
+    assert.ok(isSessionMarker(MARKER));
+    assert.ok(isSessionMarker('[cf:abc]')); // ids shorter than 8 chars
+    assert.ok(!isSessionMarker(''));
+});
+
+test('isKnownTerminal: exact names and 15-char truncated ones only', () => {
+    assert.ok(isKnownTerminal('kitty'));
+    assert.ok(isKnownTerminal('gnome-terminal-')); // gnome-terminal-server in /proc
+    for (const other of ['', 'firefox', 'kitt', 'gnome', 'gnome-termina', 'gnome-shell'])
+        assert.ok(!isKnownTerminal(other), other);
 });

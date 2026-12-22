@@ -92,8 +92,9 @@ pub fn parse_legacy_outcome(stdout: &str) -> FocusOutcome {
 
 /// Whether a failed gdbus call failed because the running extension has no
 /// such method — i.e. it predates `HighlightBySession` (the Shell still runs
-/// the old extension until the user logs out). Other failures, such as the
-/// extension not running at all, don't qualify: retrying would fail the same way.
+/// the old extension until the user logs out). GNOME Shell gives the same error
+/// when the extension isn't loaded at all; retrying then fails too, but at once.
+/// Other failures, such as a timeout, don't qualify.
 pub fn is_unknown_method_error(stderr: &str) -> bool {
     stderr.contains(UNKNOWN_METHOD)
 }

@@ -128,7 +128,7 @@ Claude Code emits notification
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes a D-Bus method to activate a window by PID. Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
 ### Process Tree Walking (tmux-aware)
@@ -136,6 +136,23 @@ Claude Code emits notification
 To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/status` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
 If it encounters a **tmux server** in the process tree, it queries `tmux list-clients` to find the client PID and continues walking from there. A visited-PID set prevents infinite cycles.
+
+If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
+
+### Security
+
+The extension listens on your **session bus**, and claude-focus assumes a single-user session: every process that can connect to that bus runs as you, and is trusted. Callers are not authenticated. That would add little, since a program running as you can already read your files and run commands.
+
+What the extension does limit is what a call can do:
+
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`.
+- **By session marker** (`HighlightBySession`), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
+
+These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
+
+claude-focus calls the extension through GNOME Shell's own bus name, `org.gnome.Shell`, and trusts the answer: "already focused" skips the banner and sound. The extension also owns `org.gnome.Shell.Extensions.FocusByPid`, but claude-focus doesn't use it, because GNOME releases it whenever the screen locks and another program could then claim it. A program can still take over `org.gnome.Shell` itself by asking to replace the Shell, and could then receive the focus requests and suppress alerts.
+
+If you give untrusted software access to your session bus (for example a Flatpak app with `--socket=session-bus`), it can make these calls too.
 
 ## Requirements
 
@@ -205,7 +222,7 @@ gnome-extensions info focus-by-pid@claude.local
 
 # Test the D-Bus interface
 gdbus introspect --session \
-    --dest org.gnome.Shell.Extensions.FocusByPid \
+    --dest org.gnome.Shell \
     --object-path /org/gnome/Shell/Extensions/FocusByPid
 ```
 

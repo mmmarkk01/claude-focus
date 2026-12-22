@@ -2,6 +2,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
 
+/// The GNOME extension refuses PIDs of anything else, so it carries the same
+/// list (`extension/windowMatch.js`); a test below keeps the two in step.
 const KNOWN_TERMINALS: &[&str] = &[
     "gnome-terminal-server",
     "gnome-terminal",
@@ -202,6 +204,24 @@ mod tests {
         assert!(!is_known_terminal("gnome")); // 5-char prefix
         assert!(!is_known_terminal("gnome-termina")); // 13-char prefix, not an exact entry
         assert!(!is_known_terminal("alacritt")); // 8-char prefix of "alacritty"
+    }
+
+    #[test]
+    fn extension_accepts_the_same_terminals() {
+        // A terminal only the binary knows would be found here and then refused
+        // by the extension, silently breaking auto-focus for it.
+        let js = include_str!("../extension/windowMatch.js");
+        let list = js
+            .split_once("const KNOWN_TERMINALS = [")
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .expect("windowMatch.js defines KNOWN_TERMINALS")
+            .0;
+        let names: Vec<&str> = list
+            .split(',')
+            .map(|s| s.trim().trim_matches('\''))
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(names, KNOWN_TERMINALS);
     }
 
     #[test]
