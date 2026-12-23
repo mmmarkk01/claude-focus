@@ -88,11 +88,30 @@ do_config() {
 # releases from 2.0.30 up with our hooks: 2.1.100 breaks, 2.1.101 doesn't.
 TRACKING_MIN_CLAUDE=2.1.101
 
+# Print Claude Code's version, or nothing. An update started from the settings
+# window has the desktop's PATH, which can lack what the user's shell adds (nvm,
+# say), so try the native installer's location and then ask that shell.
+claude_version() {
+    local out bin
+    for bin in claude "$HOME/.local/bin/claude"; do
+        if command -v "$bin" &>/dev/null; then
+            out="$(timeout 10 "$bin" --version 2>/dev/null </dev/null || true)"
+            break
+        fi
+    done
+    if [ -z "${out:-}" ]; then
+        # setsid: an interactive shell would otherwise take over the terminal.
+        out="$(timeout 10 setsid -w "${SHELL:-bash}" -ic 'claude --version' 2>/dev/null </dev/null || true)"
+    fi
+    # The shell's startup files may print things of their own.
+    printf '%s\n' "$out" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\).*/\1/p' | head -1
+}
+
 # Whether the hooks for the list of waiting sessions are safe to add. When we
 # can't tell, no: a missing list is better than broken settings.
 tracking_supported() {
     local version
-    version="$(timeout 10 claude --version 2>/dev/null </dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    version="$(claude_version)"
     if [ -z "$version" ]; then
         echo "    [warn] can't tell your Claude Code version ('claude --version'), so not setting up"
         echo "           the list of waiting sessions. Alerts work. Later: install.sh --hooks"

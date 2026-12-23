@@ -266,6 +266,43 @@ run_install --hooks
 assert_eq       "2.2.0 gets the tracking hooks"      "$(hook_count PermissionRequest)" "1"
 rm -rf "$SB"
 
+echo "== install.sh: finds a claude that isn't in the desktop's PATH =="
+# Like a settings window started by GNOME: no claude in PATH.
+run_hooks_desktop() {
+  OUT="$(env HOME="$SB/home" SHELL="$SB/shell" PATH="$SB/path" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" \
+         SETTINGS_FILE="$SETTINGS_FILE" "$(command -v bash)" "$INSTALL" --hooks 2>&1)"; RC=$?
+}
+make_desktop_sandbox() {
+  make_sandbox
+  mkdir -p "$SB/home/.local/bin" "$SB/path"
+  local t
+  for t in bash env timeout setsid grep sed head sort python3 mkdir dirname cat id; do
+    ln -s "$(command -v "$t")" "$SB/path/$t"
+  done
+  printf '#!/usr/bin/env bash\necho "command not found: claude" >&2; exit 127\n' > "$SB/shell"
+  chmod +x "$SB/shell"
+}
+make_desktop_sandbox
+run_hooks_desktop
+assert_eq       "nowhere: exits 0"                   "$RC" "0"
+assert_eq       "nowhere: no tracking hook"          "$(hook_count PermissionRequest)" "0"
+rm -rf "$SB"
+make_desktop_sandbox
+cp "$SB/fakebin/claude" "$SB/home/.local/bin/claude"
+run_hooks_desktop
+assert_eq       "in ~/.local/bin: tracking hooks"    "$(hook_count PermissionRequest)" "1"
+rm -rf "$SB"
+make_desktop_sandbox
+printf '#!/usr/bin/env bash\necho "9.9.9 is my motd"; echo "2.1.200 (Claude Code)"\n' > "$SB/shell"
+run_hooks_desktop
+assert_eq       "only in the user's shell: tracking hooks" "$(hook_count PermissionRequest)" "1"
+rm -rf "$SB"
+make_desktop_sandbox
+printf '#!/usr/bin/env bash\necho "9.9.9 is my motd"; echo "2.1.100 (Claude Code)"\n' > "$SB/shell"
+run_hooks_desktop
+assert_eq       "old one in the user's shell: none"  "$(hook_count PermissionRequest)" "0"
+rm -rf "$SB"
+
 echo "== uninstall.sh: removes our hooks, keeps other hooks =="
 make_sandbox
 UH="$SB/home"; mkdir -p "$UH/.claude"

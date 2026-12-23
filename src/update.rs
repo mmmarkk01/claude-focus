@@ -4,8 +4,9 @@
 //! and TLS stack into the binary.
 //!
 //! Install = download the release tarball for this CPU and SHA256SUMS, verify
-//! the checksum, unpack, and run the tarball's own `install.sh --bin --ext` —
-//! the exact path a manual update takes, so there is one installer.
+//! the checksum, unpack, and run the tarball's own `install.sh --bin --ext`,
+//! then `install.sh --hooks` — the exact path a manual update takes, so there
+//! is one installer.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -374,12 +375,15 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
         ));
     }
 
-    let out = Command::new("bash")
-        .arg(root.join("install.sh"))
-        .args(["--bin", "--ext"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("can't run the release's install.sh: {e}"))?;
+    let installer = |flags: &[&str]| {
+        Command::new("bash")
+            .arg(root.join("install.sh"))
+            .args(flags)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("can't run the release's install.sh: {e}"))
+    };
+    let out = installer(&["--bin", "--ext"])?;
     let log = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -388,6 +392,10 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
     if !out.status.success() {
         return Err(format!("the release's install.sh failed:\n{}", log.trim()));
     }
+    // The new version may need more Claude Code hooks. It's installed and works
+    // without them, so a failure here (say, a broken settings.json) isn't one
+    // of the update; doctor, which the UI runs next, reports missing hooks.
+    let _ = installer(&["--hooks"]);
     Ok(log.contains("Log out/in"))
 }
 

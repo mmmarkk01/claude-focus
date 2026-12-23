@@ -76,7 +76,7 @@ From a terminal: `claude-focus list` (add `--json` for scripts) and `claude-focu
 
 Two settings: `waiting_list` turns the menu off, `waiting_details` hides the command or question from it.
 
-**Requirements.** The list needs Claude Code 2.1.101 or newer and a few more hooks. A new install adds them. If you updated claude-focus from a version without the list, add them once with `make hooks` (or `./claude-focus/install.sh --hooks` from a release tarball). Older Claude Code versions ignore your whole settings file when it has hooks they don't know, so the installer leaves these out there.
+**Requirements.** The list needs Claude Code 2.1.101 or newer and a few more hooks. A new install adds them. So does `claude-focus update` or the **Install** button in Settings. If you update from source, run `make hooks` once. Older Claude Code versions ignore your whole settings file when it has hooks they don't know, so the installer leaves these out there.
 
 **Limits**
 
@@ -209,9 +209,9 @@ The binary is fully static, so it runs on any Linux distribution. The runtime to
 
 **Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
-2. runs that release's `install.sh --bin --ext`
+2. runs that release's `install.sh --bin --ext`, then `install.sh --hooks`
 
-Your config and Claude Code settings are left as they are, and you're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext`.
+Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
 
 **Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
 
