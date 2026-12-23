@@ -361,8 +361,9 @@ export default class FocusByPidExtension extends Extension {
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
         // Only report it as focused when the match is certain: the binary
-        // drops the banner on that answer (4.3b), and a PID guess may have
-        // picked the focused window while the session lives in another one.
+        // drops the banner on that answer (4.3b), and with a PID guess the
+        // session may live in another window, or in a background tab of this
+        // one.
         if (global.display.get_focus_window() === win)
             return [true, certain];
 

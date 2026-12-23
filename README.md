@@ -48,15 +48,25 @@ the SessionStart hook and this env var are set.
 
 ### Skipping redundant alerts
 
-If the matched window is already focused, the extension skips the border/raise,
-and in `mode = both` the banner + sound are suppressed too — no flash or beep for
-the window you're already looking at. `test` always alerts.
+If the matched window is already focused, the extension skips the border/raise.
+With [precise matching](#enabling-precise-matching-opt-in) on, `mode = both` skips
+the banner + sound too — no flash or beep for the session you're already looking
+at. `test` always alerts.
 
-The banner is only dropped when claude-focus is sure the focused window is the
-session's: its title carries the session marker, or (with no marker) it's the
-only window with that PID. A guess never silences an alert. For example, the
-focused gnome-terminal window might be showing another tab while Claude asks for
-you in a background tab.
+The banner is only dropped when the focused window's title carries the session's
+marker, and no other window's does. A PID match is a guess, and a guess never
+silences an alert: even your only terminal window might be showing another tab
+while Claude asks for you in a background tab. So with precise matching off, you
+also get the banner and sound for the session you're looking at.
+
+**In tmux**, the banner is only dropped if the session's pane is also the active
+one, so switching to another tmux window or pane brings the alerts back. tmux only
+passes the marker on to the terminal's title with `set -g allow-passthrough on`;
+without that, you get every alert.
+
+**Known gap:** if your shell doesn't set its own title, a tab keeps the marker
+after Claude exits. Resume that session in another tab, and its alerts can be
+dropped while you're looking at the old one.
 
 ## Turning it on/off and configuring it
 
@@ -487,6 +497,7 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── session_start.rs        # SessionStart title tagging
+│   ├── skip_alert.rs           # when an "already focused" answer drops the alert
 │   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/

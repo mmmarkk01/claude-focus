@@ -51,9 +51,10 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 //
 // Returns {win, certain}:
 //   win      the chosen window, or null when nothing matches.
-//   certain  whether `win` is known to be the session's window. Only a certain
-//            match may be reported as "already focused": that report suppresses
-//            the banner (4.3b), and a guess must never do that.
+//   certain  whether the title says `win` is showing the session. Being the
+//            session's window isn't enough: it may be showing another tab. Only
+//            a certain match may be reported as "already focused": that report
+//            suppresses the banner (4.3b), and a guess must never do that.
 //
 // 1. A window whose title carries `marker` (set by the SessionStart hook) is
 //    the session's window: certain, if it's the only one. Two can carry it
@@ -61,11 +62,10 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 //    session was resumed in another window; then we pick the most recently
 //    focused, which is a guess.
 // 2. Otherwise fall back to the windows with this PID, most recently focused
-//    first. That's a guess when there's more than one of them (gnome-terminal
-//    runs every window in one server process), and also when a marker was
-//    given but no title carries it (or it's malformed): the session's tab isn't the visible one,
-//    or Claude has rewritten the title, so the window we'd pick may well be a
-//    different session's.
+//    first. That's always a guess. The window may be a different session's
+//    (gnome-terminal runs every window in one server process), and even when
+//    it's the only one, it may be showing another tab or tmux window: nothing
+//    but the title says which one is visible.
 export function resolveWindow(windows, marker, pid) {
     if (isSessionMarker(marker)) {
         const tagged = windows.filter(win => {
@@ -82,5 +82,5 @@ export function resolveWindow(windows, marker, pid) {
     if (byPid.length === 0)
         return {win: null, certain: false};
     byPid.sort(byMostRecentlyFocused);
-    return {win: byPid[0], certain: !marker && byPid.length === 1};
+    return {win: byPid[0], certain: false};
 }

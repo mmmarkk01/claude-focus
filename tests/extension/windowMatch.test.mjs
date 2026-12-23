@@ -50,11 +50,12 @@ test('no marker, several windows share the PID: most recent, not certain', () =>
     assert.equal(r.certain, false);
 });
 
-test('no marker, exactly one window with the PID: certain', () => {
+test('no marker, exactly one window with the PID: still not certain', () => {
+    // It may be showing another tab (or tmux window) than the session's (#68).
     const mine = win('mine', {pid: 100});
     const r = resolveWindow([mine, win('else', {pid: 200, time: 9})], '', 100);
     assert.equal(r.win, mine);
-    assert.equal(r.certain, true);
+    assert.equal(r.certain, false);
 });
 
 test('nothing matches: no window', () => {

@@ -259,11 +259,14 @@ fn dispatch(
             duration_ms: config.notification_timeout_ms,
         };
         let focuser = focus::detect_focuser();
-        if should_notify {
+        if should_notify && target.session_marker.is_some() {
             // Need the result to gate notify (4.3b): synchronous, bounded call.
             focuser.focus(&target)
         } else {
-            // Focus-only: nothing to gate — keep the fast fire-and-forget path.
+            // Nothing to gate — keep the fast fire-and-forget path. Either
+            // focus-only, or no marker: then the window is only a PID guess,
+            // which must not drop the alert. Extensions before v7 can still
+            // answer "already focused" to one (#68), so don't even ask.
             focuser.focus_detached(&target);
             focus::FocusOutcome::Unavailable
         }
@@ -271,7 +274,10 @@ fn dispatch(
         focus::FocusOutcome::Unavailable
     };
 
-    if should_notify && !focus::focus_suppresses_notify(&outcome, force) {
+    // The title can't tell which tmux window is showing, so ask tmux as well.
+    let suppress =
+        focus::focus_suppresses_notify(&outcome, force) && process_tree::tmux_pane_is_showing();
+    if should_notify && !suppress {
         notify::send_notification(notification_type, message, cwd, config, force);
     }
 }

@@ -352,7 +352,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(false) => warn_line(
                     false,
                     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set",
-                    "optional: set env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 for precise window matching (PID fallback works without it)",
+                    "optional: set env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 for precise window matching (without it: PID fallback, and alerts even for the session you're looking at)",
                 ),
                 Err(_) => {}
             }
