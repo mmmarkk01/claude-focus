@@ -2,6 +2,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {URL} from 'node:url';
 import {REQUIRED_API, parseDoctor, stateOf} from '../../extension/cliOutput.js';
 
 // What `run` in cli.js returns once the binary has finished.
