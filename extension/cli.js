@@ -5,10 +5,7 @@
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-
-// The `config get --json` API version this UI was written for. A binary that
-// reports a lower `api` (or predates the config command entirely) is "outdated".
-export const REQUIRED_API = 1;
+import {stateOf} from './cliOutput.js';
 
 export const MODES = [
     ['both', 'Focus + notify'],
@@ -55,26 +52,9 @@ export async function run(args, cancellable = null) {
     }
 }
 
-// Current settings, or why they can't be shown.
-// status: 'ok' | 'missing' (no binary) | 'outdated' (binary older than this
-// UI) | 'ui-outdated' (binary newer than this UI: the extension needs
-// reinstalling/reloading). An `api` bump means an incompatible change in
-// either direction, so only an exact match is safe to drive.
+// Current settings, or why they can't be shown: see `stateOf`.
 export async function loadState(cancellable = null) {
-    const r = await run(['config', 'get', '--json'], cancellable);
-    if (r.missing)
-        return {status: 'missing'};
-    let data = null;
-    try {
-        data = JSON.parse(r.stdout);
-    } catch {
-        // A binary from before `config` existed prints help and no JSON.
-    }
-    if (!r.ok || !data || !(data.api >= REQUIRED_API))
-        return {status: 'outdated'};
-    if (data.api !== REQUIRED_API)
-        return {status: 'ui-outdated'};
-    return {status: 'ok', ...data};
+    return stateOf(await run(['config', 'get', '--json'], cancellable));
 }
 
 // Writes run one at a time: each is read-modify-write on the file, so two

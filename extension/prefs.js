@@ -9,6 +9,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import * as Cli from './cli.js';
+import {parseDoctor} from './cliOutput.js';
 
 Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 
@@ -540,20 +541,4 @@ class PrefsUi {
     _toast(text) {
         this._window.add_toast(new Adw.Toast({title: GLib.markup_escape_text(text, -1), timeout: 5}));
     }
-}
-
-// `claude-focus doctor` prints "  [PASS] label" lines, with FAIL/WARN followed
-// by an indented "fix: …" or note line.
-function parseDoctor(stdout) {
-    const out = [];
-    for (const line of stdout.split('\n')) {
-        const m = line.match(/^\s*\[(PASS|FAIL|WARN)\]\s+(.*)$/);
-        if (m) {
-            out.push({level: m[1], label: m[2], note: ''});
-        } else if (out.length && line.trim() && /^\s{4,}/.test(line)) {
-            const last = out[out.length - 1];
-            last.note = (last.note ? `${last.note} ` : '') + line.trim().replace(/^fix:\s*/, 'Fix: ');
-        }
-    }
-    return out;
 }
