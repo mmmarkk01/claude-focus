@@ -118,7 +118,7 @@ fn print_help() {
          Usage:\n  \
          claude-focus            Run as a Claude Code Notification hook (reads JSON on stdin)\n  \
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
-         claude-focus doctor     Check deps, config, extension, and hook registration\n  \
+         claude-focus doctor     Check deps, config, desktop, extension, and hook registration\n  \
          claude-focus list       Show the sessions that are waiting for you (`--json` for scripts)\n  \
          claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
