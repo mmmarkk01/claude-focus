@@ -1,0 +1,79 @@
+//! How `claude-focus doctor` finds the programs it needs. Runs the real binary
+//! with a PATH that holds only stubs, so there is no `sh` to ask.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// An empty folder inside target/, one per test.
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doctor-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test dir");
+    dir
+}
+
+fn stub(dir: &Path, name: &str, mode: u32) {
+    std::fs::create_dir_all(dir).expect("create stub dir");
+    let file = dir.join(name);
+    std::fs::write(&file, "").expect("write stub");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod stub");
+}
+
+/// Doctor's "notify-send on PATH" line with `path` as the PATH.
+fn notify_send_line(home: &Path, path: &[&Path]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_claude-focus"))
+        .arg("doctor")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("PATH", std::env::join_paths(path).expect("join PATH"))
+        .output()
+        .expect("run doctor");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find(|l| l.contains("notify-send on PATH"))
+        .expect("doctor reports notify-send")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn finds_a_program_without_a_shell() {
+    let dir = fresh_dir("found");
+    stub(&dir, "notify-send", 0o755);
+    assert_eq!(
+        notify_send_line(&dir, &[&dir]),
+        "[PASS] notify-send on PATH"
+    );
+}
+
+#[test]
+fn reports_a_missing_program() {
+    let dir = fresh_dir("missing");
+    assert_eq!(
+        notify_send_line(&dir, &[&dir]),
+        "[FAIL] notify-send on PATH"
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_run_does_not_count() {
+    let dir = fresh_dir("not-executable");
+    stub(&dir, "notify-send", 0o644);
+    assert_eq!(
+        notify_send_line(&dir, &[&dir]),
+        "[FAIL] notify-send on PATH"
+    );
+}
+
+#[test]
+fn looks_past_a_file_that_cannot_be_run() {
+    let dir = fresh_dir("later-folder");
+    let (first, second) = (dir.join("first"), dir.join("second"));
+    stub(&first, "notify-send", 0o644);
+    stub(&second, "notify-send", 0o755);
+    assert_eq!(
+        notify_send_line(&dir, &[&first, &second]),
+        "[PASS] notify-send on PATH"
+    );
+}

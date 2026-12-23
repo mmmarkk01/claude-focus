@@ -276,6 +276,28 @@ mod tests {
     }
 
     #[test]
+    fn path_lookup_wants_an_executable_file() {
+        let root = Some(OsStr::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(on_path_in("scripts/install.sh", root));
+        assert!(!on_path_in("Cargo.toml", root)); // not executable
+        assert!(!on_path_in("src", root)); // a folder
+        assert!(!on_path_in("no-such-program", root));
+    }
+
+    #[test]
+    fn unset_path_searches_the_default_folders() {
+        assert!(on_path_in("sh", None));
+        assert!(!on_path_in("no-such-program", None));
+    }
+
+    #[test]
+    fn empty_path_means_the_current_folder() {
+        // Cargo runs unit tests from the package root.
+        assert!(on_path_in("scripts/install.sh", Some(OsStr::new(""))));
+        assert!(!on_path_in("sh", Some(OsStr::new(""))));
+    }
+
+    #[test]
     fn already_focused_suppresses_only_when_not_forced() {
         assert!(focus_suppresses_notify(
             &FocusOutcome::AlreadyFocused,
