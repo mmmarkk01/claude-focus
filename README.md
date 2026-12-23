@@ -533,6 +533,7 @@ claude-focus/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
+│   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer drops the alert
