@@ -59,15 +59,14 @@ silences an alert: even your only terminal window might be showing another tab
 while Claude asks for you in a background tab. So with precise matching off, you
 also get the banner and sound for the session you're looking at.
 
-The title can mislead in two cases:
+**In tmux**, the banner is only dropped if the session's pane is also the active
+one, so switching to another tmux window or pane brings the alerts back. tmux only
+passes the marker on to the terminal's title with `set -g allow-passthrough on`;
+without that, you get every alert.
 
-- **tmux** only passes the marker on to the terminal's title with
-  `allow-passthrough on`. Without it, you get every alert. With it, the title
-  keeps the marker after you switch to another tmux window, so an alert from the
-  background tmux window can be dropped.
-- **A leftover marker.** If your shell doesn't set its own title, a tab keeps the
-  marker after Claude exits. Resume that session in another tab, and its alerts
-  can be dropped while you're looking at the old one.
+**Known gap:** if your shell doesn't set its own title, a tab keeps the marker
+after Claude exits. Resume that session in another tab, and its alerts can be
+dropped while you're looking at the old one.
 
 ## Turning it on/off and configuring it
 
@@ -498,6 +497,7 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── session_start.rs        # SessionStart title tagging
+│   ├── skip_alert.rs           # when an "already focused" answer drops the alert
 │   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/

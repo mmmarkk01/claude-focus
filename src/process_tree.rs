@@ -163,9 +163,44 @@ fn find_tmux_client_for_pane(pane: &str) -> Option<u32> {
     stdout.lines().next()?.trim().parse().ok()
 }
 
+/// Whether a tmux client is showing the pane we run in, with that pane active.
+/// Always true outside tmux. The terminal's title can't answer this: tmux
+/// passes our marker on to it (with `allow-passthrough on`), but doesn't take
+/// it back when the user switches to another tmux window or session.
+///
+/// This gates dropping an alert, so anything unclear (no `$TMUX_PANE`, tmux
+/// fails) counts as not showing. With several clients attached, one of them
+/// showing the pane is enough; we can't tell which one the user is looking at.
+pub fn tmux_pane_is_showing() -> bool {
+    if std::env::var_os("TMUX").is_none_or(|v| v.is_empty()) {
+        return true;
+    }
+    let Ok(pane) = std::env::var("TMUX_PANE") else {
+        return false;
+    };
+    // In a client's context, `pane_id` is the active pane of its current window.
+    Command::new("tmux")
+        .args(["list-clients", "-F", "#{pane_id}"])
+        .output()
+        .is_ok_and(|o| o.status.success() && lists_pane(&String::from_utf8_lossy(&o.stdout), &pane))
+}
+
+/// Whether `pane` (e.g. `%3`) is one of the lines of `shown`.
+fn lists_pane(shown: &str, pane: &str) -> bool {
+    !pane.is_empty() && shown.lines().any(|line| line.trim() == pane)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_pane_matches_whole_ids_only() {
+        assert!(lists_pane("%1\n%3\n", "%3"));
+        assert!(!lists_pane("%31\n", "%3"));
+        assert!(!lists_pane("", "%3")); // no client attached
+        assert!(!lists_pane("\n", ""));
+    }
 
     #[test]
     fn matches_exact_terminal_names() {
