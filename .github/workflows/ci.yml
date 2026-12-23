@@ -68,7 +68,7 @@ jobs:
             node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
           done
 
-      # ESLint needs Node 22.13 or newer.
+      # package.json says which Node versions the lint tools support.
       - name: Install Node 22
         uses: actions/setup-node@v4
         with:
