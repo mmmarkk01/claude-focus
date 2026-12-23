@@ -6,6 +6,7 @@ mod focus;
 mod notify;
 mod process_tree;
 mod sessions;
+mod subprocess;
 mod update;
 
 use config::Mode;

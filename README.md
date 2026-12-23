@@ -533,7 +533,8 @@ claude-focus/
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH lookup
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
-│   └── notify.rs               # notify-send + sound player fallback
+│   ├── notify.rs               # notify-send + sound player fallback
+│   └── subprocess.rs           # waits for a helper program, up to a deadline
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
@@ -542,7 +543,7 @@ claude-focus/
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
-│   ├── skip_alert.rs           # when an "already focused" answer drops the alert
+│   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
 │   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
 │   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants

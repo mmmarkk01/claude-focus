@@ -1,7 +1,7 @@
 //! End-to-end: when does "already focused" from the extension drop the alert,
 //! and does the alert still go out in time when the extension never answers?
-//! And when does Do Not Disturb drop it? Runs the real binary with stub `gdbus`,
-//! `gsettings`, `tmux` and `notify-send` as the only programs on PATH, so
+//! And when do Do Not Disturb and quiet hours drop it? Runs the real binary with stub `gdbus`,
+//! `gsettings`, `date`, `tmux` and `notify-send` as the only programs on PATH, so
 //! nothing reaches the desktop.
 
 use std::io::Write;
@@ -73,6 +73,12 @@ fn send_prompt(
             cmd.env("TMUX_PANE", pane);
         }
     }
+    run_hook(name, cmd)
+}
+
+/// Send a permission prompt to `cmd`, from `command(name, …)`; return whether
+/// the banner was sent.
+fn run_hook(name: &str, mut cmd: Command) -> bool {
     let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(PAYLOAD.as_bytes()).unwrap();
@@ -98,6 +104,7 @@ fn command(name: &str, gdbus: &str, gsettings: &str) -> Command {
     let sent = root.join("sent");
     stub(&bin, "gdbus", gdbus);
     stub(&bin, "gsettings", gsettings);
+    stub(&bin, "date", "echo 12:00");
     stub(&bin, "notify-send", &format!(": > '{}'", sent.display()));
 
     let mut cmd = Command::new(BIN);
@@ -143,21 +150,53 @@ fn in_tmux_the_alert_drops_only_while_our_pane_is_showing() {
 
 #[test]
 fn a_hung_extension_delays_the_alert_by_about_a_second() {
-    // The stub becomes a `sleep` that would outlast the limit; PATH holds only
-    // the stubs, so it needs the full path.
-    let pid_file = root_dir("hung").join("pid");
-    let gdbus = format!("echo $$ > '{}'; exec /bin/sleep 8", pid_file.display());
     let start = Instant::now();
-    let sent = send_prompt("hung", &gdbus, DND_OFF, true, None);
+    let sent = send_prompt("hung", &hang("hung"), DND_OFF, true, None);
     let took = start.elapsed();
-    let pid = std::fs::read_to_string(&pid_file).expect("gdbus was called");
-    let _ = std::fs::remove_dir_all(root_dir("hung"));
 
     assert!(took < Duration::from_secs(3), "the alert took {took:?}");
     assert!(sent, "the alert was lost");
+    assert_hung_stub_was_stopped("hung");
+}
+
+#[test]
+fn a_hung_do_not_disturb_check_delays_the_alert_by_about_a_second() {
+    let start = Instant::now();
+    let sent = send_prompt("dnd-hung", RAISED, &hang("dnd-hung"), true, None);
+    let took = start.elapsed();
+
+    assert!(took < Duration::from_secs(3), "the alert took {took:?}");
+    assert!(sent, "the alert was lost");
+    assert_hung_stub_was_stopped("dnd-hung");
+}
+
+#[test]
+fn a_dropped_alert_leaves_no_do_not_disturb_check_behind() {
+    // Answer only once the check runs, so that there is one to stop.
+    let name = "dnd-left";
+    let gdbus = format!(
+        "while [ ! -s '{}' ]; do /bin/sleep 0.01; done; echo '(true, true)'",
+        root_dir(name).join("pid").display()
+    );
+    assert!(!send_prompt(name, &gdbus, &hang(name), true, None));
+    assert_hung_stub_was_stopped(name);
+}
+
+/// A stub body that writes its PID to `root_dir(name)/pid` and becomes a
+/// `sleep` that would outlast any limit. PATH holds only the stubs, so it needs
+/// the full path.
+fn hang(name: &str) -> String {
+    let pid_file = root_dir(name).join("pid");
+    format!("echo $$ > '{}'; exec /bin/sleep 8", pid_file.display())
+}
+
+/// Check that the `hang(name)` stub ran and is gone, then clean up.
+fn assert_hung_stub_was_stopped(name: &str) {
+    let pid = std::fs::read_to_string(root_dir(name).join("pid")).expect("the stub was called");
+    let _ = std::fs::remove_dir_all(root_dir(name));
     assert!(
         !Path::new("/proc").join(pid.trim()).exists(),
-        "gdbus is still running"
+        "it is still running"
     );
 }
 
@@ -209,4 +248,32 @@ fn a_single_test_notification_ignores_do_not_disturb_and_does_not_linger() {
     assert!(sent, "the test alert was dropped");
     // The pause between notifications is 800 ms; one alone needs none.
     assert!(took < Duration::from_millis(800), "it took {took:?}");
+}
+
+#[test]
+fn quiet_hours_drop_the_alert_but_not_a_test_notification() {
+    // The stub `date` says 12:00.
+    let quiet = |name: &str| {
+        let cmd = command(name, RAISED, DND_OFF);
+        std::fs::write(
+            root_dir(name).join("config/claude-focus/config.toml"),
+            "mode = \"both\"\nplay_sound = false\nquiet_hours = \"11:00-13:00\"\n",
+        )
+        .unwrap();
+        cmd
+    };
+    let hook_alerts = run_hook("quiet-hook", quiet("quiet-hook"));
+    let _ = std::fs::remove_dir_all(root_dir("quiet-hook"));
+
+    let status = quiet("quiet-test")
+        .args(["test", "idle_prompt"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let test_alerts = banner_sent("quiet-test");
+    let _ = std::fs::remove_dir_all(root_dir("quiet-test"));
+
+    assert!(!hook_alerts, "quiet hours didn't silence the hook");
+    assert!(status.success());
+    assert!(test_alerts, "the test alert was dropped");
 }

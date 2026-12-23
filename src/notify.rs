@@ -1,7 +1,9 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::subprocess::{kill, output_by};
 
 /// notify-send urgency. `critical` cuts through and persists (GNOME ignores the
 /// expire-time for it), used for permission prompts; everything else is `normal`.
@@ -73,30 +75,49 @@ fn in_quiet_hours(window: Option<&str>, now_min: u32) -> bool {
     }
 }
 
+/// How long gsettings may take, counted from its start, before we kill it and
+/// notify as usual.
+const DND_LIMIT: Duration = Duration::from_secs(1);
+
 /// A running check of GNOME's Do Not Disturb, so the caller can do other work
-/// before it needs the answer. Holds `None` when gsettings couldn't be started.
-pub struct DndCheck(Option<Child>);
+/// before it needs the answer. Dropping it stops the check.
+pub struct DndCheck {
+    /// `None` when gsettings couldn't be started.
+    child: Option<Child>,
+    deadline: Instant,
+}
 
 impl DndCheck {
     pub fn start() -> Self {
-        // Nothing of ours is inherited: when the alert is dropped we exit
-        // without waiting, and Claude Code must not wait for gsettings either.
         let child = Command::new("gsettings")
             .args(["get", "org.gnome.desktop.notifications", "show-banners"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn();
-        Self(child.ok())
+        Self {
+            child: child.ok(),
+            deadline: Instant::now() + DND_LIMIT,
+        }
     }
 
-    /// GNOME "show banners" == false ⇒ Do Not Disturb on. Waits for the answer.
-    /// Best-effort: any failure (no gsettings, non-GNOME, parse miss) ⇒ false,
-    /// i.e. notify normally. Never false-suppress.
-    fn active(self) -> bool {
-        self.0
-            .and_then(|child| child.wait_with_output().ok())
+    /// GNOME "show banners" == false ⇒ Do Not Disturb on. Waits for the answer,
+    /// at most until the deadline. Best-effort: any failure (no gsettings,
+    /// non-GNOME, parse miss, no answer in time) ⇒ false, i.e. notify normally.
+    /// Never false-suppress.
+    fn active(mut self) -> bool {
+        self.child
+            .take()
+            .and_then(|child| output_by(child, self.deadline))
             .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
+    }
+}
+
+impl Drop for DndCheck {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            kill(child);
+        }
     }
 }
 
@@ -121,6 +142,28 @@ fn notifications_silenced(dnd: DndCheck, config: &Config) -> bool {
             .unwrap_or(false),
         None => false,
     }
+}
+
+/// notify-send argv. The `--` keeps a title or message that starts with a dash
+/// from being read as an option: notify-send would then fail, or hang on
+/// `--wait`.
+fn banner_args<'a>(
+    urgency: &'a str,
+    timeout_ms: &'a str,
+    title: &'a str,
+    body: &'a str,
+) -> [&'a str; 9] {
+    [
+        "--urgency",
+        urgency,
+        "--expire-time",
+        timeout_ms,
+        "--app-name",
+        "Claude Code",
+        "--",
+        title,
+        body,
+    ]
 }
 
 /// Show the banner and play the sound, unless DND (as `dnd` finds) or quiet
@@ -161,20 +204,9 @@ pub fn send_notification(
     let timeout_ms = config.notification_timeout_ms.to_string();
 
     let urgency = urgency_for(notification_type);
-    let mut args = vec![
-        "--urgency",
-        urgency,
-        "--expire-time",
-        &timeout_ms,
-        "--app-name",
-        "Claude Code",
-    ];
-
-    args.push(&title);
-    args.push(body);
 
     let _ = Command::new("notify-send")
-        .args(&args)
+        .args(banner_args(urgency, &timeout_ms, &title, body))
         .process_group(0)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -241,6 +273,12 @@ mod tests {
         assert_eq!(urgency_for("idle_prompt"), "normal");
         assert_eq!(urgency_for("elicitation_dialog"), "normal");
         assert_eq!(urgency_for(""), "normal");
+    }
+
+    #[test]
+    fn title_and_message_come_after_the_end_of_options() {
+        let args = banner_args("normal", "5000", "Claude Code", "--wait");
+        assert_eq!(args[args.len() - 3..], ["--", "Claude Code", "--wait"]);
     }
 
     #[test]
