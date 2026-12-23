@@ -54,7 +54,7 @@ fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// All that doctor prints on GNOME with no programs installed.
+/// All that doctor prints on GNOME with `home` as the whole PATH.
 fn doctor(home: &Path) -> String {
     claude_focus(home, &[home], Some("GNOME"), &["doctor"])
 }
