@@ -291,7 +291,7 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
     fi
-    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! printf '%s' "${XDG_CURRENT_DESKTOP:-}" | grep -qi gnome; then
+    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}"; then
         echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
