@@ -36,8 +36,8 @@ fn cargo_version_is_semver() {
 
 #[test]
 fn release_manifest_matches_cargo_version() {
-    // release-please bumps the manifest and Cargo.toml together. A hand edit to
-    // one of them would make the next release's tag disagree with the binary.
+    // release-please bumps both together. It counts from the manifest and
+    // overwrites Cargo.toml, so a hand edit gets lost or skews the next version.
     let v: serde_json::Value =
         serde_json::from_str(RELEASE_MANIFEST).expect("the manifest is valid JSON");
     assert_eq!(v["."].as_str(), Some(env!("CARGO_PKG_VERSION")));

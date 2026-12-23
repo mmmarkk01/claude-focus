@@ -1,8 +1,8 @@
 name: Release Please
 
-# Every push to staging opens or updates the release PR. Merging that PR tags
-# vX.Y.Z and creates a draft release, which release.yml then fills and
-# publishes. See README "Releasing".
+# A push to staging with a releasing title (feat, fix, …) opens or updates the
+# release PR. Merging that PR tags vX.Y.Z and creates a draft release, which
+# release.yml then fills and publishes. See README "Releasing".
 on:
   push:
     branches: [staging]

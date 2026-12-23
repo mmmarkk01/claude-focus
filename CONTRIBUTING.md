@@ -17,5 +17,6 @@ A change that breaks existing use gets a `!` after the type (`feat!: …`). It r
 ## Before you push
 
 - Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `make check`.
-- If you changed anything in `extension/`, raise the integer `version` in `extension/metadata.json` by one. release-please doesn't do that for you (see [Versioning](README.md#versioning)).
+- If you changed anything in `scripts/`, run `shellcheck scripts/*.sh`.
+- If you changed anything in `extension/`, run `node --test tests/extension/windowMatch.test.mjs` (Node 22 or newer) and raise the integer `version` in `extension/metadata.json` by one. release-please doesn't do that for you (see [Versioning](README.md#versioning)).
 - Leave the version in `Cargo.toml` and `Cargo.lock`, `.release-please-manifest.json` and `CHANGELOG.md` alone. The release pull request updates them.

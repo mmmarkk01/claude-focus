@@ -8,9 +8,9 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: Git ref to check (default, the ref that triggered the run)
+        description: Git ref to check
         type: string
-        default: ''
+        required: true
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR.
 concurrency:
@@ -27,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          # Empty on push and pull_request: the ref that triggered the run.
           ref: ${{ inputs.ref }}
           # No authenticated git ops in this job — don't leave the token in
           # git config. (The version-bump job keeps the default; its git fetch

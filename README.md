@@ -297,7 +297,7 @@ The settings UI and the binary are separate pieces that can briefly disagree: th
 
 Releases come from `staging`, and [release-please](https://github.com/googleapis/release-please) does the version, changelog and tag.
 
-1. Merge pull requests into `staging`. Their titles decide the next version (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+1. Merge pull requests into `staging`. Their titles decide the next version (see [CONTRIBUTING.md](https://github.com/mmmarkk01/claude-focus/blob/staging/CONTRIBUTING.md)). Leave the title as it is in the merge box: release-please reads the commit, which the title check doesn't see.
 2. release-please opens a pull request titled `chore(staging): release X.Y.Z` and keeps it up to date. It bumps `Cargo.toml`, `Cargo.lock` and `.release-please-manifest.json`, and adds to `CHANGELOG.md`. Types that don't release, such as `docs` and `ci`, don't open one.
 3. On that pull request, click **Approve workflows to run** to start its checks. GitHub asks for this again each time release-please updates it.
 4. Merge it when you want to release. `.github/workflows/release-please.yml` tags `vX.Y.Z` and creates a draft release with the changelog, then calls `.github/workflows/release.yml`, which:
@@ -307,6 +307,8 @@ Releases come from `staging`, and [release-please](https://github.com/googleapis
    - packages them with `scripts/package-release.sh`
    - test-installs each tarball with no Rust present
    - attaches the tarballs and `SHA256SUMS`, then publishes the release
+
+Don't push version tags by hand. To choose the version yourself, such as 1.0.0, put `Release-As: 1.0.0` in the message of a pull request's last commit.
 
 The release stays a draft until its files are attached, so `claude-focus update` and the install links never see one without them.
 
@@ -318,13 +320,8 @@ The release stays a draft until its files are attached, so `claude-focus update`
 gh workflow run release.yml -f tag=vX.Y.Z
 ```
 
-If only the last step fails with a 403 or 404, GitHub is refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Publish it yourself: download the `claude-focus-*` artifacts from that run, then
-
-```bash
-sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
-gh release upload vX.Y.Z claude-focus-*-linux.tar.gz SHA256SUMS --clobber
-gh release edit vX.Y.Z --draft=false
-```
+- If the code in that tag is the problem, running it again won't help. Merge a `fix:` pull request, release the next version, and delete the stuck draft with `gh release delete vX.Y.Z`. Its changes stay in `CHANGELOG.md`.
+- If only the last step fails, with a 403 or 404, the files are already attached. GitHub is refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Publish it yourself with `gh release edit vX.Y.Z --draft=false` (your `gh` login needs the `workflow` scope).
 
 The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable. Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them.
 

@@ -146,6 +146,11 @@ jobs:
             exit 1
           fi
           gh release upload "$TAG" dist/* --clobber
-          # Publishing last means "latest" (what the install links and
-          # `claude-focus update` use) never points at a release without files.
-          gh release edit "$TAG" --draft=false
+          # "latest" is what the install links and `claude-focus update` use.
+          # Publishing last keeps it off a release without files; the check
+          # keeps an old draft from taking it over from a newer release.
+          current="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
+          newest="$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n1)"
+          latest=false
+          if [ "$newest" = "$TAG" ]; then latest=true; fi
+          gh release edit "$TAG" --draft=false --latest="$latest"
