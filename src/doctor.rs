@@ -304,15 +304,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|(prog, _)| *prog)
         .find(|prog| on_path(prog));
-    let player_label = match player {
-        Some(p) => format!("sound player on PATH ({p})"),
-        None => "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)".to_string(),
-    };
-    line(
-        player.is_some(),
-        &player_label,
-        "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
-    );
+    match player {
+        Some(p) => line(true, &format!("sound player on PATH ({p})"), ""),
+        None if effective.play_sound => line(
+            false,
+            "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)",
+            "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
+        ),
+        None => {} // sound is off, so none is needed
+    }
     line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 
     // Extension reachable over D-Bus (depends on gdbus; report once).
