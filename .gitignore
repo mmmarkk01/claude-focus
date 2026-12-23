@@ -1,5 +1,5 @@
 /target
-node_modules/
+node_modules
 # Only the shared skills are tracked; the rest is personal.
-.claude/*
-!.claude/skills/
+**/.claude/*
+!/.claude/skills/
