@@ -42,7 +42,7 @@ do_bin() {
 }
 
 # Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
-SHELL_FILES=(metadata.json extension.js cli.js claude-focus-symbolic.svg)
+SHELL_FILES=(metadata.json extension.js cli.js windowMatch.js claude-focus-symbolic.svg)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
 
@@ -97,7 +97,8 @@ do_hook() {
         echo "    session id and matches it. It needs Claude's own dynamic title OFF"
         echo "    (CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1); your title becomes e.g."
         echo "    'claude · myproject [cf:1a2b3c4d]'. Without it, claude-focus still works"
-        echo "    but falls back to best-effort PID matching for gnome-terminal windows."
+        echo "    but falls back to best-effort PID matching for gnome-terminal windows, and"
+        echo "    in any terminal also alerts you for the session you're looking at."
         # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
         # `set -e` would abort the install half-done — treat it as "default N".
         read -r -p "    Enable precise window matching? [y/N] " ans || true

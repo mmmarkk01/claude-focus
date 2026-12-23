@@ -48,6 +48,7 @@ pub fn disable_title_env_set(settings_json: &str) -> Result<bool, String> {
         .unwrap_or(false))
 }
 
+use crate::dbus::{DEST, IFACE, OBJECT_PATH};
 use std::process::{Command, Stdio};
 
 fn on_path(cmd: &str) -> bool {
@@ -61,21 +62,144 @@ fn on_path(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn dbus_name_owned() -> bool {
+/// The running extension's D-Bus introspection XML, or `None` when the
+/// extension isn't loaded.
+fn dbus_introspect() -> Option<String> {
     Command::new("gdbus")
         .args([
             "introspect",
             "--session",
+            "--xml",
             "--dest",
-            "org.gnome.Shell.Extensions.FocusByPid",
+            DEST,
             "--object-path",
-            "/org/gnome/Shell/Extensions/FocusByPid",
+            OBJECT_PATH,
         ])
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .filter(|xml| has_extension_interface(xml))
+}
+
+/// Whether introspection XML describes the extension's object. GNOME Shell
+/// answers for a path that doesn't exist too, with an empty `<node>`.
+fn has_extension_interface(xml: &str) -> bool {
+    xml.contains(&format!("<interface name=\"{IFACE}\""))
+}
+
+/// What the running extension says about its own version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadedVersion {
+    /// It has no `ExtensionVersion` method: an extension older than v5.
+    PreSelfReporting,
+    /// It answered with its `metadata.json` version.
+    Reported(u32),
+    /// It has the method, but the call failed or the reply didn't parse.
+    QueryFailed,
+}
+
+/// Ask the running extension for its `metadata.json` version over D-Bus.
+fn loaded_extension_version(introspection: &str) -> LoadedVersion {
+    if !introspection.contains("\"ExtensionVersion\"") {
+        return LoadedVersion::PreSelfReporting;
+    }
+    Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--timeout",
+            "1",
+            "--dest",
+            DEST,
+            "--object-path",
+            OBJECT_PATH,
+            "--method",
+            &format!("{IFACE}.ExtensionVersion"),
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_uint32_reply(&String::from_utf8_lossy(&o.stdout)))
+        .map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
+}
+
+/// Parse gdbus's reply for a single `u`, e.g. `"(uint32 5,)"`.
+pub fn parse_uint32_reply(stdout: &str) -> Option<u32> {
+    stdout
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim_end_matches(',')
+        .trim()
+        .trim_start_matches("uint32")
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The integer `version` of an extension `metadata.json`.
+pub fn metadata_version(metadata_json: &str) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(metadata_json)
+        .ok()?
+        .get("version")?
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+}
+
+/// The first extension version that reports itself over D-Bus.
+const FIRST_SELF_REPORTING_VERSION: u32 = 5;
+
+/// The doctor line comparing the running extension with the installed one:
+/// `(ok, label, note)`, where `ok = false` prints a WARN. It only says the two
+/// match after actually comparing them; when either version can't be learned
+/// it says the check was unavailable instead of claiming a match or a stale
+/// extension.
+pub fn extension_version_check(
+    loaded: LoadedVersion,
+    installed: Option<u32>,
+) -> (bool, String, String) {
+    const UNAVAILABLE: &str = "extension version check unavailable";
+    let relogin = "log out/in to load it (until then the old version keeps running)";
+    let Some(i) = installed else {
+        return (
+            false,
+            UNAVAILABLE.into(),
+            "couldn't read the version from the installed extension's metadata.json — reinstall the extension (make ext) if it's missing".into(),
+        );
+    };
+    match loaded {
+        LoadedVersion::Reported(l) if l == i => {
+            (true, format!("running extension is the installed one (v{l})"), String::new())
+        }
+        LoadedVersion::Reported(l) if l < i => (
+            false,
+            format!("running extension v{l} is older than the installed v{i}"),
+            relogin.into(),
+        ),
+        LoadedVersion::Reported(l) => (
+            false,
+            format!("running extension v{l} is newer than the installed v{i}"),
+            "the installed files are older than what's running; the next log-in loads them — reinstall the extension (make ext or claude-focus update)".into(),
+        ),
+        LoadedVersion::PreSelfReporting if i >= FIRST_SELF_REPORTING_VERSION => (
+            false,
+            format!("running extension is older than the installed v{i}"),
+            relogin.into(),
+        ),
+        LoadedVersion::PreSelfReporting => (
+            false,
+            UNAVAILABLE.into(),
+            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall the extension (make ext)"),
+        ),
+        LoadedVersion::QueryFailed => (
+            false,
+            UNAVAILABLE.into(),
+            "the running extension didn't answer its version query — re-run doctor; if it persists, log out/in".into(),
+        ),
+    }
 }
 
 fn extension_enabled() -> bool {
@@ -171,13 +295,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 
-    // D-Bus service owned (depends on gdbus; report once).
+    // Extension reachable over D-Bus (depends on gdbus; report once).
     if gdbus {
+        let introspection = dbus_introspect();
         line(
-            dbus_name_owned(),
-            "FocusByPid D-Bus service owned",
+            introspection.is_some(),
+            "extension answering on D-Bus",
             "log out/in or restart GNOME Shell to load the extension",
         );
+        if let Some(xml) = introspection {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let installed = std::fs::read_to_string(format!(
+                "{home}/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json"
+            ))
+            .ok()
+            .and_then(|m| metadata_version(&m));
+            let (ok, label, note) =
+                extension_version_check(loaded_extension_version(&xml), installed);
+            warn_line(ok, &label, &note);
+        }
     }
 
     // Extension enabled.
@@ -216,7 +352,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(false) => warn_line(
                     false,
                     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set",
-                    "optional: set env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 for precise window matching (PID fallback works without it)",
+                    "optional: set env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 for precise window matching (without it: PID fallback, and alerts even for the session you're looking at)",
                 ),
                 Err(_) => {}
             }
@@ -233,6 +369,83 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_gdbus_uint32_reply() {
+        assert_eq!(super::parse_uint32_reply("(uint32 5,)\n"), Some(5));
+        assert_eq!(super::parse_uint32_reply("(5,)"), Some(5));
+        assert_eq!(super::parse_uint32_reply(""), None);
+        assert_eq!(super::parse_uint32_reply("(true,)"), None);
+    }
+
+    #[test]
+    fn reads_metadata_version() {
+        assert_eq!(
+            super::metadata_version(r#"{"uuid":"x","version":5}"#),
+            Some(5)
+        );
+        assert_eq!(super::metadata_version(r#"{"version":"5"}"#), None);
+        assert_eq!(super::metadata_version("not json"), None);
+    }
+
+    #[test]
+    fn version_check_passes_only_on_an_actual_match() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, _) = check(Reported(5), Some(5));
+        assert!(ok);
+        assert_eq!(label, "running extension is the installed one (v5)");
+    }
+
+    #[test]
+    fn empty_introspection_is_not_the_extension() {
+        // What GNOME Shell returns when the extension isn't loaded.
+        assert!(!super::has_extension_interface("<node>\n</node>\n"));
+        assert!(super::has_extension_interface(
+            "<node>\n  <interface name=\"org.gnome.Shell.Extensions.FocusByPid\">\n"
+        ));
+    }
+
+    #[test]
+    fn version_check_warns_stale_when_loaded_is_older() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, note) = check(Reported(5), Some(6));
+        assert!(!ok);
+        assert_eq!(label, "running extension v5 is older than the installed v6");
+        assert!(note.contains("log out/in"));
+        // Pre-v5 extensions can't report: stale once a self-reporting one is installed.
+        let (ok, label, _) = check(PreSelfReporting, Some(5));
+        assert!(!ok);
+        assert_eq!(label, "running extension is older than the installed v5");
+    }
+
+    #[test]
+    fn version_check_names_a_newer_running_extension() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        let (ok, label, _) = check(Reported(7), Some(6));
+        assert!(!ok);
+        assert_eq!(label, "running extension v7 is newer than the installed v6");
+    }
+
+    #[test]
+    fn version_check_unavailable_is_neither_match_nor_stale() {
+        use super::{extension_version_check as check, LoadedVersion::*};
+        for (loaded, installed) in [
+            (Reported(5), None),
+            (PreSelfReporting, None),
+            (QueryFailed, None),
+            // A failed query is not a pre-v5 extension.
+            (QueryFailed, Some(5)),
+            (PreSelfReporting, Some(4)),
+        ] {
+            let (ok, label, note) = check(loaded, installed);
+            assert!(!ok, "{loaded:?}/{installed:?}");
+            assert_eq!(label, "extension version check unavailable");
+            assert!(
+                !note.contains("log out/in to load it"),
+                "{loaded:?}/{installed:?}"
+            );
+        }
+    }
+
     use super::*;
 
     const EXPECTED: &str = "/home/u/.local/bin/claude-focus";

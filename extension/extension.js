@@ -8,7 +8,14 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
+// Trust model: everything on the session bus is trusted as the logged-in user.
+// The bus only admits that user's processes, and those can already do far worse
+// than raise a window, so callers aren't authenticated (the real one is a
+// short-lived `gdbus`, with nothing about it to verify). What we do limit is
+// what a call can reach: by PID, only windows of known terminals; by marker,
+// only windows titled with a full `[cf:<id8>]` tag. See README "Security".
 const IFACE_XML = `
 <node>
   <interface name="org.gnome.Shell.Extensions.FocusByPid">
@@ -27,6 +34,9 @@ const IFACE_XML = `
       <arg type="u" direction="in" name="duration_ms"/>
       <arg type="b" direction="out" name="found"/>
       <arg type="b" direction="out" name="already_focused"/>
+    </method>
+    <method name="ExtensionVersion">
+      <arg type="u" direction="out" name="version"/>
     </method>
   </interface>
 </node>`;
@@ -156,6 +166,10 @@ export default class FocusByPidExtension extends Extension {
             '/org/gnome/Shell/Extensions/FocusByPid'
         );
 
+        // Only for manual calls and for older claude-focus binaries: another
+        // process can get this name before us, or while the screen is locked
+        // (disable() releases it), and no flag prevents that. The binary calls
+        // this object through the Shell's own name, org.gnome.Shell, instead.
         this._dbusId = Gio.DBus.session.own_name(
             'org.gnome.Shell.Extensions.FocusByPid',
             Gio.BusNameOwnerFlags.NONE,
@@ -330,14 +344,28 @@ export default class FocusByPidExtension extends Extension {
         return true;
     }
 
+    // The metadata.json version of the code the Shell is running, so `doctor`
+    // can tell when an update is installed but not yet loaded (until relogin).
+    ExtensionVersion() {
+        return this.metadata.version ?? 0;
+    }
+
     HighlightBySession(marker, pid, duration_ms) {
-        const win = this._resolveWindow(marker, pid);
+        const windows = global.get_window_actors()
+            .map(actor => actor.get_meta_window())
+            .filter(win => win);
+        // PID 0 means "unknown" to resolveWindow, which then matches by marker only.
+        const {win, certain} = resolveWindow(
+            windows, marker, this._isTerminalPid(pid) ? pid : 0);
         if (!win) return [false, false];
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
-        if (global.display.get_focus_window() === win) {
-            return [true, true];
-        }
+        // Only report it as focused when the match is certain: the binary
+        // drops the banner on that answer (4.3b), and with a PID guess the
+        // session may live in another window, or in a background tab of this
+        // one.
+        if (global.display.get_focus_window() === win)
+            return [true, certain];
 
         const workspace = win.get_workspace();
         const activeWorkspace = global.workspace_manager.get_active_workspace();
@@ -349,26 +377,18 @@ export default class FocusByPidExtension extends Extension {
         return [true, false];
     }
 
-    _resolveWindow(marker, pid) {
-        // 1. Precise: a window whose title carries this session's marker.
-        if (marker) {
-            const tagged = global.get_window_actors()
-                .map(actor => actor.get_meta_window())
-                .filter(win => {
-                    if (!win) return false;
-                    const title = win.get_title();
-                    return title !== null && title.includes(marker);
-                });
-            if (tagged.length > 0) {
-                tagged.sort((a, b) => b.get_user_time() - a.get_user_time());
-                return tagged[0];
-            }
+    // Whether `pid` is a running terminal emulator, going by its process name.
+    _isTerminalPid(pid) {
+        try {
+            const [, bytes] = GLib.file_get_contents(`/proc/${pid}/comm`);
+            return isKnownTerminal(new TextDecoder().decode(bytes).trimEnd());
+        } catch {
+            return false; // no such process
         }
-        // 2. Fallback: today's PID + most-recently-focused selection.
-        return this._findBestWindowByPid(pid);
     }
 
     _findBestWindowByPid(pid) {
+        if (!this._isTerminalPid(pid)) return null;
         const actors = global.get_window_actors();
         const matches = [];
         for (const actor of actors) {

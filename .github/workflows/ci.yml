@@ -61,6 +61,16 @@ jobs:
             node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
           done
 
+      # Node 22+: extension/*.js are ES modules with no package.json, which
+      # older Node won't load as ESM.
+      - name: Install Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Unit-test the extension's pure window matching
+        run: node --test tests/extension/windowMatch.test.mjs
+
       - name: Install shellcheck
         run: |
           sudo apt-get update

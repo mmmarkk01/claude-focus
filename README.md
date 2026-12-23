@@ -25,6 +25,12 @@ tagging each terminal's title with the Claude session id and matching that:
 - If no marker is present (you didn't opt in, older Claude Code, or a terminal
   that already has distinct PIDs), it falls back to PID + most-recently-focused —
   exactly the previous behavior. **Nothing regresses.**
+- The marker is only sent when precise matching is on (below). Without it,
+  Claude's own title replaces the tag anyway, so matching works exactly as before.
+- Right after an update, GNOME Shell keeps running the old extension until you
+  log out. Focus keeps working meanwhile (against an extension too old to match
+  by session, the binary falls back to its PID matching), and
+  `claude-focus doctor` warns that an older extension is still loaded.
 
 ### Enabling precise matching (opt-in)
 
@@ -42,9 +48,25 @@ the SessionStart hook and this env var are set.
 
 ### Skipping redundant alerts
 
-If the matched window is already focused, the extension skips the border/raise,
-and in `mode = both` the banner + sound are suppressed too — no flash or beep for
-the window you're already looking at. `test` always alerts.
+If the matched window is already focused, the extension skips the border/raise.
+With [precise matching](#enabling-precise-matching-opt-in) on, `mode = both` skips
+the banner + sound too — no flash or beep for the session you're already looking
+at. `test` always alerts.
+
+The banner is only dropped when the focused window's title carries the session's
+marker, and no other window's does. A PID match is a guess, and a guess never
+silences an alert: even your only terminal window might be showing another tab
+while Claude asks for you in a background tab. So with precise matching off, you
+also get the banner and sound for the session you're looking at.
+
+**In tmux**, the banner is only dropped if the session's pane is also the active
+one, so switching to another tmux window or pane brings the alerts back. tmux only
+passes the marker on to the terminal's title with `set -g allow-passthrough on`;
+without that, you get every alert.
+
+**Known gap:** if your shell doesn't set its own title, a tab keeps the marker
+after Claude exits. Resume that session in another tab, and its alerts can be
+dropped while you're looking at the old one.
 
 ## Turning it on/off and configuring it
 
@@ -116,7 +138,7 @@ Claude Code emits notification
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes a D-Bus method to activate a window by PID. Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
 ### Process Tree Walking (tmux-aware)
@@ -124,6 +146,23 @@ Claude Code emits notification
 To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/status` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
 If it encounters a **tmux server** in the process tree, it queries `tmux list-clients` to find the client PID and continues walking from there. A visited-PID set prevents infinite cycles.
+
+If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
+
+### Security
+
+The extension listens on your **session bus**, and claude-focus assumes a single-user session: every process that can connect to that bus runs as you, and is trusted. Callers are not authenticated. That would add little, since a program running as you can already read your files and run commands.
+
+What the extension does limit is what a call can do:
+
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`.
+- **By session marker** (`HighlightBySession`), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
+
+These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
+
+claude-focus calls the extension through GNOME Shell's own bus name, `org.gnome.Shell`, and trusts the answer: "already focused" skips the banner and sound. The extension also owns `org.gnome.Shell.Extensions.FocusByPid`, but claude-focus doesn't use it, because GNOME releases it whenever the screen locks and another program could then claim it. A program can still take over `org.gnome.Shell` itself by asking to replace the Shell, and could then receive the focus requests and suppress alerts.
+
+If you give untrusted software access to your session bus (for example a Flatpak app with `--socket=session-bus`), it can make these calls too.
 
 ## Requirements
 
@@ -193,7 +232,7 @@ gnome-extensions info focus-by-pid@claude.local
 
 # Test the D-Bus interface
 gdbus introspect --session \
-    --dest org.gnome.Shell.Extensions.FocusByPid \
+    --dest org.gnome.Shell \
     --object-path /org/gnome/Shell/Extensions/FocusByPid
 ```
 
@@ -229,7 +268,7 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
+**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
 
 CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
@@ -458,12 +497,15 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── session_start.rs        # SessionStart title tagging
+│   ├── skip_alert.rs           # when an "already focused" answer drops the alert
+│   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
 │   └── claude-focus-symbolic.svg  # Tile / top-bar icon
 ├── config/
 │   └── claude-focus.toml       # Default config template
