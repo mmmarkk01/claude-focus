@@ -16,9 +16,11 @@ pub struct FocusTarget {
 /// The result of a focus attempt. Drives 4.3b notify-suppression.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FocusOutcome {
-    /// A window was found and raised/highlighted.
+    /// A window was found and raised/highlighted, or was already focused but
+    /// only matched by a guess, so it may not be showing the session.
     Raised,
-    /// A window was found but was already focused (4.3a no-op'd it).
+    /// The window showing the session, going by its title marker, was already
+    /// focused (4.3a no-op'd it).
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,

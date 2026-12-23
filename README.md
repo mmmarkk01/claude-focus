@@ -53,12 +53,21 @@ With [precise matching](#enabling-precise-matching-opt-in) on, `mode = both` ski
 the banner + sound too — no flash or beep for the session you're already looking
 at. `test` always alerts.
 
-The banner is only dropped when claude-focus is sure you're looking at the
-session: the focused window's title carries its marker, and no other window's
-does. A PID match is a guess, and a guess never silences an alert: even your only
-terminal window might be showing another tab while Claude asks for you in a
-background tab. So with precise matching off, you also get the banner and sound
-for the session you're looking at.
+The banner is only dropped when the focused window's title carries the session's
+marker, and no other window's does. A PID match is a guess, and a guess never
+silences an alert: even your only terminal window might be showing another tab
+while Claude asks for you in a background tab. So with precise matching off, you
+also get the banner and sound for the session you're looking at.
+
+The title can mislead in two cases:
+
+- **tmux** only passes the marker on to the terminal's title with
+  `allow-passthrough on`. Without it, you get every alert. With it, the title
+  keeps the marker after you switch to another tmux window, so an alert from the
+  background tmux window can be dropped.
+- **A leftover marker.** If your shell doesn't set its own title, a tab keeps the
+  marker after Claude exits. Resume that session in another tab, and its alerts
+  can be dropped while you're looking at the old one.
 
 ## Turning it on/off and configuring it
 

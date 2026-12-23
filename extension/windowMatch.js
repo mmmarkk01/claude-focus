@@ -51,9 +51,10 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 //
 // Returns {win, certain}:
 //   win      the chosen window, or null when nothing matches.
-//   certain  whether `win` is known to be the session's window. Only a certain
-//            match may be reported as "already focused": that report suppresses
-//            the banner (4.3b), and a guess must never do that.
+//   certain  whether the title says `win` is showing the session. Being the
+//            session's window isn't enough: it may be showing another tab. Only
+//            a certain match may be reported as "already focused": that report
+//            suppresses the banner (4.3b), and a guess must never do that.
 //
 // 1. A window whose title carries `marker` (set by the SessionStart hook) is
 //    the session's window: certain, if it's the only one. Two can carry it
