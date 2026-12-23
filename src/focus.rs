@@ -3,8 +3,9 @@
 //! Phase 5 adds X11 behind the same trait. Everything here that is pure is unit
 //! tested; the subprocess-touching backend lives in `dbus.rs`.
 
-use std::ffi::OsStr;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::{c_char, c_int, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
@@ -140,7 +141,7 @@ impl Focuser for NoopFocuser {
     fn focus_detached(&self, _target: &FocusTarget) {}
 }
 
-/// Whether `$PATH` has an executable file named `cmd`. A pure filesystem scan
+/// Whether `$PATH` has a file named `cmd` that we may run. A pure filesystem scan
 /// (no subprocess), so it's cheap on the notification path, and lets
 /// `detect_focuser` avoid even attempting a gdbus call when the tool isn't
 /// installed (spec 4.1).
@@ -153,9 +154,21 @@ pub fn on_path(cmd: &str) -> bool {
 fn on_path_in(cmd: &str, path: Option<&OsStr>) -> bool {
     let path = path.unwrap_or(OsStr::new("/usr/local/bin:/bin:/usr/bin"));
     std::env::split_paths(path).any(|dir| {
-        std::fs::metadata(dir.join(cmd))
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        let file = dir.join(cmd);
+        file.is_file() && may_execute(&file)
     })
+}
+
+/// Whether the system lets this user execute `path`. The permission bits alone
+/// don't say: they can allow it to others only.
+fn may_execute(path: &Path) -> bool {
+    extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    const X_OK: c_int = 1;
+    // SAFETY: `access` only reads the NUL-terminated string, which outlives the call.
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|p| unsafe { access(p.as_ptr(), X_OK) } == 0)
 }
 
 /// Pick a backend from the environment. GNOME desktop + gdbus → the Shell-
