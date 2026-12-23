@@ -3,13 +3,14 @@
 //! Notification hook does: pipe a JSON payload on stdin and assert a clean exit,
 //! even for malformed or empty input.
 //!
-//! Hermetic by construction: HOME/XDG point at a throwaway dir (so config is
-//! deterministic defaults, not the developer's real config) and PATH is emptied
-//! so the fire-and-forget focus/notify spawns (notify-send, gdbus, gsettings,
+//! Hermetic by construction: HOME and XDG_CONFIG_HOME point at an empty dir (so
+//! config is deterministic defaults, not the developer's real config) and PATH
+//! is emptied so the fire-and-forget focus/notify spawns (notify-send, gdbus, gsettings,
 //! pw-play) resolve to nothing. The dispatch path is still exercised, but no
 //! desktop banner or window-raise can fire during `cargo test`.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
@@ -17,13 +18,13 @@ const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
 /// Run the binary in hook mode with `payload` on stdin; return whether it
 /// exited 0.
 fn exits_zero(payload: &str) -> bool {
-    // A throwaway HOME so config resolution finds nothing and falls back to
+    // An empty HOME so config resolution finds nothing and falls back to
     // defaults (deterministic, independent of the developer's real config). It
-    // is only ever READ here — the hook never writes under HOME — so the tests
-    // sharing this dir within one test process is safe. Scoped by PID so a
-    // concurrent `cargo test` run can't collide.
-    let home = std::env::temp_dir().join(format!("claude-focus-smoke-home-{}", std::process::id()));
-    std::fs::create_dir_all(&home).expect("create temp HOME");
+    // is only ever READ here — the hook never writes under HOME — so all tests
+    // and runs can share it. It lives in Cargo's own folder inside target/, so
+    // nothing is left behind in the system's temp directory.
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("smoke-home");
+    std::fs::create_dir_all(&home).expect("create test HOME");
 
     let mut child = Command::new(BIN)
         .env("HOME", &home)

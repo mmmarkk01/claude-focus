@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Enforce the metadata.json version-bump rule documented in README "Versioning":
-# if anything under extension/ (extension.js, prefs.js, cli.js, the icon…)
+# if anything under extension/ (any .js file, the icon, the stylesheet…)
 # changed versus the given base ref, the integer `version` in
 # extension/metadata.json must have been incremented.
 #

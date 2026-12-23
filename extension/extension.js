@@ -2,7 +2,6 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import St from 'gi://St';
-import Meta from 'gi://Meta';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
@@ -338,6 +337,7 @@ export default class FocusByPidExtension extends Extension {
         this._highlights = [];
     }
 
+    // Not called by claude-focus: for trying things out by hand with `gdbus call`.
     ActivateByPid(pid) {
         const win = this._findBestWindowByPid(pid);
         if (!win) return false;
@@ -353,6 +353,8 @@ export default class FocusByPidExtension extends Extension {
         return true;
     }
 
+    // For manual calls and for claude-focus binaries older than
+    // HighlightBySession. Current ones only call it on an extension that old.
     HighlightByPid(pid, duration_ms) {
         const win = this._findBestWindowByPid(pid);
         if (!win) return false;

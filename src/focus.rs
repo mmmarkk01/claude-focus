@@ -3,6 +3,10 @@
 //! Phase 5 adds X11 behind the same trait. Everything here that is pure is unit
 //! tested; the subprocess-touching backend lives in `dbus.rs`.
 
+use std::ffi::{c_char, c_int, CString, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is the precise per-window key embedded in the title by the SessionStart hook.
@@ -137,14 +141,34 @@ impl Focuser for NoopFocuser {
     fn focus_detached(&self, _target: &FocusTarget) {}
 }
 
-/// Whether `gdbus` is found on `$PATH`. A pure filesystem scan (no subprocess),
-/// so it's cheap on the notification path, and lets `detect_focuser` avoid even
-/// attempting a gdbus call when the tool isn't installed (spec 4.1).
-fn gdbus_on_path() -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join("gdbus").is_file())
+/// Whether `$PATH` has a file named `cmd` that we may run. A pure filesystem scan
+/// (no subprocess), so it's cheap on the notification path, and lets
+/// `detect_focuser` avoid even attempting a gdbus call when the tool isn't
+/// installed (spec 4.1).
+pub fn on_path(cmd: &str) -> bool {
+    on_path_in(cmd, std::env::var_os("PATH").as_deref())
+}
+
+/// `on_path` for a given `$PATH`. Unset means the folders the release build
+/// (static musl) then searches when it starts a program.
+fn on_path_in(cmd: &str, path: Option<&OsStr>) -> bool {
+    let path = path.unwrap_or(OsStr::new("/usr/local/bin:/bin:/usr/bin"));
+    std::env::split_paths(path).any(|dir| {
+        let file = dir.join(cmd);
+        file.is_file() && may_execute(&file)
+    })
+}
+
+/// Whether the system lets this user execute `path`. The permission bits alone
+/// don't say: they can allow it to others only.
+fn may_execute(path: &Path) -> bool {
+    extern "C" {
+        fn access(path: *const c_char, mode: c_int) -> c_int;
+    }
+    const X_OK: c_int = 1;
+    // SAFETY: `access` only reads the NUL-terminated string, which outlives the call.
+    CString::new(path.as_os_str().as_bytes())
+        .is_ok_and(|p| unsafe { access(p.as_ptr(), X_OK) } == 0)
 }
 
 /// Pick a backend from the environment. GNOME desktop + gdbus → the Shell-
@@ -152,7 +176,7 @@ fn gdbus_on_path() -> bool {
 /// attempts a gdbus call into the void). X11/non-GNOME is Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    if should_use_gnome_shell(desktop.as_deref(), gdbus_on_path()) {
+    if should_use_gnome_shell(desktop.as_deref(), on_path("gdbus")) {
         Box::new(crate::dbus::GnomeShellFocuser)
     } else {
         Box::new(NoopFocuser)
@@ -262,6 +286,28 @@ mod tests {
         assert!(!should_use_gnome_shell(Some("XFCE"), true));
         assert!(!should_use_gnome_shell(None, true));
         assert!(!should_use_gnome_shell(Some(""), true));
+    }
+
+    #[test]
+    fn path_lookup_wants_an_executable_file() {
+        let root = Some(OsStr::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(on_path_in("scripts/install.sh", root));
+        assert!(!on_path_in("Cargo.toml", root)); // not executable
+        assert!(!on_path_in("src", root)); // a folder
+        assert!(!on_path_in("no-such-program", root));
+    }
+
+    #[test]
+    fn unset_path_searches_the_default_folders() {
+        assert!(on_path_in("sh", None));
+        assert!(!on_path_in("no-such-program", None));
+    }
+
+    #[test]
+    fn empty_path_means_the_current_folder() {
+        // Cargo runs unit tests from the package root.
+        assert!(on_path_in("scripts/install.sh", Some(OsStr::new(""))));
+        assert!(!on_path_in("sh", Some(OsStr::new(""))));
     }
 
     #[test]

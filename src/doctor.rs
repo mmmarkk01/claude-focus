@@ -32,11 +32,6 @@ pub fn hook_registered_for(
     Ok(found)
 }
 
-/// Back-compat: the Notification hook check.
-pub fn hook_registered(settings_json: &str, expected_command: &str) -> Result<bool, String> {
-    hook_registered_for(settings_json, expected_command, "Notification")
-}
-
 /// The tracking hooks that aren't registered for `expected_command`.
 fn missing_tracking_hooks(settings_json: &str, expected_command: &str) -> Vec<&'static str> {
     crate::sessions::TRACKING_EVENTS
@@ -72,18 +67,8 @@ pub fn disable_title_env_set(settings_json: &str) -> Result<bool, String> {
 }
 
 use crate::dbus::{DEST, IFACE, OBJECT_PATH};
+use crate::focus::on_path;
 use std::process::{Command, Stdio};
-
-fn on_path(cmd: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {cmd}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
 
 /// The running extension's D-Bus introspection XML, or `None` when the
 /// extension isn't loaded.
@@ -254,7 +239,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Config parses (tolerant — prints the exact error, never panics). Keep the
     // effective Config to reuse for the sound-file leg.
-    let cfg_path = crate::config::public_config_path();
+    let cfg_path = crate::config::config_path();
     let effective: crate::config::Config = match std::fs::read_to_string(&cfg_path) {
         Ok(c) => match toml::from_str(&c) {
             Ok(cfg) => {
@@ -350,7 +335,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (expected_command, settings) = hook_paths();
     match std::fs::read_to_string(&settings) {
         Ok(s) => {
-            match hook_registered(&s, &expected_command) {
+            match hook_registered_for(&s, &expected_command, "Notification") {
                 Ok(true) => line(true, "Notification hook registered", ""),
                 Ok(false) => line(
                     false,
@@ -487,18 +472,24 @@ mod tests {
 
     #[test]
     fn detects_registered_hook() {
-        assert_eq!(hook_registered(WITH_HOOK, EXPECTED), Ok(true));
+        assert_eq!(
+            hook_registered_for(WITH_HOOK, EXPECTED, "Notification"),
+            Ok(true)
+        );
     }
 
     #[test]
     fn rejects_a_different_command_path() {
         // ends_with("claude-focus") would wrongly PASS this; exact match rejects it.
-        assert_eq!(hook_registered(WRONG_PATH, EXPECTED), Ok(false));
+        assert_eq!(
+            hook_registered_for(WRONG_PATH, EXPECTED, "Notification"),
+            Ok(false)
+        );
     }
 
     #[test]
     fn malformed_json_is_err_not_panic() {
-        assert!(hook_registered("{not json", EXPECTED).is_err());
+        assert!(hook_registered_for("{not json", EXPECTED, "Notification").is_err());
     }
 
     #[test]
