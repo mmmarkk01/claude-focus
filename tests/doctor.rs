@@ -1,7 +1,7 @@
 //! How `claude-focus doctor` finds the programs it needs. Runs the real binary
 //! with a PATH that holds only stubs, so there is no `sh` to ask.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,6 +87,15 @@ fn a_file_that_cannot_be_run_does_not_count() {
 fn a_file_only_others_may_run_does_not_count() {
     let dir = TestDir::new("others-only");
     stub(&dir, "notify-send", 0o610); // the group may run it, we (the owner) may not
+
+    // Root may run a file as soon as anyone may, so there is nothing to check.
+    // We own the stub, so its owner says who we are.
+    let owner = std::fs::metadata(dir.join("notify-send"))
+        .expect("stat stub")
+        .uid();
+    if owner == 0 {
+        return;
+    }
     assert_eq!(
         notify_send_line(&dir, &[&dir]),
         "[FAIL] notify-send on PATH"
