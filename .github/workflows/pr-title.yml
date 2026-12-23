@@ -1,0 +1,37 @@
+name: PR title
+
+# PRs into staging are squash-merged with the PR title as the commit message,
+# and release-please reads those messages to pick the version and write the
+# changelog. See CONTRIBUTING.md. Promotion PRs into main are not checked.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [staging]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  conventional-title:
+    # Keep this name: the staging ruleset is meant to require the check by it (see README
+    # "Releasing").
+    name: conventional title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # Not from the event: a re-run would check the title from back then.
+          title="$(gh api "repos/$REPO/pulls/$NUMBER" --jq .title)"
+          # The types are the ones in release-please-config.json. release-please
+          # silently skips a commit it can't parse, so a scope can't be empty or
+          # contain parentheses.
+          types='feat|fix|perf|revert|docs|refactor|test|build|ci|style|chore'
+          pattern="^($types)(\([^()[:cntrl:]]+\))?!?: [^[:space:]]"
+          if [[ ! "$title" =~ $pattern ]]; then
+            echo "::error::The title must look like 'type: what changed' or 'type(area): what changed', with one of these types: ${types//|/, }. See CONTRIBUTING.md."
+            exit 1
+          fi
