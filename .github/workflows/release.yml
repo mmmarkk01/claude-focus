@@ -1,10 +1,25 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching Cargo.toml's version) to publish a GitHub
-# Release with prebuilt tarballs. See README "Releasing".
+# Builds the prebuilt tarballs for a tag, attaches them to its draft release
+# and publishes it. release-please.yml calls this after creating the tag and
+# the draft; run it by hand to retry a failed build. See README "Releasing".
 on:
-  push:
-    tags: ['v*']
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag to build, e.g. v0.3.0
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, e.g. v0.3.0. Its release must still be a draft.
+        type: string
+        required: true
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -16,10 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
       - name: Compare tag and crate version
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
         run: |
           crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           if [ "$TAG" != "v$crate" ]; then
@@ -31,6 +47,8 @@ jobs:
     name: checks
     needs: check-version
     uses: ./.github/workflows/ci.yml
+    with:
+      ref: refs/tags/${{ inputs.tag }}
 
   build:
     name: build ${{ matrix.arch }}
@@ -48,6 +66,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
 
       - name: Install Rust
@@ -113,18 +132,20 @@ jobs:
           sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Create GitHub Release
+      - name: Attach the files and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
         run: |
-          # A tag like v0.3.0-rc1 is published as a pre-release, so it never
-          # becomes "latest" (what the install links and `claude-focus update` use).
-          pre=()
-          case "$TAG" in *-*) pre=(--prerelease) ;; esac
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "claude-focus $TAG" \
-            --generate-notes \
-            --verify-tag \
-            "${pre[@]}"
+          # Only fill a draft. Users can already be downloading the files of a
+          # published release, and --clobber deletes before it uploads.
+          draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+          if [ "$draft" != true ]; then
+            echo "Release $TAG is already published; not replacing its files." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          # Publishing last means "latest" (what the install links and
+          # `claude-focus update` use) never points at a release without files.
+          gh release edit "$TAG" --draft=false
