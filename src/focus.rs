@@ -112,16 +112,23 @@ pub fn is_unknown_method_error(stderr: &str) -> bool {
 /// The D-Bus error name gdbus prints when the called method doesn't exist.
 pub const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
 
-/// Whether the GNOME Shell extension backend should be used: GNOME desktop (from
-/// `XDG_CURRENT_DESKTOP`) AND `gdbus` present. GNOME-on-X11 works too (the
-/// extension is compositor-agnostic), so we gate on the desktop, not the session
-/// type. Non-GNOME or no gdbus → `NoopFocuser`, so the binary never even attempts
-/// a gdbus call into the void (spec 4.1). Mirrors install.sh's GNOME check.
+/// The desktop's name from `XDG_CURRENT_DESKTOP`, e.g. `ubuntu:GNOME`.
+pub fn current_desktop() -> Option<String> {
+    std::env::var("XDG_CURRENT_DESKTOP").ok()
+}
+
+/// Whether `current_desktop` is GNOME, the only desktop where we can raise a
+/// window. GNOME-on-X11 works too (the extension is compositor-agnostic), so we
+/// gate on the desktop, not the session type.
+pub fn is_gnome(current_desktop: Option<&str>) -> bool {
+    current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
+}
+
+/// Whether the GNOME Shell extension backend should be used: GNOME desktop AND
+/// `gdbus` present. Non-GNOME or no gdbus → `NoopFocuser`, so the binary never even attempts
+/// a gdbus call into the void (spec 4.1).
 pub fn should_use_gnome_shell(current_desktop: Option<&str>, gdbus_present: bool) -> bool {
-    gdbus_present
-        && current_desktop
-            .map(|d| d.to_ascii_lowercase().contains("gnome"))
-            .unwrap_or(false)
+    gdbus_present && is_gnome(current_desktop)
 }
 
 /// 4.3b: suppress the banner+sound when the target window is already focused —
@@ -175,8 +182,7 @@ fn may_execute(path: &Path) -> bool {
 /// extension backend; anything else → `NoopFocuser` (so the binary never even
 /// attempts a gdbus call into the void). X11/non-GNOME is Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    if should_use_gnome_shell(desktop.as_deref(), on_path("gdbus")) {
+    if should_use_gnome_shell(current_desktop().as_deref(), on_path("gdbus")) {
         Box::new(crate::dbus::GnomeShellFocuser)
     } else {
         Box::new(NoopFocuser)
