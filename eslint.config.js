@@ -14,8 +14,8 @@ export default [
         },
     },
     {
-        // `global` exists only inside GNOME Shell. The other files also load in
-        // the settings window, which doesn't have it.
+        // `global` exists only inside GNOME Shell. prefs.js, cli.js and
+        // cliOutput.js also load in the settings window, which doesn't have it.
         files: ['extension/extension.js', 'extension/waitingMenu.js'],
         languageOptions: {globals: {global: 'readonly'}},
     },

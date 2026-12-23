@@ -88,8 +88,9 @@ fn a_file_only_others_may_run_does_not_count() {
     let dir = TestDir::new("others-only");
     stub(&dir, "notify-send", 0o610); // the group may run it, we (the owner) may not
 
-    // Root may run a file as soon as anyone may, so there is nothing to check.
-    // We own the stub, so its owner says who we are.
+    // With its usual capabilities root may run a file as soon as anyone may, so
+    // there is nothing to check. Without them the owner bits count for root too;
+    // skipping is right either way. We own the stub, so its owner says who we are.
     let owner = std::fs::metadata(dir.join("notify-send"))
         .expect("stat stub")
         .uid();

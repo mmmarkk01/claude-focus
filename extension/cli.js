@@ -1,7 +1,7 @@
 // Shared by extension.js (inside GNOME Shell) and prefs.js (separate process).
 // The UI never parses or writes config.toml itself: it asks the claude-focus
-// binary, which owns the one parser and validator. Only Gio/GLib here, so both
-// processes can import it.
+// binary, which owns the one parser and validator. Only Gio/GLib and
+// cliOutput.js (which imports nothing) here, so both processes can import it.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';

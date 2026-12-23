@@ -3,9 +3,9 @@
 //! Notification hook does: pipe a JSON payload on stdin and assert a clean exit,
 //! even for malformed or empty input.
 //!
-//! Hermetic by construction: HOME/XDG point at an empty dir (so config is
-//! deterministic defaults, not the developer's real config) and PATH is emptied
-//! so the fire-and-forget focus/notify spawns (notify-send, gdbus, gsettings,
+//! Hermetic by construction: HOME and XDG_CONFIG_HOME point at an empty dir (so
+//! config is deterministic defaults, not the developer's real config) and PATH
+//! is emptied so the fire-and-forget focus/notify spawns (notify-send, gdbus, gsettings,
 //! pw-play) resolve to nothing. The dispatch path is still exercised, but no
 //! desktop banner or window-raise can fire during `cargo test`.
 

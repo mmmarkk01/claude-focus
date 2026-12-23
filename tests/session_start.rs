@@ -1,7 +1,8 @@
 //! Integration tests for the SessionStart title-tagging path and the
 //! always-exit-0 hook contract. Runs the real built binary the way Claude Code
-//! does: pipe a JSON payload on stdin. Hermetic: HOME/XDG point at an empty
-//! dir and PATH is emptied so no real focus/notify subprocess can fire.
+//! does: pipe a JSON payload on stdin. Hermetic: HOME and XDG_CONFIG_HOME
+//! point at an empty dir, and PATH is emptied so no real focus/notify subprocess
+//! can fire.
 
 use std::io::Write;
 use std::path::Path;
