@@ -239,6 +239,22 @@ fn extension_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// A TOML error with its reason right after the position, then the quoted line
+/// from the file. toml prints the reason last, on lines of its own that aren't
+/// indented, and the settings window drops those.
+fn describe_toml_error(e: &toml::de::Error) -> String {
+    let reason = e.message().lines().collect::<Vec<_>>().join(" ");
+    let full = e.to_string();
+    let before_reason = full
+        .trim_end()
+        .strip_suffix(e.message().trim_end())
+        .unwrap_or_default();
+    match before_reason.trim_end().split_once('\n') {
+        Some((position, excerpt)) => format!("{position}: {reason}\n{excerpt}"),
+        None => reason,
+    }
+}
+
 fn line(ok: bool, label: &str, fix: &str) {
     if ok {
         println!("  [PASS] {label}");
@@ -268,7 +284,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cfg
             }
             Err(e) => {
-                line(false, "config parses", &format!("fix the TOML error: {e}"));
+                line(
+                    false,
+                    "config parses",
+                    &format!("fix the TOML error: {}", describe_toml_error(&e)),
+                );
                 crate::config::Config::default()
             }
         },
