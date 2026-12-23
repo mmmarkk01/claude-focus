@@ -412,6 +412,28 @@ assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
 assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
 rm -rf "$SB"
 
+echo "== install.sh: GNOME warning depends on desktop and session type =="
+make_sandbox
+gnome_install() { XDG_SESSION_TYPE="$1" XDG_CURRENT_DESKTOP="$2" run_install; }
+GNOME_WARN="auto-focus needs GNOME/Wayland"
+gnome_install wayland "ubuntu:GNOME"
+assert_eq           "ubuntu:GNOME on Wayland: install exits 0"   "$RC" "0"
+assert_not_contains "ubuntu:GNOME on Wayland: no warning"        "$OUT" "$GNOME_WARN"
+gnome_install wayland "gnome-classic:GNOME"
+assert_not_contains "gnome-classic:GNOME on Wayland: no warning" "$OUT" "$GNOME_WARN"
+gnome_install wayland "KDE"
+assert_contains     "KDE on Wayland: warns"                      "$OUT" "$GNOME_WARN"
+gnome_install wayland ""
+assert_contains     "empty desktop name: warns"                  "$OUT" "$GNOME_WARN"
+gnome_install x11 "ubuntu:GNOME"
+assert_contains     "GNOME on X11: warns"                        "$OUT" "$GNOME_WARN"
+# Longer than a pipe holds (64 KB): with `printf | grep -q` under pipefail, grep
+# exits at the match, printf is cut off, and the check wrongly reports no GNOME.
+gnome_install wayland "GNOME"$'\n'"$(printf '%*s' 120000 '')"
+assert_eq           "very long GNOME value: install exits 0"     "$RC" "0"
+assert_not_contains "very long GNOME value: no warning"          "$OUT" "$GNOME_WARN"
+rm -rf "$SB"
+
 echo "== Makefile: targets map to the right commands =="
 cd "$REPO" || exit
 assert_contains "bin -> install.sh --bin"        "$(make -n bin 2>&1)"       "scripts/install.sh --bin"
