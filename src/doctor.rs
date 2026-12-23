@@ -243,7 +243,11 @@ fn extension_enabled() -> bool {
 /// from the file. toml prints the reason last, on lines of its own that aren't
 /// indented, and the settings window drops those.
 fn describe_toml_error(e: &toml::de::Error) -> String {
-    let reason = e.message().lines().collect::<Vec<_>>().join(" ");
+    let reason = match e.message().trim() {
+        // toml gives none for e.g. `mode =` at the very end of the file.
+        "" => "unexpected character or end of file".to_string(),
+        message => message.lines().collect::<Vec<_>>().join(", "),
+    };
     let full = e.to_string();
     let before_reason = full
         .trim_end()
@@ -606,7 +610,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            first.ends_with(&format!(": {}", e.message().replace('\n', " "))),
+            first.ends_with(&format!(": {}", e.message().replace('\n', ", "))),
             "{text}"
         );
         assert!(text.contains("1 | [ broken"), "{text}");
