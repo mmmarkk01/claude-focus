@@ -132,6 +132,39 @@ assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
 echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
 run_install --ext                                   # cli.js is loaded by the Shell too
 assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
+# Every extension change raises the version, so metadata.json changes along.
+META="$PROJECT_DIR/extension/metadata.json"
+set_version() { sed -i -E "s/\"version\": [0-9]+/\"version\": $1/" "$META"; }
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 901
+run_install --ext
+assert_contains     "prefs + version says reopen"       "$OUT" "reopen it"
+assert_not_contains "prefs + version skips relogin"     "$OUT" "Log out/in"
+assert_contains     "prefs + version installs the new version" "$(cat "$EXT_DIR/metadata.json")" '"version": 901'
+set_version 902
+run_install --ext
+assert_contains "version alone says relogin"            "$OUT" "Log out/in to load"
+echo "// ext" >> "$PROJECT_DIR/extension/extension.js"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 903
+run_install --ext
+assert_contains "extension.js + prefs + version says relogin" "$OUT" "Log out/in to load"
+sed -i 's/"shell-version": \[/"shell-version": ["98", /' "$META"
+run_install --ext
+assert_contains "shell-version alone says relogin"      "$OUT" "Log out/in to load"
+sed -i 's/"shell-version": \[/"shell-version": ["99", /' "$META"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 904
+run_install --ext
+assert_contains "shell-version + prefs + version says relogin" "$OUT" "Log out/in to load"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; rm "$EXT_DIR/metadata.json"
+run_install --ext
+assert_contains "metadata.json not installed says relogin" "$OUT" "Log out/in to load"
+# Without grep the version can't be set aside when comparing, so it must not promise "no log-out".
+NOGREP="$SB/nogrep"; mkdir -p "$NOGREP"
+for t in bash env dirname cp mkdir chmod cmp cat; do ln -sf "$(type -P "$t")" "$NOGREP/$t"; done
+sed -i 's/"shell-version": \[/"shell-version": ["100", /' "$META"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 905
+OUT="$(PATH="$NOGREP" PROJECT_DIR="$PROJECT_DIR" EXT_DIR="$EXT_DIR" bash "$INSTALL" --ext </dev/null 2>&1)"; RC=$?
+assert_eq       "no grep: --ext exits 0"                "$RC" "0"
+assert_contains "no grep: says relogin"                 "$OUT" "Log out/in to load"
 rm -rf "$SB"
 
 echo "== check-extension-version.sh: any extension/ file counts =="
@@ -150,6 +183,16 @@ assert_contains "failure names the rule"             "$VOUT" "did not increase"
 sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
 VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
 assert_eq       "prefs.js change with bump passes"   "$VRC" "0"
+# metadata.json is an extension file too.
+git -C "$VB" checkout -q -- extension
+sed -i 's/"shell-version": \[/"shell-version": ["99", /' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "metadata.json change without bump fails" "$VRC" "1"
+assert_contains "metadata.json failure names the rule"    "$VOUT" "did not increase"
+sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "metadata.json change with bump passes"   "$VRC" "0"
+assert_contains "metadata.json bump was checked"          "$VOUT" "version bumped"
 rm -rf "$VB"
 
 echo "== install.sh: malformed settings.json fails loudly, leaves file intact =="

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Enforce the metadata.json version-bump rule documented in README "Versioning":
-# if anything under extension/ (any .js file, the icon, the stylesheet…)
-# changed versus the given base ref, the integer `version` in
+# if anything under extension/ (any .js file, the icon, the stylesheet,
+# metadata.json itself…) changed versus the given base ref, the integer `version` in
 # extension/metadata.json must have been incremented.
 #
 # Usage: check-extension-version.sh <base-ref>
@@ -26,9 +26,8 @@ if ! git rev-parse --verify --quiet "$BASE" >/dev/null; then
     exit 0
 fi
 
-# Nothing to enforce unless an extension file (other than metadata.json
-# itself) actually changed vs the base.
-if git diff --quiet "$BASE" -- "$EXT_DIR" ":(exclude)$EXT_DIR/metadata.json"; then
+# Nothing to enforce unless an extension file actually changed vs the base.
+if git diff --quiet "$BASE" -- "$EXT_DIR"; then
     echo "check-extension-version: $EXT_DIR/ unchanged vs $BASE — nothing to enforce."
     exit 0
 fi

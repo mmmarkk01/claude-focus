@@ -211,7 +211,7 @@ The binary is fully static, so it runs on any Linux distribution. The runtime to
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
 2. runs that release's `install.sh --bin --ext`, then `install.sh --hooks`
 
-Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
+Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if a part of the extension that GNOME Shell loads changed; a new settings window only needs closing and reopening. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
 
 **Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
 
@@ -259,8 +259,8 @@ gdbus introspect --session \
 Already installed and just want your local changes live? The two artifacts update very differently:
 
 - **The binary** (`src/*.rs`) hot-swaps instantly — the Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the very next notification. No restart.
-- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed.
-- **The settings window** (`prefs.js`) runs in its own process: just close and reopen it. `make ext` says so instead of asking for a log-out when only `prefs.js` changed.
+- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed. A new version number in `metadata.json` doesn't count when it comes with a settings window change and nothing else.
+- **The settings window** (`prefs.js`) runs in its own process: just close it, wait a few seconds and reopen it. If the Extensions app is open, close that too, or you get the old window again. `make ext` says so instead of asking for a log-out when only `prefs.js` and the version number changed. Until your next log-in, the window's Version row keeps showing the old number and `claude-focus doctor` still warns that the running extension is older than the installed one: `doctor` compares version numbers and can't see which files changed.
 
 A `Makefile` wraps `scripts/install.sh` with granular targets:
 
@@ -289,7 +289,7 @@ claude-focus carries **two independent version numbers on purpose** — they use
 
 **Bump rule:** whenever you change anything under `extension/` (any `.js` file, the stylesheet, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
 
-CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
+CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/`, `metadata.json` included, changed without the `metadata.json` integer being bumped.
 
 The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cliOutput.js`) when that JSON shape or a key's meaning changes incompatibly.
 
