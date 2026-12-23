@@ -427,11 +427,19 @@ mod tests {
         let (ok, label, note) = check(Reported(5), Some(6));
         assert!(!ok);
         assert_eq!(label, "running extension v5 is older than the installed v6");
-        assert!(note.contains("log out/in"));
+        assert!(note.contains("log out/in to load it"), "{note}");
+        // It can't see which files changed, so it names the case that needs no log-out.
+        assert!(
+            note.contains("not needed if only the settings window changed since v5"),
+            "{note}"
+        );
         // Pre-v5 extensions can't report: stale once a self-reporting one is installed.
-        let (ok, label, _) = check(PreSelfReporting, Some(5));
+        // More than the settings window changed since then, so the log-out is unconditional.
+        let (ok, label, note) = check(PreSelfReporting, Some(5));
         assert!(!ok);
         assert_eq!(label, "running extension is older than the installed v5");
+        assert!(note.contains("log out/in to load it"), "{note}");
+        assert!(!note.contains("not needed"), "{note}");
     }
 
     #[test]
