@@ -1,4 +1,5 @@
-//! End-to-end: when does "already focused" from the extension drop the alert?
+//! End-to-end: when does "already focused" from the extension drop the alert,
+//! and does the alert still go out in time when the extension never answers?
 //! Runs the real binary with stub `gdbus`, `tmux` and `notify-send` as the only
 //! programs on PATH, so nothing reaches the desktop.
 
@@ -18,16 +19,36 @@ struct Tmux {
     shown: Option<&'static str>,
 }
 
+/// `sh` writes the file, so no other test's fork can hold it open for writing:
+/// running it would then fail with "Text file busy".
 fn stub(dir: &Path, name: &str, body: &str) {
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let written = Command::new("sh")
+        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn root_dir(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("cf-skip-{name}-{}", std::process::id()))
 }
 
 /// Send a permission prompt while the extension answers "already focused" to
 /// everything; return whether the banner was sent.
 fn alerts(name: &str, precise: bool, tmux: Option<Tmux>) -> bool {
-    let root: PathBuf = std::env::temp_dir().join(format!("cf-skip-{name}-{}", std::process::id()));
+    let sent = send_prompt(name, "echo '(true, true)'", precise, tmux);
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    sent
+}
+
+/// Send a permission prompt with `gdbus` as the body of the stub `gdbus`;
+/// return whether the banner was sent. Leaves `root_dir(name)` behind.
+fn send_prompt(name: &str, gdbus: &str, precise: bool, tmux: Option<Tmux>) -> bool {
+    let root = root_dir(name);
     let _ = std::fs::remove_dir_all(&root);
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -39,7 +60,7 @@ fn alerts(name: &str, precise: bool, tmux: Option<Tmux>) -> bool {
     .unwrap();
 
     let sent = root.join("sent");
-    stub(&bin, "gdbus", "echo '(true, true)'");
+    stub(&bin, "gdbus", gdbus);
     stub(&bin, "notify-send", &format!(": > '{}'", sent.display()));
     stub(
         &bin,
@@ -78,9 +99,7 @@ fn alerts(name: &str, precise: bool, tmux: Option<Tmux>) -> bool {
     while !sent.exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    let was_sent = sent.exists();
-    let _ = std::fs::remove_dir_all(&root);
-    was_sent
+    sent.exists()
 }
 
 #[test]
@@ -102,4 +121,24 @@ fn in_tmux_the_alert_drops_only_while_our_pane_is_showing() {
     assert!(case("background", Some("%3"), Some("%1 %31")));
     assert!(case("tmux-fails", Some("%3"), None));
     assert!(case("no-pane", None, Some("%3")));
+}
+
+#[test]
+fn a_hung_extension_delays_the_alert_by_about_a_second() {
+    // The stub becomes a `sleep` that would outlast the limit; PATH holds only
+    // the stubs, so it needs the full path.
+    let pid_file = root_dir("hung").join("pid");
+    let gdbus = format!("echo $$ > '{}'; exec /bin/sleep 8", pid_file.display());
+    let start = Instant::now();
+    let sent = send_prompt("hung", &gdbus, true, None);
+    let took = start.elapsed();
+    let pid = std::fs::read_to_string(&pid_file).expect("gdbus was called");
+    let _ = std::fs::remove_dir_all(root_dir("hung"));
+
+    assert!(took < Duration::from_secs(3), "the alert took {took:?}");
+    assert!(sent, "the alert was lost");
+    assert!(
+        !Path::new("/proc").join(pid.trim()).exists(),
+        "gdbus is still running"
+    );
 }

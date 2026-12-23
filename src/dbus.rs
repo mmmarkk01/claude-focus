@@ -1,5 +1,6 @@
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::focus::{
     is_unknown_method_error, parse_focus_outcome, parse_legacy_outcome, FocusOutcome, FocusTarget,
@@ -15,6 +16,9 @@ pub(crate) const DEST: &str = "org.gnome.Shell";
 pub(crate) const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
+/// How long `run_gdbus` lets one gdbus call take before killing it.
+const CALL_LIMIT: Duration = Duration::from_secs(1);
+
 /// Focus backend that drives the GNOME Shell extension over D-Bus (`gdbus`).
 /// Works on GNOME under both Wayland and X11.
 ///
@@ -26,7 +30,9 @@ pub struct GnomeShellFocuser;
 
 impl GnomeShellFocuser {
     /// gdbus argv for `<method>(<args…>)` on the extension's object.
-    /// `--timeout 1` bounds the D-Bus wait (whole seconds).
+    /// `--timeout 1` (whole seconds) bounds only the method call itself. gdbus
+    /// introspects the object first, which can take 3 s more when the Shell
+    /// hangs; `run_gdbus` has its own limit for that.
     fn call_args(method: &str, args: impl IntoIterator<Item = String>) -> Vec<String> {
         let mut argv: Vec<String> = [
             "call",
@@ -71,14 +77,27 @@ impl GnomeShellFocuser {
     }
 }
 
-/// Run gdbus to completion; `Ok(stdout)` on success, `Err(stderr)` otherwise
-/// (an empty `Err` when gdbus couldn't be started at all).
+/// Run gdbus; `Ok(stdout)` on success, `Err(stderr)` otherwise. The `Err` is
+/// empty when gdbus couldn't be started, or was killed at `CALL_LIMIT`.
 fn run_gdbus(args: &[String]) -> Result<String, String> {
-    match Command::new("gdbus")
+    let mut child = Command::new("gdbus")
         .args(args)
         .stdin(Stdio::null())
-        .output()
-    {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| String::new())?;
+    let deadline = Instant::now() + CALL_LIMIT;
+    // Its few lines of output fit in the pipes, so it can exit before we read.
+    while !matches!(child.try_wait(), Ok(Some(_))) {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(String::new());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    match child.wait_with_output() {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
         Ok(o) => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
         Err(_) => Err(String::new()),
@@ -112,7 +131,7 @@ fn detached_script(session: &[String], legacy: Option<&[String]>) -> String {
 
 impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
-        // Synchronous, bounded: `.output()` waits, `--timeout 1` caps the wait.
+        // Synchronous, bounded: `run_gdbus` waits at most `CALL_LIMIT` per call.
         match run_gdbus(&Self::session_args(target)) {
             Ok(stdout) => parse_focus_outcome(&stdout),
             // Retry only when the method is missing; after a timeout, a retry
