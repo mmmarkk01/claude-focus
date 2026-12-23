@@ -157,7 +157,7 @@ assert_contains "shell-version + prefs + version says relogin" "$OUT" "Log out/i
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; rm "$EXT_DIR/metadata.json"
 run_install --ext
 assert_contains "metadata.json not installed says relogin" "$OUT" "Log out/in to load"
-# Without grep the two files can't be compared, so it must not promise "no log-out".
+# Without grep the version can't be set aside when comparing, so it must not promise "no log-out".
 NOGREP="$SB/nogrep"; mkdir -p "$NOGREP"
 for t in bash env dirname cp mkdir chmod cmp cat; do ln -sf "$(type -P "$t")" "$NOGREP/$t"; done
 sed -i 's/"shell-version": \[/"shell-version": ["100", /' "$META"
