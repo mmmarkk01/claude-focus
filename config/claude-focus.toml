@@ -20,6 +20,13 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 # (auto-focus still runs). Format "HH:MM-HH:MM", may wrap past midnight.
 # quiet_hours = "22:00-08:00"
 
+# List the sessions that are waiting for you in the GNOME top bar.
+waiting_list = true
+
+# Show the command or question in that list. false = only the project and why
+# it's waiting.
+waiting_details = true
+
 # Let the GNOME Quick Settings tile check GitHub for a newer release (about
 # every 6 hours; it sends nothing but the request). `claude-focus update
 # --check` works either way.
