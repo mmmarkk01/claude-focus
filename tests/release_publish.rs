@@ -2,32 +2,59 @@
 //! workflow file itself, against a stub `gh`. A mistake there reaches users:
 //! the install links and `claude-focus update` serve whatever is "latest".
 
-use std::path::PathBuf;
 use std::process::Command;
 
 const WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
 const STEP: &str = "- name: Attach the files and publish";
+const REPO: &str = "owner/repo";
 
-/// Logs each call. `gh release view TAG` answers $DRAFT (unset: no such
-/// release); without a tag it answers $LATEST, as gh does.
-const GH: &str = r#"#!/usr/bin/env bash
-echo "$*" >> "$GH_LOG"
-case "$1 $2" in
-  "release view")
-    if [ "$3" = "$TAG" ]; then answer="$DRAFT"; else answer="$LATEST"; fi
-    if [ -z "$answer" ]; then echo "release not found" >&2; exit 1; fi
-    echo "$answer" ;;
-  "release upload") exit "${UPLOAD_EXIT:-0}" ;;
-esac
+/// Stands in for `gh`: logs the calls that change a release and answers only
+/// the two lookups the step should make. A shell function rather than a script
+/// on PATH, because running a file another test thread has just written can
+/// fail with "Text file busy".
+const GH: &str = r#"
+gh() {
+  if [ "$GH_REPO" != owner/repo ] || [ -z "$GH_TOKEN" ]; then
+    echo "gh: no repository or token" >&2; return 1
+  fi
+  case "$*" in
+    "release view $EXPECT_TAG --json isDraft --jq .isDraft")
+      if [ -z "$DRAFT" ]; then echo "release not found" >&2; return 1; fi
+      echo "$DRAFT" ;;
+    "release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq .[].tagName")
+      if [ "$PUBLISHED" = error ]; then echo "HTTP 502" >&2; return 1; fi
+      if [ -n "$PUBLISHED" ]; then printf '%s\n' $PUBLISHED; fi ;;
+    "release upload "*) echo "$*" >&3; return "${UPLOAD_EXIT:-0}" ;;
+    "release edit "*) echo "$*" >&3 ;;
+    *) echo "unexpected: gh $*" >&2; return 1 ;;
+  esac
+}
 "#;
 
-fn publish_script() -> String {
+/// The step's `env:` with its expressions filled in, and its script.
+fn publish_step(tag: &str) -> (Vec<(String, String)>, String) {
     let step = WORKFLOW.split_once(STEP).expect("the publish step").1;
-    let body = step.split_once("run: |\n").expect("its script").1;
-    body.lines()
+    let (head, body) = step.split_once("run: |\n").expect("its script");
+    let env = head.split_once("env:\n").expect("its env").1;
+    let env = env
+        .lines()
+        .filter_map(|l| l.trim().split_once(": "))
+        .map(|(name, value)| {
+            let value = match value {
+                "${{ github.token }}" => "token",
+                "${{ github.repository }}" => REPO,
+                "${{ inputs.tag }}" => tag,
+                other => panic!("{name}: no value for {other}"),
+            };
+            (name.to_string(), value.to_string())
+        })
+        .collect();
+    let script = body
+        .lines()
         .take_while(|l| l.is_empty() || l.starts_with("          "))
         .map(|l| l.trim_start().to_string() + "\n")
-        .collect()
+        .collect();
+    (env, script)
 }
 
 struct Run {
@@ -37,11 +64,8 @@ struct Run {
 }
 
 fn publish(name: &str, tag: &str, env: &[(&str, &str)]) -> Run {
-    use std::os::unix::fs::PermissionsExt;
-    let root: PathBuf =
-        std::env::temp_dir().join(format!("cf-publish-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("cf-publish-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::create_dir_all(root.join("dist")).unwrap();
     for f in [
         "SHA256SUMS",
@@ -50,29 +74,24 @@ fn publish(name: &str, tag: &str, env: &[(&str, &str)]) -> Run {
     ] {
         std::fs::write(root.join("dist").join(f), "x").unwrap();
     }
-    let gh = root.join("bin/gh");
-    std::fs::write(&gh, GH).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let log = root.join("gh.log");
-    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let (step_env, script) = publish_step(tag);
     let status = Command::new("bash")
         // How GitHub runs a step that names no shell.
-        .args(["-e", "-c", &publish_script()])
+        .args(["-e", "-c", &format!("exec 3>writes.log\n{GH}\n{script}")])
         .current_dir(&root)
         .env_clear()
-        .env("PATH", path)
+        .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
-        .env("GH_LOG", &log)
-        .env("TAG", tag)
+        .envs(step_env)
+        .env("EXPECT_TAG", tag)
         .envs(env.iter().copied())
         .output()
         .unwrap()
         .status;
-    let writes = std::fs::read_to_string(&log)
-        .unwrap_or_default()
+    let writes = std::fs::read_to_string(root.join("writes.log"))
+        .unwrap()
         .lines()
-        .filter(|l| !l.starts_with("release view"))
         .map(String::from)
         .collect();
     let _ = std::fs::remove_dir_all(&root);
@@ -95,7 +114,7 @@ fn edit(tag: &str, latest: bool) -> String {
 
 #[test]
 fn draft_gets_its_files_and_then_becomes_latest() {
-    let env = [("DRAFT", "true"), ("LATEST", "v0.9.0")];
+    let env = [("DRAFT", "true"), ("PUBLISHED", "v0.9.0 v0.2.0")];
     let run = publish("draft", "v0.10.0", &env);
     assert!(run.ok);
     assert_eq!(run.writes, [upload("v0.10.0"), edit("v0.10.0", true)]);
@@ -110,7 +129,7 @@ fn first_release_becomes_latest() {
 
 #[test]
 fn older_draft_does_not_take_latest_from_a_newer_release() {
-    let env = [("DRAFT", "true"), ("LATEST", "v0.10.0")];
+    let env = [("DRAFT", "true"), ("PUBLISHED", "v0.10.0 v0.8.0")];
     let run = publish("older", "v0.9.0", &env);
     assert!(run.ok);
     assert_eq!(run.writes, [upload("v0.9.0"), edit("v0.9.0", false)]);
@@ -133,4 +152,12 @@ fn failed_upload_leaves_the_draft_unpublished() {
     let run = publish("upload-fails", "v0.3.0", &env);
     assert!(!run.ok);
     assert_eq!(run.writes, [upload("v0.3.0")]);
+}
+
+#[test]
+fn failed_lookup_of_published_releases_publishes_nothing() {
+    let env = [("DRAFT", "true"), ("PUBLISHED", "error")];
+    let run = publish("lookup-fails", "v0.9.0", &env);
+    assert!(!run.ok);
+    assert_eq!(run.writes, [upload("v0.9.0")]);
 }

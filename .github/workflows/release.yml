@@ -118,6 +118,11 @@ jobs:
     name: publish release
     needs: build
     runs-on: ubuntu-latest
+    # One version at a time, whatever the tag: each decides whether it is
+    # "latest" from what is already published.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -149,8 +154,8 @@ jobs:
           # "latest" is what the install links and `claude-focus update` use.
           # Publishing last keeps it off a release without files; the check
           # keeps an old draft from taking it over from a newer release.
-          current="$(gh release view --json tagName --jq .tagName 2>/dev/null || true)"
-          newest="$(printf '%s\n' "$current" "$TAG" | sort -V | tail -n1)"
+          published="$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')"
+          newest="$(printf '%s\n' "$published" "$TAG" | sort -V | tail -n1)"
           latest=false
           if [ "$newest" = "$TAG" ]; then latest=true; fi
           gh release edit "$TAG" --draft=false --latest="$latest"
