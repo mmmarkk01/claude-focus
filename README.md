@@ -510,7 +510,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
+- Auto-focus only works on GNOME with Wayland. `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
