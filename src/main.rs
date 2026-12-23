@@ -55,7 +55,7 @@ fn main() {
             Ok(())
         }
         Command::Test(t) => run_test(t.as_deref()),
-        Command::Doctor => run_doctor(),
+        Command::Doctor => doctor::run(),
         Command::Help => {
             print_help();
             Ok(())
@@ -177,10 +177,6 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(std::time::Duration::from_millis(800));
     }
     Ok(())
-}
-
-fn run_doctor() -> Result<(), Box<dyn std::error::Error>> {
-    doctor::run()
 }
 
 /// SessionStart hook: tag the terminal title so the extension can later match

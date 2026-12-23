@@ -3,6 +3,9 @@
 //! Phase 5 adds X11 behind the same trait. Everything here that is pure is unit
 //! tested; the subprocess-touching backend lives in `dbus.rs`.
 
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
+
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is the precise per-window key embedded in the title by the SessionStart hook.
@@ -137,14 +140,22 @@ impl Focuser for NoopFocuser {
     fn focus_detached(&self, _target: &FocusTarget) {}
 }
 
-/// Whether `gdbus` is found on `$PATH`. A pure filesystem scan (no subprocess),
+/// Whether `cmd` can be started by name. A pure filesystem scan (no subprocess),
 /// so it's cheap on the notification path, and lets `detect_focuser` avoid even
 /// attempting a gdbus call when the tool isn't installed (spec 4.1).
-fn gdbus_on_path() -> bool {
-    let Ok(path) = std::env::var("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| dir.join("gdbus").is_file())
+pub fn on_path(cmd: &str) -> bool {
+    on_path_in(cmd, std::env::var_os("PATH").as_deref())
+}
+
+/// `on_path` for a given `$PATH`. Unset means the folders a spawn then searches
+/// by default, so the answer matches what starting `cmd` would do.
+fn on_path_in(cmd: &str, path: Option<&OsStr>) -> bool {
+    let path = path.unwrap_or(OsStr::new("/bin:/usr/bin"));
+    !path.is_empty()
+        && std::env::split_paths(path).any(|dir| {
+            std::fs::metadata(dir.join(cmd))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Pick a backend from the environment. GNOME desktop + gdbus → the Shell-
@@ -152,7 +163,7 @@ fn gdbus_on_path() -> bool {
 /// attempts a gdbus call into the void). X11/non-GNOME is Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
     let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
-    if should_use_gnome_shell(desktop.as_deref(), gdbus_on_path()) {
+    if should_use_gnome_shell(desktop.as_deref(), on_path("gdbus")) {
         Box::new(crate::dbus::GnomeShellFocuser)
     } else {
         Box::new(NoopFocuser)

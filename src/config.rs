@@ -119,7 +119,7 @@ pub fn load_config() -> Config {
     }
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
     let xdg = std::env::var("XDG_CONFIG_HOME").ok();
     config_path_from(&home, xdg.as_deref())
@@ -134,11 +134,6 @@ fn config_path_from(home: &str, xdg: Option<&str>) -> PathBuf {
         _ => PathBuf::from(home).join(".config"),
     };
     base.join("claude-focus").join("config.toml")
-}
-
-/// Public accessor for the resolved config path (used by `doctor`).
-pub fn public_config_path() -> PathBuf {
-    config_path()
 }
 
 #[cfg(test)]

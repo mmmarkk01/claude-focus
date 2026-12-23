@@ -78,7 +78,7 @@ pub fn usage() -> String {
 
 /// Run a config command against the real config path.
 pub fn run(cmd: ConfigCmd) -> Result<(), String> {
-    let path = config::public_config_path();
+    let path = config::config_path();
     match cmd {
         ConfigCmd::Get { json } => {
             let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
@@ -109,7 +109,7 @@ pub fn run(cmd: ConfigCmd) -> Result<(), String> {
 
 /// `on` / `off`.
 pub fn set_enabled(on: bool) -> Result<(), String> {
-    let path = config::public_config_path();
+    let path = config::config_path();
     update(&path, |c| {
         apply_set(c, "enabled", if on { "true" } else { "false" })
     })?;
