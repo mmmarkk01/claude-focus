@@ -1,10 +1,11 @@
 // Tests for extension/windowMatch.js (pure; runs under `node --test`).
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {isKnownTerminal, isSessionMarker, resolveWindow} from '../../extension/windowMatch.js';
+import {isKnownTerminal, isSessionMarker, resolveClick, resolveWindow} from '../../extension/windowMatch.js';
 
-const win = (name, {title = '', pid = 100, time = 0} = {}) => ({
+const win = (name, {title = '', pid = 100, time = 0, id = 0} = {}) => ({
     name,
+    get_id: () => id,
     get_title: () => title,
     get_pid: () => pid,
     get_user_time: () => time,
@@ -98,4 +99,23 @@ test('isKnownTerminal: exact names and 15-char truncated ones only', () => {
     assert.ok(isKnownTerminal('gnome-terminal-')); // gnome-terminal-server in /proc
     for (const other of ['', 'firefox', 'kitt', 'gnome', 'gnome-termina', 'gnome-shell'])
         assert.ok(!isKnownTerminal(other), other);
+});
+
+test('a click goes to the marker, then the remembered window, then the PID', () => {
+    const recent = win('recent', {id: 1, time: 9});
+    const mine = win('mine', {id: 2, time: 1});
+    const tagged = win('tagged', {id: 3, title: `x ${MARKER}`});
+    assert.equal(resolveClick([recent, mine, tagged], MARKER, 100, 2), tagged);
+    assert.equal(resolveClick([recent, mine], MARKER, 100, 2), mine);
+    assert.equal(resolveClick([recent, mine], '', 100, undefined), recent);
+    assert.equal(resolveClick([], '', 100, 2), null);
+});
+
+test('a remembered window counts only if it belongs to the terminal', () => {
+    // Window 2 closed and its id now is another app's, or the prompt was sent
+    // from elsewhere while that app had the focus.
+    const other = win('other', {id: 2, pid: 200});
+    const mine = win('mine', {id: 1});
+    assert.equal(resolveClick([other, mine], '', 100, 2), mine);
+    assert.equal(resolveClick([other], '', 0, 2), null);
 });

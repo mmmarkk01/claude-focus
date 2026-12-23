@@ -84,3 +84,18 @@ export function resolveWindow(windows, marker, pid) {
     byPid.sort(byMostRecentlyFocused);
     return {win: byPid[0], certain: false};
 }
+
+// Pick the window to raise when the user clicks a waiting session, or null.
+//
+// Unlike above, `rememberedId` can help: the get_id() of the window that had
+// the focus when the user last sent that session a prompt. That beats "most
+// recently focused" among the windows of one gnome-terminal process. It says
+// nothing about which tab is showing, so it must not feed into `certain`.
+export function resolveClick(windows, marker, pid, rememberedId) {
+    const tagged = resolveWindow(windows, marker, 0).win;
+    if (tagged)
+        return tagged;
+    const remembered = pid && windows.find(
+        win => win.get_id() === rememberedId && win.get_pid() === pid);
+    return remembered || resolveWindow(windows, '', pid).win;
+}
