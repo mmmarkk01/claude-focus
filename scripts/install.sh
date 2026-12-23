@@ -48,10 +48,12 @@ SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js waitingMenu.js windo
 PREFS_FILES=(prefs.js)
 
 # Whether two metadata.json files are the same apart from the version number.
-# A layout this doesn't recognise counts as a difference, which asks for a log-out.
+# A layout this doesn't recognise, or a file it can't read, counts as a
+# difference, which asks for a log-out.
 same_but_version() {
     local version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*$'
-    cmp -s <(grep -vE "$version_line" "$1") <(grep -vE "$version_line" "$2")
+    local new old
+    new="$(grep -vE "$version_line" "$1")" && old="$(grep -vE "$version_line" "$2")" && [ "$new" = "$old" ]
 }
 
 do_ext() {
@@ -338,7 +340,7 @@ Usage: install.sh [--bin] [--ext] [--hooks]
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
                (from a release tarball: installs its prebuilt binary, no build)
-  --ext        Reinstall the GNOME extension only (relogin notice if it changed)
+  --ext        Reinstall the GNOME extension only (log-out notice only if GNOME Shell needs it)
   --hooks      Add missing Claude Code hooks only (needed once after updating from
                a version without the list of waiting sessions)
   -h, --help   Show this help

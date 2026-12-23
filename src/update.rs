@@ -335,7 +335,7 @@ fn install(force: bool) -> Result<Installed, String> {
     })
 }
 
-/// Returns whether the GNOME extension changed (log out needed).
+/// Returns whether the installer asked for a log-out.
 fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool, String> {
     let name = format!("claude-focus-{arch}-linux.tar.gz");
     let base = format!("{}/{}", download_base(), latest.tag);
