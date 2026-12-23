@@ -1,5 +1,5 @@
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use crate::config::Config;
 
@@ -73,15 +73,31 @@ fn in_quiet_hours(window: Option<&str>, now_min: u32) -> bool {
     }
 }
 
-/// GNOME "show banners" == false ⇒ Do Not Disturb on. Best-effort: any failure
-/// (no gsettings, non-GNOME, parse miss) ⇒ false, i.e. notify normally. Never
-/// false-suppress.
-fn gnome_dnd_active() -> bool {
-    Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.notifications", "show-banners"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
-        .unwrap_or(false)
+/// A running check of GNOME's Do Not Disturb, so the caller can do other work
+/// before it needs the answer. Holds `None` when gsettings couldn't be started.
+pub struct DndCheck(Option<Child>);
+
+impl DndCheck {
+    pub fn start() -> Self {
+        // Nothing of ours is inherited: when the alert is dropped we exit
+        // without waiting, and Claude Code must not wait for gsettings either.
+        let child = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.notifications", "show-banners"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        Self(child.ok())
+    }
+
+    /// GNOME "show banners" == false ⇒ Do Not Disturb on. Waits for the answer.
+    /// Best-effort: any failure (no gsettings, non-GNOME, parse miss) ⇒ false,
+    /// i.e. notify normally. Never false-suppress.
+    fn active(self) -> bool {
+        self.0
+            .and_then(|child| child.wait_with_output().ok())
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
+    }
 }
 
 /// Local wall-clock minutes-since-midnight via `date` (a standard tool — avoids
@@ -95,8 +111,8 @@ fn now_minutes() -> Option<u32> {
 /// GNOME DND on, OR inside the configured quiet-hours window. Focus is NOT
 /// gated by this. `date` is only spawned when a quiet-hours window is actually
 /// configured (the common case is unset → no extra subprocess on the hot path).
-fn notifications_silenced(config: &Config) -> bool {
-    if gnome_dnd_active() {
+fn notifications_silenced(dnd: DndCheck, config: &Config) -> bool {
+    if dnd.active() {
         return true;
     }
     match config.quiet_hours.as_deref() {
@@ -107,23 +123,17 @@ fn notifications_silenced(config: &Config) -> bool {
     }
 }
 
-/// Whether to skip the noisy legs: suppress only when not forced AND silenced.
-/// `test` (force) always notifies. Pure, for testing the bypass semantics.
-fn should_suppress(force: bool, silenced: bool) -> bool {
-    !force && silenced
-}
-
+/// Show the banner and play the sound, unless DND (as `dnd` finds) or quiet
+/// hours silence them. `dnd` is `None` for `test`, which always alerts.
 pub fn send_notification(
     notification_type: &str,
     message: &str,
     cwd: Option<&str>,
     config: &Config,
-    force: bool,
+    dnd: Option<DndCheck>,
 ) {
-    // Respect DND / quiet hours for the noisy legs. `test` (force) bypasses so
-    // diagnostics always show a banner. Auto-focus is unaffected (it lives in
-    // main::dispatch).
-    if should_suppress(force, notifications_silenced(config)) {
+    // Auto-focus is unaffected (it lives in main::dispatch).
+    if dnd.is_some_and(|d| notifications_silenced(d, config)) {
         return;
     }
 
@@ -292,19 +302,6 @@ mod tests {
         assert!(!in_quiet_hours(Some("nonsense"), 720));
         assert!(!in_quiet_hours(Some("25:00-26:00"), 720));
         assert!(!in_quiet_hours(Some("22:00"), 720)); // no dash
-    }
-
-    #[test]
-    fn force_always_notifies() {
-        // `test` (force=true) bypasses the silence gate regardless of DND/quiet.
-        assert!(!should_suppress(true, true));
-        assert!(!should_suppress(true, false));
-    }
-
-    #[test]
-    fn hook_path_suppresses_only_when_silenced() {
-        assert!(should_suppress(false, true)); // DND/quiet hours -> suppress
-        assert!(!should_suppress(false, false)); // normal -> notify
     }
 
     use std::io::{Error, ErrorKind};
