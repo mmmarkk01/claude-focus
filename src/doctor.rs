@@ -170,7 +170,6 @@ pub fn extension_version_check(
     installed: Option<u32>,
 ) -> (bool, String, String) {
     const UNAVAILABLE: &str = "extension version check unavailable";
-    let relogin = "log out/in to load it (until then the old version keeps running)";
     let Some(i) = installed else {
         return (
             false,
@@ -185,7 +184,7 @@ pub fn extension_version_check(
         LoadedVersion::Reported(l) if l < i => (
             false,
             format!("running extension v{l} is older than the installed v{i}"),
-            relogin.into(),
+            format!("log out/in to load it (until then the old version keeps running) — not needed if only the settings window changed since v{l}: close and reopen that window instead"),
         ),
         LoadedVersion::Reported(l) => (
             false,
@@ -195,7 +194,7 @@ pub fn extension_version_check(
         LoadedVersion::PreSelfReporting if i >= FIRST_SELF_REPORTING_VERSION => (
             false,
             format!("running extension is older than the installed v{i}"),
-            relogin.into(),
+            "log out/in to load it (until then the old version keeps running)".into(),
         ),
         LoadedVersion::PreSelfReporting => (
             false,
