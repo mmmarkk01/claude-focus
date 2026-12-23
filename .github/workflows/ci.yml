@@ -68,15 +68,20 @@ jobs:
             node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
           done
 
-      # Node 22+: extension/*.js are ES modules with no package.json, which
-      # older Node won't load as ESM.
+      # ESLint needs Node 22.13 or newer.
       - name: Install Node 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Unit-test the extension's pure window matching
-        run: node --test tests/extension/windowMatch.test.mjs
+      - name: Install ESLint
+        run: npm ci --ignore-scripts
+
+      - name: Lint the extension's JavaScript
+        run: npm run lint
+
+      - name: Unit-test the parts of the extension that run outside GNOME
+        run: npm test
 
       - name: Install shellcheck
         run: |

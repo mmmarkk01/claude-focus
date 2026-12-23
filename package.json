@@ -1,0 +1,17 @@
+{
+  "name": "claude-focus-dev",
+  "description": "Development tools for the GNOME extension's JavaScript. Nothing here is shipped.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.13.0 || >=24"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "test": "node --test tests/extension/*.test.mjs"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0"
+  }
+}

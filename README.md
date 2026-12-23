@@ -173,7 +173,7 @@ The extension listens on your **session bus**, and claude-focus assumes a single
 
 What the extension does limit is what a call can do:
 
-- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`.
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`.
 - **By session marker** (`HighlightBySession`), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
 
 These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
@@ -287,11 +287,11 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
+**Bump rule:** whenever you change anything under `extension/` (any `.js` file, the stylesheet, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
 
 CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
-The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
+The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cliOutput.js`) when that JSON shape or a key's meaning changes incompatibly.
 
 ## Releasing
 
@@ -541,13 +541,14 @@ claude-focus/
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer drops the alert
-│   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
+│   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   ├── cliOutput.js            # Reads the binary's output (settings, doctor), node-tested
 │   ├── waitingMenu.js          # Top bar menu of the waiting sessions
 │   ├── stylesheet.css          # Its looks
 │   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
@@ -561,11 +562,13 @@ claude-focus/
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
 ├── release-please-config.json  # Version bump and changelog rules
 ├── .release-please-manifest.json  # Last released version (written by release-please)
+├── package.json                # ESLint and the extension's tests (development only)
+├── eslint.config.js            # ESLint rules
 ├── CONTRIBUTING.md             # Pull request titles and checks
 └── .github/
     ├── pull_request_template.md
     └── workflows/
-        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
+        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax, lint and tests · shellcheck
         ├── pr-title.yml        # PR titles into staging follow Conventional Commits
         ├── release-please.yml  # on a push to staging: release PR; once merged, tag + draft release
         └── release.yml         # for a tag: CI, static builds, tarballs, publish the draft
