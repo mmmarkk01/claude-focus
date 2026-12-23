@@ -301,18 +301,57 @@ pub fn uptime() -> Option<f64> {
 
 /// The direct children of `pid`.
 pub fn children(pid: u32) -> Vec<u32> {
-    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-    threads
-        .flatten()
-        .filter_map(|t| fs::read_to_string(t.path().join("children")).ok())
+    threads(pid)
+        .into_iter()
+        .filter_map(|t| fs::read_to_string(format!("/proc/{pid}/task/{t}/children")).ok())
         .flat_map(|c| {
             c.split_whitespace()
                 .filter_map(|p| p.parse().ok())
                 .collect::<Vec<u32>>()
         })
         .collect()
+}
+
+/// The threads of `pid`. The kernel can leave some out when a thread exits
+/// during the listing, so list again until none is missing.
+fn threads(pid: u32) -> HashSet<u32> {
+    let mut found = HashSet::new();
+    for _ in 0..20 {
+        let Ok(listing) = fs::read_dir(format!("/proc/{pid}/task")) else {
+            break;
+        };
+        let listed: HashSet<u32> = listing
+            .flatten()
+            .filter_map(|t| t.file_name().to_str()?.parse().ok())
+            .collect();
+        // In this order: a listed thread that's still alive now was also alive
+        // when the kernel counted, so equal numbers mean the same threads.
+        let count = thread_count(pid);
+        let alive = listed
+            .iter()
+            .filter(|t| fs::exists(format!("/proc/{pid}/task/{t}")).unwrap_or(false))
+            .count();
+        found.extend(listed);
+        if alive >= count {
+            break;
+        }
+    }
+    found
+}
+
+/// Field 20 of /proc/<pid>/stat; 0 once it's gone.
+fn thread_count(pid: u32) -> usize {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .nth(17)?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
 }
 
 /// The arguments `pid` was started with, joined by spaces.
@@ -367,6 +406,35 @@ mod tests {
         let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20";
         assert_eq!(stat_start(&format!("42 (a) b (c)) {rest}")), Some(777));
         assert_eq!(stat_start("garbage"), None);
+    }
+
+    #[test]
+    fn finds_a_child_while_older_threads_exit() {
+        // The kernel lists threads from old to new, so the child has to belong
+        // to a thread that's newer than the ones that exit.
+        let missed: usize = (0..40)
+            .map(|_| {
+                let stop = std::sync::Barrier::new(33);
+                std::thread::scope(|s| {
+                    for _ in 0..32 {
+                        s.spawn(|| stop.wait());
+                    }
+                    s.spawn(|| {
+                        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+                        stop.wait();
+                        let missed = (0..50)
+                            .filter(|_| !children(std::process::id()).contains(&child.id()))
+                            .count();
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        missed
+                    })
+                    .join()
+                    .unwrap()
+                })
+            })
+            .sum();
+        assert_eq!(missed, 0);
     }
 
     #[test]
