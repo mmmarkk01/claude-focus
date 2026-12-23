@@ -1,0 +1,36 @@
+name: PR title
+
+# PRs into staging are squash-merged with the PR title as the commit message,
+# and release-please reads those messages to pick the version and write the
+# changelog. See CONTRIBUTING.md. Promotion PRs into main are not checked.
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+    branches: [staging]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  conventional-title:
+    # The staging ruleset requires this check by name.
+    name: conventional title
+    runs-on: ubuntu-latest
+    steps:
+      - uses: amannn/action-semantic-pull-request@66e72920af32222769c386d81f89656ebcb6d6d5 # v6.1.4
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          # Keep in step with changelog-sections in release-please-config.json.
+          types: |
+            feat
+            fix
+            perf
+            revert
+            docs
+            refactor
+            test
+            build
+            ci
+            style
+            chore
