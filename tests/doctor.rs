@@ -5,12 +5,29 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// An empty folder inside target/, one per test.
-fn fresh_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("doctor-{name}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create test dir");
-    dir
+/// An empty folder inside target/ for one test in one run, removed afterwards.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("doctor-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn stub(dir: &Path, name: &str, mode: u32) {
@@ -39,7 +56,7 @@ fn notify_send_line(home: &Path, path: &[&Path]) -> String {
 
 #[test]
 fn finds_a_program_without_a_shell() {
-    let dir = fresh_dir("found");
+    let dir = TestDir::new("found");
     stub(&dir, "notify-send", 0o755);
     assert_eq!(
         notify_send_line(&dir, &[&dir]),
@@ -49,7 +66,7 @@ fn finds_a_program_without_a_shell() {
 
 #[test]
 fn reports_a_missing_program() {
-    let dir = fresh_dir("missing");
+    let dir = TestDir::new("missing");
     assert_eq!(
         notify_send_line(&dir, &[&dir]),
         "[FAIL] notify-send on PATH"
@@ -58,7 +75,7 @@ fn reports_a_missing_program() {
 
 #[test]
 fn a_file_that_cannot_be_run_does_not_count() {
-    let dir = fresh_dir("not-executable");
+    let dir = TestDir::new("not-executable");
     stub(&dir, "notify-send", 0o644);
     assert_eq!(
         notify_send_line(&dir, &[&dir]),
@@ -67,8 +84,18 @@ fn a_file_that_cannot_be_run_does_not_count() {
 }
 
 #[test]
+fn a_file_only_others_may_run_does_not_count() {
+    let dir = TestDir::new("others-only");
+    stub(&dir, "notify-send", 0o610); // the group may run it, we (the owner) may not
+    assert_eq!(
+        notify_send_line(&dir, &[&dir]),
+        "[FAIL] notify-send on PATH"
+    );
+}
+
+#[test]
 fn looks_past_a_file_that_cannot_be_run() {
-    let dir = fresh_dir("later-folder");
+    let dir = TestDir::new("later-folder");
     let (first, second) = (dir.join("first"), dir.join("second"));
     stub(&first, "notify-send", 0o644);
     stub(&second, "notify-send", 0o755);
