@@ -37,6 +37,29 @@ pub fn hook_registered(settings_json: &str, expected_command: &str) -> Result<bo
     hook_registered_for(settings_json, expected_command, "Notification")
 }
 
+/// The tracking hooks that aren't registered for `expected_command`.
+fn missing_tracking_hooks(settings_json: &str, expected_command: &str) -> Vec<&'static str> {
+    crate::sessions::TRACKING_EVENTS
+        .into_iter()
+        .filter(|e| hook_registered_for(settings_json, expected_command, e) != Ok(true))
+        .collect()
+}
+
+/// The hook command install.sh registers, and Claude Code's settings file.
+fn hook_paths() -> (String, String) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    (
+        format!("{home}/.local/bin/claude-focus"),
+        format!("{home}/.claude/settings.json"),
+    )
+}
+
+/// Whether every hook that tracks waiting sessions is registered.
+pub fn tracking_hooks_registered() -> bool {
+    let (command, settings) = hook_paths();
+    std::fs::read_to_string(settings).is_ok_and(|s| missing_tracking_hooks(&s, &command).is_empty())
+}
+
 /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` == "1" in settings.json.
 pub fn disable_title_env_set(settings_json: &str) -> Result<bool, String> {
     let v: serde_json::Value = serde_json::from_str(settings_json)
@@ -324,9 +347,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Hook registered (exact match to install.sh; tolerant of malformed JSON).
-    let home = std::env::var("HOME").unwrap_or_default();
-    let expected_command = format!("{home}/.local/bin/claude-focus");
-    let settings = format!("{home}/.claude/settings.json");
+    let (expected_command, settings) = hook_paths();
     match std::fs::read_to_string(&settings) {
         Ok(s) => {
             match hook_registered(&s, &expected_command) {
@@ -346,6 +367,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "re-run scripts/install.sh to enable precise window matching",
                 ),
                 Err(_) => {} // already reported by the Notification parse above
+            }
+            if effective.waiting_list {
+                let missing = missing_tracking_hooks(&s, &expected_command);
+                warn_line(
+                    missing.is_empty(),
+                    "hooks for the list of waiting sessions registered",
+                    &format!(
+                        "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                        missing.join(", ")
+                    ),
+                );
             }
             match disable_title_env_set(&s) {
                 Ok(true) => warn_line(true, "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set", ""),

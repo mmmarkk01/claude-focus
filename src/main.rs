@@ -5,6 +5,7 @@ mod doctor;
 mod focus;
 mod notify;
 mod process_tree;
+mod sessions;
 mod update;
 
 use config::Mode;
@@ -13,7 +14,7 @@ use std::io::Read;
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-struct HookInput {
+pub struct HookInput {
     #[serde(default)]
     session_id: Option<String>,
     #[serde(default)]
@@ -24,6 +25,17 @@ struct HookInput {
     notification_type: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    // The rest is for the events that track waiting sessions.
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    tool_input: Option<serde_json::Value>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    last_assistant_message: Option<String>,
 }
 
 fn main() {
@@ -35,6 +47,8 @@ fn main() {
         Command::Config(cmd) => exit_on_err(cmd.and_then(config_cmd::run)),
         Command::Enable(on) => exit_on_err(config_cmd::set_enabled(on)),
         Command::Update(cmd) => exit_on_err(cmd.and_then(update::run)),
+        Command::List { json } => exit_on_err(sessions::list(json)),
+        Command::Focus(cmd) => exit_on_err(cmd.and_then(sessions::focus)),
         Command::Hook => run(),
         Command::Version => {
             println!("claude-focus {}", env!("CARGO_PKG_VERSION"));
@@ -68,6 +82,8 @@ enum Command {
     Config(Result<config_cmd::ConfigCmd, String>),
     Enable(bool),
     Update(Result<update::UpdateCmd, String>),
+    List { json: bool },
+    Focus(Result<sessions::FocusCmd, String>),
     Version,
     Test(Option<String>),
     Doctor,
@@ -84,6 +100,10 @@ fn parse_args(args: &[String]) -> Command {
         Some("doctor") => Command::Doctor,
         Some("config") => Command::Config(config_cmd::parse(&args[1..])),
         Some("update") => Command::Update(update::parse(&args[1..])),
+        Some("list") => Command::List {
+            json: args.get(1).is_some_and(|a| a == "--json"),
+        },
+        Some("focus") => Command::Focus(sessions::parse_focus(&args[1..])),
         Some("on") => Command::Enable(true),
         Some("off") => Command::Enable(false),
         Some("test") => Command::Test(args.get(1).cloned()),
@@ -99,6 +119,8 @@ fn print_help() {
          claude-focus            Run as a Claude Code Notification hook (reads JSON on stdin)\n  \
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
          claude-focus doctor     Check deps, config, extension, and hook registration\n  \
+         claude-focus list       Show the sessions that are waiting for you (`--json` for scripts)\n  \
+         claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
          claude-focus update     Install the latest release (`update --check` to just look)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
@@ -183,7 +205,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = config::load_config();
-    if !config.enabled {
+    sessions::record(&hook_input, config.enabled && config.waiting_list);
+    // The other events are only for tracking.
+    let is_notification = hook_input
+        .hook_event_name
+        .as_deref()
+        .is_none_or(|e| e == "Notification");
+    if !config.enabled || !is_notification {
         return Ok(());
     }
 

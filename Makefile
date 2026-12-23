@@ -1,6 +1,6 @@
 SHELL := bash
 .DEFAULT_GOAL := help
-.PHONY: help install update bin ext uninstall watch check
+.PHONY: help install update bin ext hooks uninstall watch check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
@@ -16,6 +16,9 @@ bin: ## Rebuild + reinstall the binary only (live instantly)
 
 ext: ## Reinstall the GNOME extension only (relogin notice if changed)
 	./scripts/install.sh --ext
+
+hooks: ## Add missing Claude Code hooks (once, after updating to a version that needs more)
+	./scripts/install.sh --hooks
 
 uninstall: ## Remove everything (config preserved)
 	./scripts/uninstall.sh

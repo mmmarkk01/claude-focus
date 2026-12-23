@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
@@ -51,6 +52,11 @@ pub fn find_terminal_pid() -> Option<u32> {
     let start_pid = std::process::id();
     let mut visited = HashSet::new();
     walk_tree(start_pid, &mut visited)
+}
+
+/// The terminal that `pid` runs in.
+pub fn terminal_pid_from(pid: u32) -> Option<u32> {
+    walk_tree(pid, &mut HashSet::new())
 }
 
 fn walk_tree(start_pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
@@ -163,6 +169,158 @@ fn find_tmux_client_for_pane(pane: &str) -> Option<u32> {
     stdout.lines().next()?.trim().parse().ok()
 }
 
+/// A pane of a tmux server, as Claude Code's own environment names it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TmuxPane {
+    socket: String,
+    pane: String,
+}
+
+impl TmuxPane {
+    pub fn from_env() -> Option<TmuxPane> {
+        // $TMUX is "<socket>,<server pid>,<session>".
+        let tmux = std::env::var("TMUX").ok()?;
+        let socket = tmux.rsplitn(3, ',').last().filter(|s| !s.is_empty())?;
+        Some(TmuxPane {
+            socket: socket.to_string(),
+            pane: std::env::var("TMUX_PANE").ok().filter(|p| !p.is_empty())?,
+        })
+    }
+
+    fn tmux(&self, args: &[&str]) -> Result<String, String> {
+        let out = Command::new("tmux")
+            .args(["-S", &self.socket])
+            .args(args)
+            .output()
+            .map_err(|e| format!("can't run tmux: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "tmux: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
+    /// Make a client show this pane; returns that client's PID. Prefers a
+    /// client that is already on the pane's session, then the one used last.
+    pub fn show(&self) -> Result<u32, String> {
+        let session = self.tmux(&["display-message", "-p", "-t", &self.pane, "#{session_id}"])?;
+        let clients = self.tmux(&[
+            "list-clients",
+            "-F",
+            "#{session_id} #{client_activity} #{client_pid} #{client_name}",
+        ])?;
+        let client = pick_client(&clients, &session)
+            .ok_or("that session's tmux isn't attached to any terminal")?;
+        if !client.on_session {
+            self.tmux(&["switch-client", "-c", client.name, "-t", &session])?;
+        }
+        self.tmux(&["select-window", "-t", &self.pane])?;
+        self.tmux(&["select-pane", "-t", &self.pane])?;
+        Ok(client.pid)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct TmuxClient<'a> {
+    pid: u32,
+    name: &'a str,
+    on_session: bool,
+}
+
+/// Pick from `list-clients` lines of "<session> <activity> <pid> <name>".
+fn pick_client<'a>(lines: &'a str, session: &str) -> Option<TmuxClient<'a>> {
+    lines
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, ' ');
+            let on_session = parts.next()? == session;
+            let activity: u64 = parts.next()?.parse().ok()?;
+            let pid = parts.next()?.parse().ok()?;
+            let name = parts.next()?;
+            Some((
+                (on_session, activity),
+                TmuxClient {
+                    pid,
+                    name,
+                    on_session,
+                },
+            ))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, client)| client)
+}
+
+/// The Claude process that runs this hook: the nearest ancestor that isn't a
+/// shell, since hook commands are run through one.
+pub fn claude_pid() -> Option<u32> {
+    let mut pid = std::os::unix::process::parent_id();
+    while matches!(
+        read_proc_name(pid)?.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "fish"
+    ) {
+        pid = read_ppid(pid)?;
+    }
+    (pid > 1).then_some(pid)
+}
+
+/// Clock ticks per second in /proc; Linux reports 100 on every architecture.
+const TICKS: f64 = 100.0;
+
+/// When `pid` started, in clock ticks since boot. `None` once it's gone.
+pub fn start_ticks(pid: u32) -> Option<u64> {
+    stat_start(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Field 22 of /proc/<pid>/stat. The name in field 2 can hold spaces and
+/// parentheses, so count from the last ')'.
+fn stat_start(stat: &str) -> Option<u64> {
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// When `pid` started, in seconds since boot.
+pub fn started_at(pid: u32) -> Option<f64> {
+    start_ticks(pid).map(|t| t as f64 / TICKS)
+}
+
+/// Seconds since boot.
+pub fn uptime() -> Option<f64> {
+    fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The direct children of `pid`.
+pub fn children(pid: u32) -> Vec<u32> {
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    threads
+        .flatten()
+        .filter_map(|t| fs::read_to_string(t.path().join("children")).ok())
+        .flat_map(|c| {
+            c.split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect::<Vec<u32>>()
+        })
+        .collect()
+}
+
+/// The arguments `pid` was started with, joined by spaces.
+pub fn command_line(pid: u32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&raw).replace('\0', " "))
+}
+
 /// Whether a tmux client is showing the pane we run in, with that pane active.
 /// Always true outside tmux. The terminal's title can't answer this: tmux
 /// passes our marker on to it (with `allow-passthrough on`), but doesn't take
@@ -193,6 +351,45 @@ fn lists_pane(shown: &str, pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_client_prefers_the_panes_session_then_the_last_used() {
+        let clients = "$0 50 11 /dev/pts/1\n$1 10 12 /dev/pts/2\n$1 20 13 /dev/pts/3";
+        let pid = |session| pick_client(clients, session).map(|c| (c.pid, c.on_session));
+        assert_eq!(pid("$1"), Some((13, true)));
+        assert_eq!(pid("$0"), Some((11, true)));
+        assert_eq!(pid("$9"), Some((11, false)));
+        assert_eq!(pick_client("", "$1"), None);
+    }
+
+    #[test]
+    fn stat_start_survives_odd_process_names() {
+        let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20";
+        assert_eq!(stat_start(&format!("42 (a) b (c)) {rest}")), Some(777));
+        assert_eq!(stat_start("garbage"), None);
+    }
+
+    #[test]
+    fn finds_a_child_and_its_command_line() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id();
+        let found = children(std::process::id()).contains(&pid);
+        let started = started_at(pid).unwrap();
+        // The child is still our own image until it has exec'd.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while command_line(pid).as_deref() != Some("sleep 30 ")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let command = command_line(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(found);
+        assert!((uptime().unwrap() - started).abs() < 10.0);
+        assert_eq!(command.as_deref(), Some("sleep 30 "));
+        assert_eq!(start_ticks(pid), None);
+    }
 
     #[test]
     fn lists_pane_matches_whole_ids_only() {

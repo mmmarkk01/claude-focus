@@ -42,7 +42,7 @@ do_bin() {
 }
 
 # Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
-SHELL_FILES=(metadata.json extension.js cli.js windowMatch.js claude-focus-symbolic.svg)
+SHELL_FILES=(metadata.json extension.js cli.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
 
@@ -83,6 +83,29 @@ do_config() {
     fi
 }
 
+# Claude Code before this version ignores its whole settings file, every hook and
+# setting in it, when it sees a hook name it doesn't know. Found by running
+# releases from 2.0.30 up with our hooks: 2.1.100 breaks, 2.1.101 doesn't.
+TRACKING_MIN_CLAUDE=2.1.101
+
+# Whether the hooks for the list of waiting sessions are safe to add. When we
+# can't tell, no: a missing list is better than broken settings.
+tracking_supported() {
+    local version
+    version="$(timeout 10 claude --version 2>/dev/null </dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || true)"
+    if [ -z "$version" ]; then
+        echo "    [warn] can't tell your Claude Code version ('claude --version'), so not setting up"
+        echo "           the list of waiting sessions. Alerts work. Later: install.sh --hooks"
+        return 1
+    fi
+    if [ "$(printf '%s\n' "$TRACKING_MIN_CLAUDE" "$version" | sort -V | head -1)" != "$TRACKING_MIN_CLAUDE" ]; then
+        echo "    [warn] the list of waiting sessions needs Claude Code $TRACKING_MIN_CLAUDE or newer (you have"
+        echo "           $version). Alerts work. After updating Claude Code: install.sh --hooks"
+        return 1
+    fi
+}
+
+# With `hooks-only`, don't ask about precise matching: just add what's missing.
 do_hook() {
     echo "==> Merging hooks into Claude Code settings..."
     mkdir -p "$(dirname "$SETTINGS_FILE")"
@@ -91,7 +114,9 @@ do_hook() {
     # our session-id title tag persists. Prompt only on a real terminal;
     # non-interactive installs never change the user's Claude behavior.
     local disable_title=0 ans=""
-    if [ -t 0 ]; then
+    if [ "${1:-}" = hooks-only ]; then
+        :
+    elif [ -t 0 ]; then
         echo ""
         echo "    Precise multi-window matching tags each terminal's title with the Claude"
         echo "    session id and matches it. It needs Claude's own dynamic title OFF"
@@ -107,7 +132,10 @@ do_hook() {
         echo "    (non-interactive: leaving Claude's title untouched; PID fallback in use)"
     fi
 
-    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" DISABLE_TITLE="$disable_title" python3 - <<'PY'
+    local tracking=0
+    if tracking_supported; then tracking=1; fi
+
+    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" DISABLE_TITLE="$disable_title" TRACKING="$tracking" python3 - <<'PY'
 import json, os, stat, tempfile
 settings_file = os.environ['SETTINGS_FILE']
 hook_command = os.path.join(os.environ['BIN_DIR'], 'claude-focus')
@@ -134,7 +162,7 @@ if os.path.exists(settings_file):
 changed = False
 
 
-def ensure_hook(event, with_matcher):
+def ensure_hook(event, with_matcher=False, timeout=None):
     global changed
     entries = settings.setdefault('hooks', {}).setdefault(event, [])
     if not isinstance(entries, list):
@@ -150,7 +178,10 @@ def ensure_hook(event, with_matcher):
     if present:
         print('    %s hook already present, skipping' % event)
         return
-    entry = {'hooks': [{'type': 'command', 'command': hook_command}]}
+    hook = {'type': 'command', 'command': hook_command}
+    if timeout:
+        hook['timeout'] = timeout
+    entry = {'hooks': [hook]}
     if with_matcher:
         entry['matcher'] = '*'
     entries.append(entry)
@@ -158,8 +189,15 @@ def ensure_hook(event, with_matcher):
     changed = True
 
 
-ensure_hook('Notification', True)
-ensure_hook('SessionStart', False)
+ensure_hook('Notification', with_matcher=True)
+ensure_hook('SessionStart')
+# These tell which sessions are waiting (TRACKING_EVENTS in src/sessions.rs).
+# They take milliseconds; the timeout is so that they can never hold up Claude.
+if os.environ['TRACKING'] == '1':
+    for event in ('UserPromptSubmit', 'PermissionRequest', 'PostToolUse',
+                  'PostToolUseFailure', 'PostToolBatch', 'Stop', 'SubagentStop',
+                  'Interrupt', 'SessionEnd'):
+        ensure_hook(event, timeout=5)
 
 if disable_title:
     env = settings.setdefault('env', {})
@@ -170,7 +208,7 @@ if disable_title:
     else:
         print('    CLAUDE_CODE_DISABLE_TERMINAL_TITLE already set')
 else:
-    print('    Left Claude title behavior unchanged (precise matching off; PID fallback)')
+    print('    Left Claude title behavior unchanged')
 
 if changed:
     # Atomic write: temp file in the same dir + os.replace, so a crash never
@@ -257,12 +295,14 @@ print_full_summary() {
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--bin] [--ext]
+Usage: install.sh [--bin] [--ext] [--hooks]
 
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
                (from a release tarball: installs its prebuilt binary, no build)
   --ext        Reinstall the GNOME extension only (relogin notice if it changed)
+  --hooks      Add missing Claude Code hooks only (needed once after updating from
+               a version without the list of waiting sessions)
   -h, --help   Show this help
 
 Env overrides (testing): PROJECT_DIR BIN_DIR EXT_DIR CONFIG_DIR SETTINGS_FILE
@@ -270,11 +310,12 @@ EOF
 }
 
 main() {
-    local want_bin=0 want_ext=0 do_all=1
+    local want_bin=0 want_ext=0 want_hooks=0 do_all=1
     while [ $# -gt 0 ]; do
         case "$1" in
             --bin) want_bin=1; do_all=0 ;;
             --ext) want_ext=1; do_all=0 ;;
+            --hooks) want_hooks=1; do_all=0 ;;
             -h|--help) usage; exit 0 ;;
             *) echo "Unknown option: $1" >&2; echo >&2; usage >&2; exit 1 ;;
         esac
@@ -288,6 +329,7 @@ main() {
     else
         if [ "$want_bin" -eq 1 ]; then do_build; do_bin; fi
         if [ "$want_ext" -eq 1 ]; then do_ext; fi
+        if [ "$want_hooks" -eq 1 ]; then do_hook hooks-only; fi
     fi
 }
 

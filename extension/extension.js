@@ -8,6 +8,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {WaitingMenu} from './waitingMenu.js';
 import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
 // Trust model: everything on the session bus is trusted as the logged-in user.
@@ -133,7 +134,8 @@ const FocusIndicator = GObject.registerClass(
 class FocusIndicator extends SystemIndicator {
     _init(ext) {
         super._init();
-        // Small icon in the top bar, shown only while claude-focus is on.
+        // Small icon in the top bar, shown while claude-focus is on, unless
+        // the menu of waiting sessions already shows one.
         this._icon = this._addIndicator();
         this._icon.gicon = ext.focusIcon;
         this._icon.visible = false;
@@ -142,8 +144,8 @@ class FocusIndicator extends SystemIndicator {
         this.quickSettingsItems.push(this.toggle);
     }
 
-    sync(state) {
-        this._icon.visible = state.status === 'ok' && state.config.enabled;
+    sync(state, hasMenu) {
+        this._icon.visible = state.status === 'ok' && state.config.enabled && !hasMenu;
         this.toggle.sync(state);
     }
 });
@@ -153,6 +155,11 @@ export default class FocusByPidExtension extends Extension {
     _highlights = [];
     _timeouts = [];
     _indicator = null;
+    _waiting = null;
+    // Which window each session was last used in. Kept here because GNOME
+    // disables extensions while the screen is locked, and that's just when
+    // sessions pile up. Only ids and times, so nothing leaks.
+    _sessionWindows = new Map();
     _cancellable = null;
     _unwatch = null;
     _watchedPath = null;
@@ -206,7 +213,7 @@ export default class FocusByPidExtension extends Extension {
         this._cancellable = new Gio.Cancellable();
         this._indicator = new FocusIndicator(this);
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator, 2);
-        this._indicator.sync(this._state);
+        this._indicator.sync(this._state, false);
         this.refresh();
 
         // Look for a new release a minute after login, then every 6 hours.
@@ -230,7 +237,30 @@ export default class FocusByPidExtension extends Extension {
         this._indicator?.toggle.setUpdate(info);
     }
 
+    // Show or hide the menu of waiting sessions; returns whether it's shown.
+    // Like the tile it's optional: a failure must not affect anything else.
+    _syncWaiting(state) {
+        // A binary from before the menu doesn't have the `waiting_list` key.
+        const wanted = state.status === 'ok' && state.config.enabled
+            && state.config.waiting_list === true;
+        try {
+            if (wanted && !this._waiting)
+                this._waiting = new WaitingMenu(this, this._sessionWindows);
+            else if (wanted)
+                this._waiting.refresh();
+        } catch (e) {
+            console.error(`claude-focus: waiting menu unavailable: ${e}`);
+        }
+        if (!wanted) {
+            this._waiting?.destroy();
+            this._waiting = null;
+        }
+        return this._waiting !== null;
+    }
+
     _disableUi() {
+        this._waiting?.destroy();
+        this._waiting = null;
         if (this._updateTimer)
             GLib.source_remove(this._updateTimer);
         this._updateTimer = 0;
@@ -253,7 +283,7 @@ export default class FocusByPidExtension extends Extension {
         if (!this._indicator)
             return; // disabled while we were waiting
         this._state = state;
-        this._indicator.sync(state);
+        this._indicator.sync(state, this._syncWaiting(state));
         const paths = state.status === 'ok' ? Cli.watchPathsOf(state).join('\n') : null;
         if (paths && paths !== this._watchedPath) {
             this._unwatch?.();
@@ -269,7 +299,7 @@ export default class FocusByPidExtension extends Extension {
             await this.refresh();
         if (this._state.status !== 'ok' || this._state.error) {
             // Undo the flip; Preferences explains what's wrong and how to fix it.
-            this._indicator?.sync(this._state);
+            this._indicator?.sync(this._state, this._waiting !== null);
             this.showPreferences();
             return;
         }
@@ -351,12 +381,9 @@ export default class FocusByPidExtension extends Extension {
     }
 
     HighlightBySession(marker, pid, duration_ms) {
-        const windows = global.get_window_actors()
-            .map(actor => actor.get_meta_window())
-            .filter(win => win);
         // PID 0 means "unknown" to resolveWindow, which then matches by marker only.
         const {win, certain} = resolveWindow(
-            windows, marker, this._isTerminalPid(pid) ? pid : 0);
+            this.windows(), marker, this.terminalPid(pid));
         if (!win) return [false, false];
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
@@ -367,6 +394,23 @@ export default class FocusByPidExtension extends Extension {
         if (global.display.get_focus_window() === win)
             return [true, certain];
 
+        this.raise(win, duration_ms);
+        return [true, false];
+    }
+
+    windows() {
+        return global.get_window_actors()
+            .map(actor => actor.get_meta_window())
+            .filter(win => win);
+    }
+
+    // `pid` if it's a terminal's, else 0 ("unknown" to windowMatch.js).
+    terminalPid(pid) {
+        return this._isTerminalPid(pid) ? pid : 0;
+    }
+
+    // Go to `win`, on whichever workspace it is, and flash its border.
+    raise(win, duration_ms) {
         const workspace = win.get_workspace();
         const activeWorkspace = global.workspace_manager.get_active_workspace();
         if (workspace && workspace !== activeWorkspace) {
@@ -374,7 +418,6 @@ export default class FocusByPidExtension extends Extension {
         }
         Main.activateWindow(win);
         this._highlightWindow(win, duration_ms || 3000);
-        return [true, false];
     }
 
     // Whether `pid` is a running terminal emulator, going by its process name.
