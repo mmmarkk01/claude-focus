@@ -240,8 +240,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Config parses (tolerant — prints the exact error, never panics). Keep the
     // effective Config to reuse for the sound-file leg.
     let cfg_path = crate::config::config_path();
-    let effective: crate::config::Config = match std::fs::read_to_string(&cfg_path) {
-        Ok(c) => match toml::from_str(&c) {
+    let effective: crate::config::Config = match crate::config_cmd::read_config(&cfg_path) {
+        Ok(Some(c)) => match toml::from_str(&c) {
             Ok(cfg) => {
                 line(true, "config parses", "");
                 cfg
@@ -251,8 +251,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 crate::config::Config::default()
             }
         },
-        Err(_) => {
+        Ok(None) => {
             line(true, "config parses (none yet — defaults in use)", "");
+            crate::config::Config::default()
+        }
+        Err(e) => {
+            line(false, "config parses", &e);
             crate::config::Config::default()
         }
     };
