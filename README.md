@@ -321,8 +321,8 @@ gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
 ```
 
 - `--ref` uses the workflow files from that tag, so a CI step added later can't fail the old code. Leave it out only when the workflow itself was broken.
-- "Re-run failed jobs" on the Release Please run works too. "Re-run all jobs" doesn't: it ends green without publishing, because release-please has nothing left to create.
-- If the `release PR` job failed, use "Re-run failed jobs". If a second draft for the version appears, delete the one without files on the Releases page.
+- If only the build failed, "Re-run failed jobs" on the Release Please run works too. "Re-run all jobs" doesn't: it ends green without publishing, because release-please has nothing left to create.
+- If the `release PR` job failed, use "Re-run failed jobs". If that ends green and the release is still a draft without files, use the command above. If a second draft for the version appears, delete the one without files on the Releases page.
 - If the code in that tag is the problem, running it again won't help. Merge a `fix:` pull request, release the next version, and delete the stuck draft on the Releases page. Its changes stay in `CHANGELOG.md`.
 - If only the last step fails, with a 403 or 404, GitHub may be refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Check that `gh release view vX.Y.Z` lists both tarballs and `SHA256SUMS`. If it does, publish with `gh release edit vX.Y.Z --draft=false` (your `gh` login needs the `workflow` scope), adding `--latest=false` if a newer version is already published. If not, run the workflow again.
 - If a draft was published by hand before its files were attached, the workflow refuses to fill it. Run `gh release edit vX.Y.Z --draft`, then run the workflow again.
