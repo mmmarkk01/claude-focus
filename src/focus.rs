@@ -276,6 +276,16 @@ mod tests {
     }
 
     #[test]
+    fn only_a_desktop_that_names_gnome_is_gnome() {
+        for desktop in ["GNOME", "ubuntu:GNOME", "gnome"] {
+            assert!(is_gnome(Some(desktop)), "{desktop}");
+        }
+        for desktop in [Some("KDE"), Some(""), None] {
+            assert!(!is_gnome(desktop), "{desktop:?}");
+        }
+    }
+
+    #[test]
     fn gnome_desktop_with_gdbus_selects_gnome_backend() {
         assert!(should_use_gnome_shell(Some("ubuntu:GNOME"), true));
         assert!(should_use_gnome_shell(Some("GNOME"), true));

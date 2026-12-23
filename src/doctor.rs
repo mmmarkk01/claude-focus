@@ -585,4 +585,36 @@ mod tests {
             Ok(false)
         );
     }
+
+    #[test]
+    fn missing_tracking_hooks_does_not_judge_broken_json() {
+        assert!(super::missing_tracking_hooks("{ not json", EXPECTED).is_err());
+        assert_eq!(
+            super::missing_tracking_hooks("{}", EXPECTED),
+            Ok(crate::sessions::TRACKING_EVENTS.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_toml_reason_over_several_lines_stays_next_to_the_position() {
+        let e = toml::from_str::<crate::config::Config>("[ broken\n").unwrap_err();
+        assert!(e.message().contains('\n'), "{e:?}");
+        let text = super::describe_toml_error(&e);
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("TOML parse error at line 1, column "),
+            "{text}"
+        );
+        assert!(
+            first.ends_with(&format!(": {}", e.message().replace('\n', " "))),
+            "{text}"
+        );
+        assert!(text.contains("1 | [ broken"), "{text}");
+    }
+
+    #[test]
+    fn a_toml_error_without_a_position_is_its_reason() {
+        let e = <toml::de::Error as serde::de::Error>::custom("no position");
+        assert_eq!(super::describe_toml_error(&e), "no position");
+    }
 }

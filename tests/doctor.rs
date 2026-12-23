@@ -1,4 +1,4 @@
-//! How `claude-focus doctor` finds the programs it needs. Runs the real binary
+//! What `claude-focus doctor` reports for a given setup. Runs the real binary
 //! with a PATH that holds only stubs, so there is no `sh` to ask.
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -37,21 +37,65 @@ fn stub(dir: &Path, name: &str, mode: u32) {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod stub");
 }
 
-/// Doctor's "notify-send on PATH" line with `path` as the PATH.
-fn notify_send_line(home: &Path, path: &[&Path]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_claude-focus"))
-        .arg("doctor")
+/// The binary with nothing in its environment but these. `desktop` is
+/// `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
+fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claude-focus"));
+    cmd.args(args)
+        .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("PATH", std::env::join_paths(path).expect("join PATH"))
-        .output()
-        .expect("run doctor");
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find(|l| l.contains("notify-send on PATH"))
-        .expect("doctor reports notify-send")
-        .trim()
-        .to_string()
+        .env("PATH", std::env::join_paths(path).expect("join PATH"));
+    if let Some(d) = desktop {
+        cmd.env("XDG_CURRENT_DESKTOP", d);
+    }
+    let out = cmd.output().expect("run claude-focus");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// All that doctor prints on GNOME with no programs installed.
+fn doctor(home: &Path) -> String {
+    claude_focus(home, &[home], Some("GNOME"), &["doctor"])
+}
+
+/// The rows whose label contains `label`, each with the note below it.
+fn rows(stdout: &str, label: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut lines = stdout.lines().peekable();
+    while let Some(row) = lines.next() {
+        if !row.starts_with("  [") || !row.contains(label) {
+            continue;
+        }
+        let mut text = row.trim().to_string();
+        while let Some(note) = lines.next_if(|l| l.starts_with("    ")) {
+            text = format!("{text} | {}", note.trim());
+        }
+        found.push(text);
+    }
+    found
+}
+
+fn config_path(home: &Path) -> PathBuf {
+    let dir = home.join(".config/claude-focus");
+    std::fs::create_dir_all(&dir).expect("create config dir");
+    dir.join("config.toml")
+}
+
+fn write_config(home: &Path, text: &str) {
+    std::fs::write(config_path(home), text).expect("write config.toml");
+}
+
+fn write_claude_settings(home: &Path, text: &str) {
+    std::fs::create_dir_all(home.join(".claude")).expect("create .claude");
+    std::fs::write(home.join(".claude/settings.json"), text).expect("write settings.json");
+}
+
+/// Doctor's "notify-send on PATH" line with `path` as the PATH.
+fn notify_send_line(home: &Path, path: &[&Path]) -> String {
+    let out = claude_focus(home, path, Some("GNOME"), &["doctor"]);
+    let found = rows(&out, "notify-send on PATH");
+    let row = found.first().expect("doctor reports notify-send");
+    row.split(" | ").next().unwrap_or_default().to_string()
 }
 
 #[test]
@@ -113,4 +157,144 @@ fn looks_past_a_file_that_cannot_be_run() {
         notify_send_line(&dir, &[&first, &second]),
         "[PASS] notify-send on PATH"
     );
+}
+
+#[test]
+fn a_config_that_cannot_be_read_fails_with_the_read_error() {
+    let dir = TestDir::new("config-unreadable");
+    // A folder in its place can't be read by anyone, root included.
+    let config = config_path(&dir);
+    std::fs::create_dir(&config).expect("create folder at config.toml");
+    let found = rows(&doctor(&dir), "config parses");
+    assert_eq!(found.len(), 1, "{found:?}");
+    let expected = format!(
+        "[FAIL] config parses | fix: can't read {}: ",
+        config.display()
+    );
+    assert!(found[0].starts_with(&expected), "{found:?}");
+    assert!(found[0].contains("Is a directory"), "{found:?}");
+}
+
+#[test]
+fn no_config_yet_passes() {
+    let dir = TestDir::new("config-none");
+    assert_eq!(
+        rows(&doctor(&dir), "config parses"),
+        ["[PASS] config parses (none yet — defaults in use)"]
+    );
+}
+
+/// The same file is what tests/extension/cliOutput.test.mjs gives the settings
+/// window's parser.
+#[test]
+fn a_config_mistake_shows_its_reason_and_the_line() {
+    let dir = TestDir::new("config-mistake");
+    write_config(&dir, "# my config\nmode = \"loud\"\n");
+    let out = doctor(&dir);
+    let expected = include_str!("extension/doctorConfigMistake.txt");
+    let report = out
+        .strip_prefix("claude-focus doctor\n\n")
+        .expect("doctor's header");
+    assert!(report.starts_with(expected), "{out}");
+}
+
+#[test]
+fn a_broken_settings_json_is_the_only_thing_said_about_hooks() {
+    let dir = TestDir::new("settings-broken");
+    write_claude_settings(&dir, "{\"hooks\": {");
+    let out = doctor(&dir);
+    let found = rows(&out, "settings.json parses");
+    assert_eq!(found.len(), 1, "{out}");
+    assert!(
+        found[0].starts_with("[FAIL] settings.json parses | fix: settings.json is not valid JSON"),
+        "{found:?}"
+    );
+    assert_eq!(rows(&out, "hook"), [""; 0], "{out}");
+}
+
+#[test]
+fn missing_hooks_are_still_reported_when_settings_json_parses() {
+    let dir = TestDir::new("settings-empty");
+    write_claude_settings(&dir, "{}");
+    let found = rows(&doctor(&dir), "hooks for the list of waiting sessions");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].starts_with("[WARN]"), "{found:?}");
+    assert!(found[0].contains("missing "), "{found:?}");
+}
+
+#[test]
+fn list_does_not_call_the_hooks_fine_when_settings_json_is_broken() {
+    let dir = TestDir::new("settings-broken-list");
+    write_claude_settings(&dir, "{\"hooks\": {");
+    let out = claude_focus(&dir, &[&dir], Some("GNOME"), &["list", "--json"]);
+    assert!(out.contains("\"hooks_ok\":false"), "{out}");
+}
+
+#[test]
+fn a_missing_sound_player_only_fails_while_sound_is_on() {
+    let dir = TestDir::new("player-missing");
+    write_config(&dir, "play_sound = false\n");
+    assert_eq!(rows(&doctor(&dir), "sound player"), [""; 0]);
+
+    write_config(&dir, "play_sound = true\n");
+    let found = rows(&doctor(&dir), "sound player");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].starts_with("[FAIL] sound player on PATH"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn an_installed_sound_player_is_named_even_while_sound_is_off() {
+    let dir = TestDir::new("player-found");
+    stub(&dir, "paplay", 0o755);
+    write_config(&dir, "play_sound = false\n");
+    assert_eq!(
+        rows(&doctor(&dir), "sound player"),
+        ["[PASS] sound player on PATH (paplay)"]
+    );
+}
+
+/// Doctor's desktop row for this `mode` and `XDG_CURRENT_DESKTOP`.
+fn desktop_rows(home: &Path, mode: &str, desktop: Option<&str>) -> Vec<String> {
+    write_config(home, &format!("mode = \"{mode}\"\n"));
+    rows(
+        &claude_focus(home, &[home], desktop, &["doctor"]),
+        "desktop is",
+    )
+}
+
+#[test]
+fn another_desktop_warns_that_auto_focus_is_off() {
+    let dir = TestDir::new("desktop-other");
+    for mode in ["both", "focus-only"] {
+        assert_eq!(
+            desktop_rows(&dir, mode, Some("KDE")),
+            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP is \"KDE\""]
+        );
+        for unset in [None, Some("")] {
+            assert_eq!(
+                desktop_rows(&dir, mode, unset),
+                ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP isn't set"]
+            );
+        }
+    }
+}
+
+#[test]
+fn gnome_gets_no_desktop_warning() {
+    let dir = TestDir::new("desktop-gnome");
+    for desktop in ["GNOME", "ubuntu:GNOME"] {
+        assert_eq!(
+            desktop_rows(&dir, "both", Some(desktop)),
+            ["[PASS] desktop is GNOME"]
+        );
+    }
+}
+
+#[test]
+fn notifications_only_gets_no_desktop_warning() {
+    let dir = TestDir::new("desktop-notify-only");
+    assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
 }
