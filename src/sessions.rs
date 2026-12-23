@@ -1,0 +1,988 @@
+//! Which Claude Code sessions are waiting for the user.
+//!
+//! Claude Code's hooks tell us when a session asks for something and when it
+//! moves on. Each session has one small JSON file in
+//! `$XDG_RUNTIME_DIR/claude-focus/sessions/`, which only the user can read and
+//! which is gone at logout. The GNOME extension watches that directory and asks
+//! `claude-focus list --json` what to show.
+//!
+//! What the hooks really send (recorded with Claude Code 2.1.357, see #71):
+//! - A permission prompt sends PermissionRequest at once and Notification about
+//!   6 s later, if it's still open. A session is listed from the Notification
+//!   on, so prompts answered right away never show up.
+//! - Claude's own questions are permission prompts too, for `AskUserQuestion`.
+//! - Approving sends nothing until the tool has run (see `is_running`).
+//! - A subagent's request stays open while the main session goes on, so
+//!   requests are kept per agent.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::process_tree::{self, TmuxPane};
+use crate::HookInput;
+
+/// Bumped when the shape of `list --json` changes incompatibly.
+const API_VERSION: u32 = 1;
+
+/// The hook events that tracking needs, besides `Notification`. Keep in step
+/// with scripts/install.sh and scripts/uninstall.sh (a test compares them).
+pub const TRACKING_EVENTS: [&str; 9] = [
+    "UserPromptSubmit",
+    "PermissionRequest",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PostToolBatch",
+    "Stop",
+    "SubagentStop",
+    "Interrupt",
+    "SessionEnd",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Reason {
+    Permission,
+    Question,
+    Plan,
+    Finished,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Reason::Permission => "Needs permission",
+            Reason::Question => "Has a question",
+            Reason::Plan => "Has a plan to review",
+            Reason::Finished => "Finished, waiting for you",
+        }
+    }
+}
+
+/// Something Claude asked for and hasn't got an answer to yet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Request {
+    /// The subagent that asked; `None` for the main session.
+    agent: Option<String>,
+    /// The tool it wants to run; `None` when only a Notification told us.
+    tool: Option<String>,
+    /// Hash of the tool's input, to recognise its PostToolUse.
+    input: u64,
+    reason: Reason,
+    detail: Option<String>,
+    /// For Bash: the command as `squash` leaves it, to find its process.
+    command: Option<String>,
+    /// When it was asked, in Unix seconds and in seconds since boot.
+    since: u64,
+    uptime: f64,
+    /// Whether Claude Code has sent a Notification for it.
+    notified: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Session {
+    id: String,
+    cwd: Option<String>,
+    /// The Claude process and its start time, so a reused PID isn't mistaken
+    /// for it.
+    pid: Option<u32>,
+    pid_start: Option<u64>,
+    tmux: Option<TmuxPane>,
+    /// Whether the terminal title carries our marker (precise matching is on).
+    precise: bool,
+    /// When the user last sent a prompt (Unix milliseconds).
+    prompted_at: Option<u64>,
+    requests: Vec<Request>,
+    /// Finished, and Claude Code said it's waiting for the next message.
+    idle: bool,
+    stopped_at: Option<u64>,
+    last_message: Option<String>,
+}
+
+impl Session {
+    fn clear_agent(&mut self, agent: Option<&str>) {
+        self.requests.retain(|r| r.agent.as_deref() != agent);
+    }
+}
+
+/// The current time, passed in so the state changes stay testable.
+#[derive(Clone, Copy)]
+struct Now {
+    unix_ms: u64,
+    uptime: f64,
+}
+
+impl Now {
+    fn read() -> Now {
+        Now {
+            unix_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+            uptime: process_tree::uptime().unwrap_or(0.0),
+        }
+    }
+    fn unix(self) -> u64 {
+        self.unix_ms / 1000
+    }
+}
+
+/// Update `s` for one hook event.
+fn apply(s: &mut Session, input: &HookInput, now: Now) {
+    let agent = input.agent_id.as_deref();
+    match input.hook_event_name.as_deref().unwrap_or("Notification") {
+        "UserPromptSubmit" => {
+            s.idle = false;
+            // Claude Code also submits prompts of its own, when a background
+            // agent is done. Another agent's dialog can be open then; it can't
+            // be when the user has typed a prompt.
+            let typed = !input
+                .prompt
+                .as_deref()
+                .unwrap_or("")
+                .trim_start()
+                .starts_with("<task-notification>");
+            if typed {
+                s.requests.clear();
+                s.prompted_at = Some(now.unix_ms);
+            } else {
+                s.clear_agent(None);
+            }
+        }
+        "PermissionRequest" => {
+            s.idle = false;
+            let request = new_request(input, now);
+            s.requests
+                .retain(|r| (&r.agent, r.input) != (&request.agent, request.input));
+            s.requests.push(request);
+        }
+        "PostToolUse" | "PostToolUseFailure" => {
+            let hash = hash_input(input);
+            let same_tool = |r: &Request| r.agent.as_deref() == agent && r.tool == input.tool_name;
+            // The input can differ from the request's: the answers are added to
+            // AskUserQuestion's. If only one request is for this tool, it's it.
+            let only_one = s.requests.iter().filter(|r| same_tool(r)).count() == 1;
+            s.requests.retain(|r| {
+                let done = same_tool(r) && (only_one || r.input == hash);
+                let unnamed = r.tool.is_none() && agent.is_none();
+                !(done || unnamed)
+            });
+        }
+        "PostToolBatch" | "SubagentStop" => s.clear_agent(agent),
+        "Interrupt" => s.requests.clear(),
+        "Stop" => {
+            s.clear_agent(None);
+            s.idle = false;
+            s.stopped_at = Some(now.unix());
+            s.last_message = input.last_assistant_message.as_deref().and_then(summary);
+        }
+        "Notification" => match input.notification_type.as_deref().unwrap_or("") {
+            "permission_prompt" => notify_requests(s, input, Reason::Permission, now),
+            "elicitation_dialog" | "elicitation_url_dialog" => {
+                notify_requests(s, input, Reason::Question, now);
+            }
+            "elicitation_complete" | "elicitation_response" => {
+                s.requests.retain(|r| r.tool.is_some());
+            }
+            "idle_prompt" => s.idle = true,
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// Mark the open requests as notified. With none (a prompt that isn't for a
+/// tool, such as an MCP server's form), add one from the Notification itself.
+fn notify_requests(s: &mut Session, input: &HookInput, reason: Reason, now: Now) {
+    if s.requests.is_empty() {
+        s.requests.push(Request {
+            agent: None,
+            tool: None,
+            input: 0,
+            reason,
+            // The permission message only repeats that permission is needed.
+            detail: (reason == Reason::Question)
+                .then(|| input.message.as_deref().and_then(summary))
+                .flatten(),
+            command: None,
+            since: now.unix(),
+            uptime: now.uptime,
+            notified: true,
+        });
+    }
+    for r in &mut s.requests {
+        r.notified = true;
+    }
+}
+
+fn new_request(input: &HookInput, now: Now) -> Request {
+    let tool = input.tool_name.as_deref().unwrap_or("");
+    let args = input.tool_input.as_ref().unwrap_or(&Value::Null);
+    Request {
+        agent: input.agent_id.clone(),
+        tool: input.tool_name.clone(),
+        input: hash_input(input),
+        reason: match tool {
+            "AskUserQuestion" => Reason::Question,
+            "ExitPlanMode" => Reason::Plan,
+            _ => Reason::Permission,
+        },
+        detail: describe(tool, args, input.cwd.as_deref()),
+        command: (tool == "Bash")
+            .then(|| args["command"].as_str().map(squash))
+            .flatten()
+            .filter(|c| !c.is_empty()),
+        since: now.unix(),
+        uptime: now.uptime,
+        notified: false,
+    }
+}
+
+fn hash_input(input: &HookInput) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    // serde_json keeps object keys sorted, so equal inputs print equally.
+    input.tool_input.as_ref().map(Value::to_string).hash(&mut h);
+    h.finish()
+}
+
+/// One line saying what the tool is about to do.
+fn describe(tool: &str, args: &Value, cwd: Option<&str>) -> Option<String> {
+    let arg = |key: &str| args[key].as_str().filter(|s| !s.trim().is_empty());
+    let text = match tool {
+        "Bash" => arg("command")?.to_string(),
+        "AskUserQuestion" => {
+            let first = args["questions"][0]["question"].as_str()?;
+            match args["questions"].as_array().map_or(0, Vec::len) {
+                0 | 1 => first.to_string(),
+                n => format!("{first} (+{} more)", n - 1),
+            }
+        }
+        "ExitPlanMode" => return arg("plan").and_then(summary),
+        _ => {
+            // mcp__server__tool reads better as "server: tool".
+            let name = match tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")) {
+                Some((server, t)) => format!("{server}: {t}"),
+                None => tool.to_string(),
+            };
+            let subject = [
+                "file_path",
+                "notebook_path",
+                "url",
+                "query",
+                "skill",
+                "path",
+            ]
+            .iter()
+            .find_map(|key| arg(key));
+            match subject {
+                Some(s) => {
+                    let short = cwd
+                        .and_then(|c| s.strip_prefix(c))
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .unwrap_or(s);
+                    format!("{name} {short}")
+                }
+                None => name,
+            }
+        }
+    };
+    one_line(&text)
+}
+
+/// The first line of a Markdown text that says something, without its markup.
+fn summary(text: &str) -> Option<String> {
+    text.lines()
+        .map(|l| {
+            l.trim_start_matches(|c: char| "#>*-`| \t".contains(c))
+                .replace("**", "")
+                .replace('`', "")
+        })
+        .find(|l| l.chars().any(char::is_alphanumeric))
+        .and_then(|l| one_line(&l))
+}
+
+/// Collapse whitespace, drop control and text-direction characters (this ends
+/// up in a menu and a terminal), and cut to a length a menu row can use.
+fn one_line(text: &str) -> Option<String> {
+    const MAX: usize = 200;
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.chars().filter(|c| !hidden(*c)).collect::<String>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let line = words.join(" ");
+    match line.char_indices().nth(MAX) {
+        Some((cut, _)) => Some(format!("{}…", line[..cut].trim_end())),
+        None => (!line.is_empty()).then_some(line),
+    }
+}
+
+/// A shell command without quotes, backslashes and whitespace, so it can be
+/// found in the command line Claude Code builds around it, quoted again.
+fn squash(command: &str) -> String {
+    command
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\'))
+        .take(300)
+        .collect()
+}
+
+/// Whether Claude has already started the command it asked about. Approving a
+/// prompt sends no event until the command ends, so without this a long build
+/// would look like it's still waiting for permission.
+fn is_running(s: &Session, r: &Request) -> bool {
+    let (Some(pid), Some(command)) = (s.pid, r.command.as_deref()) else {
+        return false;
+    };
+    process_tree::children(pid).into_iter().any(|child| {
+        process_tree::started_at(child).is_some_and(|t| t >= r.uptime)
+            && process_tree::command_line(child).is_some_and(|c| squash_all(&c).contains(command))
+    })
+}
+
+/// `squash` without the length limit.
+fn squash_all(command: &str) -> String {
+    command
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\'))
+        .collect()
+}
+
+/// Why `s` is waiting, if it is: (reason, detail, since).
+fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<(Reason, Option<&str>, u64)> {
+    let open = s
+        .requests
+        .iter()
+        .filter(|r| r.notified && !running(r))
+        .min_by_key(|r| r.since);
+    if let Some(r) = open {
+        return Some((r.reason, r.detail.as_deref(), r.since));
+    }
+    s.idle.then(|| {
+        (
+            Reason::Finished,
+            s.last_message.as_deref(),
+            s.stopped_at.unwrap_or(0),
+        )
+    })
+}
+
+// ---- Files ------------------------------------------------------------------
+
+/// `$XDG_RUNTIME_DIR/claude-focus`, or the same under `/run/user/<uid>` when
+/// the variable is missing. `None` without a private runtime directory; we
+/// don't fall back to a shared one like /tmp.
+fn base_dir() -> Option<PathBuf> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let uid = fs::metadata("/proc/self").ok()?.uid();
+            PathBuf::from(format!("/run/user/{uid}"))
+        }
+    };
+    (dir.is_absolute() && dir.is_dir()).then(|| dir.join("claude-focus"))
+}
+
+fn sessions_dir(base: &Path) -> PathBuf {
+    base.join("sessions")
+}
+
+fn create_private(dir: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+/// The file of session `id`. `None` for an id that isn't safe as a file name.
+fn session_file(base: &Path, id: &str) -> Option<PathBuf> {
+    let safe = !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    safe.then(|| sessions_dir(base).join(format!("{id}.json")))
+}
+
+fn read_session(path: &Path) -> Option<Session> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Write via a temp file outside the watched directory, so the extension sees
+/// one event and never half a file.
+fn write_session(base: &Path, path: &Path, s: &Session) -> std::io::Result<()> {
+    let tmp = base.join(format!(".session.{}.tmp", std::process::id()));
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|f| Ok(serde_json::to_writer(f, s)?))
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Hold the lock that hooks take to change a session: a subagent's and the main
+/// session's can run at the same time. Gives up after a moment, since losing an
+/// update beats holding up Claude.
+fn lock(base: &Path) -> Option<fs::File> {
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(base.join("lock"))
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while f.try_lock().is_err() {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Some(f)
+}
+
+/// Record a hook event. `on` is whether sessions should be tracked at all.
+/// Failures are ignored: tracking must never get in Claude's way.
+pub fn record(input: &HookInput, on: bool) {
+    let Some(base) = base_dir() else { return };
+    let Some(path) = input
+        .session_id
+        .as_deref()
+        .and_then(|id| session_file(&base, id))
+    else {
+        return;
+    };
+    let event = input.hook_event_name.as_deref().unwrap_or("Notification");
+    // While we're off, events go by unseen, so what we knew becomes wrong.
+    if !on || event == "SessionEnd" {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    // Only an event that is sent when tracking is set up may start a session's
+    // file. Notification predates tracking: without the other hooks (an update
+    // doesn't add them) nothing would ever take the session off the list.
+    let starts = matches!(event, "UserPromptSubmit" | "PermissionRequest" | "Stop");
+    // Most tool calls end here: no request was open, so there's nothing to do.
+    let known = read_session(&path);
+    match &known {
+        None if !starts => return,
+        Some(s) if !starts && event != "Notification" && s.requests.is_empty() => return,
+        _ => {}
+    }
+    if create_private(&sessions_dir(&base)).is_err() {
+        return;
+    }
+    let _lock = lock(&base);
+    let before = read_session(&path);
+    let mut s = before.clone().unwrap_or_default();
+    let pid = process_tree::claude_pid();
+    let pid_start = pid.and_then(process_tree::start_ticks);
+    if (s.pid, s.pid_start) != (pid, pid_start) {
+        // Resumed in another process: the old one's dialogs are gone.
+        s = Session {
+            pid,
+            pid_start,
+            ..Session::default()
+        };
+    }
+    s.id = input.session_id.clone().unwrap_or_default();
+    s.cwd = input.cwd.clone().or(s.cwd);
+    s.tmux = TmuxPane::from_env();
+    s.precise = crate::focus::precise_matching_on();
+    apply(&mut s, input, Now::read());
+    if before.as_ref() != Some(&s) {
+        let _ = write_session(&base, &path, &s);
+    }
+}
+
+/// Every tracked session whose Claude is still running. Removes the files of
+/// the others: a killed Claude sends no SessionEnd.
+fn load_all() -> Vec<Session> {
+    let Some(base) = base_dir() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(sessions_dir(&base)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let s = read_session(&e.path())?;
+            let alive = match (s.pid, s.pid_start) {
+                (Some(pid), Some(start)) => process_tree::start_ticks(pid) == Some(start),
+                _ => true,
+            };
+            if !alive {
+                let _ = fs::remove_file(e.path());
+            }
+            alive.then_some(s)
+        })
+        .collect()
+}
+
+// ---- `list` and `focus` -----------------------------------------------------
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Row {
+    id: String,
+    project: String,
+    reason: Reason,
+    label: &'static str,
+    detail: Option<String>,
+    since: u64,
+}
+
+/// The waiting sessions, in menu order: what blocks Claude first, then the
+/// finished ones, longest wait first in each group.
+fn rows(sessions: &[Session], details: bool) -> Vec<Row> {
+    let mut rows: Vec<Row> = sessions
+        .iter()
+        .filter_map(|s| {
+            let (reason, detail, since) = waiting(s, |r| is_running(s, r))?;
+            Some(Row {
+                id: s.id.clone(),
+                project: s
+                    .cwd
+                    .as_deref()
+                    .and_then(crate::notify::project_basename)
+                    .and_then(|p| one_line(&p))
+                    .unwrap_or_else(|| "Claude Code".into()),
+                reason,
+                label: reason.label(),
+                detail: detail.filter(|_| details).map(String::from),
+                since,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        (a.reason == Reason::Finished, a.since, &a.id).cmp(&(
+            b.reason == Reason::Finished,
+            b.since,
+            &b.id,
+        ))
+    });
+    rows
+}
+
+pub fn list(json: bool) -> Result<(), String> {
+    let config = crate::config::load_config();
+    let sessions = load_all();
+    let rows = rows(&sessions, config.waiting_details);
+    let hooks_ok = crate::doctor::tracking_hooks_registered();
+    if json {
+        // The extension watches this directory, so it has to exist.
+        let dir = base_dir().map(|b| sessions_dir(&b));
+        if let Some(d) = &dir {
+            let _ = create_private(d);
+        }
+        let prompts: serde_json::Map<String, Value> = sessions
+            .iter()
+            .filter_map(|s| Some((s.id.clone(), s.prompted_at?.into())))
+            .collect();
+        let v = serde_json::json!({
+            "api": API_VERSION,
+            "dir": dir,
+            "hooks_ok": hooks_ok,
+            "sessions": rows,
+            "prompts": prompts,
+        });
+        println!("{v}");
+        return Ok(());
+    }
+    if rows.is_empty() {
+        println!("Nothing is waiting for you.");
+    }
+    let now = Now::read().unix();
+    for r in &rows {
+        let id: String = r.id.chars().take(8).collect();
+        let waited = ago(now.saturating_sub(r.since));
+        println!("{id}  {}  {} ({waited})", r.project, r.label);
+        if let Some(d) = &r.detail {
+            println!("          {d}");
+        }
+    }
+    if !hooks_ok {
+        println!("note: some hooks aren't set up, so sessions may be missing (see `claude-focus doctor`)");
+    }
+    if !config.enabled || !config.waiting_list {
+        println!("note: sessions aren't tracked while claude-focus or waiting_list is off");
+    }
+    Ok(())
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min", secs / 60),
+        3600..=86_399 => format!("{} h", secs / 3600),
+        _ => format!("{} d", secs / 86_400),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct FocusCmd {
+    session: String,
+    /// Print what to raise instead of raising it. The extension uses this: it
+    /// raises the window itself, and may know better which one it is.
+    target_only: bool,
+}
+
+pub fn parse_focus(args: &[String]) -> Result<FocusCmd, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (session, target_only) = match words.as_slice() {
+        [s] => (*s, false),
+        [s, "--target"] => (*s, true),
+        _ => ("", false),
+    };
+    if session.is_empty() || session.starts_with('-') {
+        return Err("usage: claude-focus focus <session>  (ids: `claude-focus list`)".into());
+    }
+    Ok(FocusCmd {
+        session: session.into(),
+        target_only,
+    })
+}
+
+/// Go to a session: show its tmux pane, then raise its terminal window.
+pub fn focus(cmd: FocusCmd) -> Result<(), String> {
+    use crate::focus::{detect_focuser, session_marker, FocusOutcome, FocusTarget};
+    let sessions = load_all();
+    let s = find(&sessions, &cmd.session)?;
+    let start = match &s.tmux {
+        Some(pane) => Some(pane.show()?),
+        None => s.pid,
+    };
+    let target = FocusTarget {
+        pid: start.and_then(process_tree::terminal_pid_from),
+        session_marker: s.precise.then(|| session_marker(&s.id)).flatten(),
+        duration_ms: crate::config::load_config().notification_timeout_ms,
+    };
+    if cmd.target_only {
+        let v = serde_json::json!({
+            "pid": target.pid.unwrap_or(0),
+            "marker": target.session_marker.unwrap_or_default(),
+            "duration_ms": target.duration_ms,
+        });
+        println!("{v}");
+        return Ok(());
+    }
+    match detect_focuser().focus(&target) {
+        FocusOutcome::Raised | FocusOutcome::AlreadyFocused => Ok(()),
+        FocusOutcome::NotFound => Err("couldn't find that session's terminal window".into()),
+        FocusOutcome::Unavailable => {
+            Err("the GNOME extension didn't answer (see `claude-focus doctor`)".into())
+        }
+    }
+}
+
+/// The session whose id is or starts with `id`.
+fn find<'a>(sessions: &'a [Session], id: &str) -> Result<&'a Session, String> {
+    if let Some(s) = sessions.iter().find(|s| s.id == id) {
+        return Ok(s);
+    }
+    let mut matches = sessions.iter().filter(|s| s.id.starts_with(id));
+    match (matches.next(), matches.next()) {
+        (Some(s), None) => Ok(s),
+        (None, _) => Err(format!("no session {id:?} (see `claude-focus list`)")),
+        _ => Err(format!("more than one session starts with {id:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now(secs: u64) -> Now {
+        Now {
+            unix_ms: secs * 1000,
+            uptime: secs as f64,
+        }
+    }
+
+    /// Run events (as Claude Code sends them) through `apply`, one per second.
+    fn replay(events: &[Value]) -> Session {
+        let mut s = Session::default();
+        for (i, e) in events.iter().enumerate() {
+            let input: HookInput = serde_json::from_value(e.clone()).unwrap();
+            apply(&mut s, &input, now(100 + i as u64));
+        }
+        s
+    }
+
+    fn shown(s: &Session) -> Option<(Reason, Option<&str>)> {
+        waiting(s, |_| false).map(|(reason, detail, _)| (reason, detail))
+    }
+
+    fn prompt(text: &str) -> Value {
+        serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": text})
+    }
+    fn bash(event: &str, command: &str) -> Value {
+        serde_json::json!({"hook_event_name": event, "tool_name": "Bash",
+            "tool_input": {"command": command, "description": "x"}})
+    }
+    fn by_agent(mut e: Value, agent: &str) -> Value {
+        e["agent_id"] = agent.into();
+        e
+    }
+    fn notification(kind: &str) -> Value {
+        serde_json::json!({"hook_event_name": "Notification", "notification_type": kind,
+            "message": "Claude needs your permission"})
+    }
+    fn event(name: &str) -> Value {
+        serde_json::json!({"hook_event_name": name})
+    }
+
+    const NEEDS_LS: Option<(Reason, Option<&str>)> = Some((Reason::Permission, Some("ls")));
+
+    #[test]
+    fn a_request_is_listed_from_its_notification_until_the_tool_ran() {
+        let mut events = vec![prompt("go"), bash("PermissionRequest", "ls")];
+        assert_eq!(shown(&replay(&events)), None); // may be answered right away
+        events.push(notification("permission_prompt"));
+        assert_eq!(shown(&replay(&events)), NEEDS_LS);
+        for end in ["PostToolUse", "PostToolUseFailure"] {
+            let mut done = events.clone();
+            done.push(bash(end, "ls"));
+            assert_eq!(shown(&replay(&done)), None, "{end}");
+        }
+    }
+
+    #[test]
+    fn rejecting_takes_it_off() {
+        // "No"/Esc sends Interrupt, "No" with feedback sends PostToolBatch.
+        for end in ["Interrupt", "PostToolBatch", "Stop"] {
+            let s = replay(&[
+                prompt("go"),
+                bash("PermissionRequest", "ls"),
+                notification("permission_prompt"),
+                event(end),
+            ]);
+            assert_eq!(shown(&s), None, "{end}");
+        }
+    }
+
+    #[test]
+    fn another_tools_end_leaves_the_request_open() {
+        let s = replay(&[
+            prompt("go"),
+            bash("PermissionRequest", "ls"),
+            bash("PermissionRequest", "pwd"),
+            notification("permission_prompt"),
+            bash("PostToolUse", "pwd"),
+            serde_json::json!({"hook_event_name": "PostToolUse", "tool_name": "Read",
+                "tool_input": {"file_path": "/x"}}),
+        ]);
+        assert_eq!(shown(&s), NEEDS_LS);
+    }
+
+    #[test]
+    fn a_question_is_told_apart_and_cleared_by_its_answer() {
+        let ask = serde_json::json!({"questions": [{"question": "Which db?"}]});
+        let mut events = vec![
+            prompt("go"),
+            serde_json::json!({"hook_event_name": "PermissionRequest",
+                "tool_name": "AskUserQuestion", "tool_input": ask}),
+            notification("permission_prompt"),
+        ];
+        assert_eq!(
+            shown(&replay(&events)),
+            Some((Reason::Question, Some("Which db?")))
+        );
+        // The answers are part of the input by now.
+        events.push(serde_json::json!({"hook_event_name": "PostToolUse",
+            "tool_name": "AskUserQuestion",
+            "tool_input": {"questions": [{"question": "Which db?"}], "answers": {"a": "b"}}}));
+        assert_eq!(shown(&replay(&events)), None);
+    }
+
+    #[test]
+    fn a_subagents_request_outlives_the_main_sessions_events() {
+        let mut events = vec![
+            prompt("go"),
+            by_agent(bash("PermissionRequest", "ls"), "a1"),
+            event("Stop"),
+            notification("permission_prompt"),
+            bash("PostToolUse", "ls"),
+            event("PostToolBatch"),
+            prompt("<task-notification>\n<task-id>other</task-id>"),
+            event("Stop"),
+        ];
+        assert_eq!(shown(&replay(&events)), NEEDS_LS);
+        for end in ["PostToolBatch", "SubagentStop"] {
+            let mut done = events.clone();
+            done.push(by_agent(event(end), "a1"));
+            assert_eq!(shown(&replay(&done)), None, "{end}");
+        }
+        // A prompt the user typed means no dialog is open any more.
+        events.push(prompt("next"));
+        assert_eq!(shown(&replay(&events)), None);
+    }
+
+    #[test]
+    fn finished_is_listed_after_the_idle_notification() {
+        let stop = serde_json::json!({"hook_event_name": "Stop",
+            "last_assistant_message": "## Done\n\nAll **good**."});
+        let mut events = vec![prompt("go"), stop];
+        assert_eq!(shown(&replay(&events)), None);
+        events.push(notification("idle_prompt"));
+        let s = replay(&events);
+        assert_eq!(shown(&s), Some((Reason::Finished, Some("Done"))));
+        assert_eq!(waiting(&s, |_| false).unwrap().2, 101); // since Stop
+        events.push(prompt("more"));
+        assert_eq!(shown(&replay(&events)), None);
+    }
+
+    #[test]
+    fn an_mcp_form_is_listed_from_its_notification_alone() {
+        let form = serde_json::json!({"notification_type": "elicitation_dialog",
+            "message": "Pick a repo"});
+        let mut events = vec![prompt("go"), form];
+        assert_eq!(
+            shown(&replay(&events)),
+            Some((Reason::Question, Some("Pick a repo")))
+        );
+        events.push(notification("elicitation_response"));
+        assert_eq!(shown(&replay(&events)), None);
+    }
+
+    #[test]
+    fn a_running_command_is_not_waiting() {
+        let s = replay(&[
+            prompt("go"),
+            bash("PermissionRequest", "ls"),
+            notification("permission_prompt"),
+        ]);
+        assert_eq!(waiting(&s, |r| r.command.as_deref() == Some("ls")), None);
+    }
+
+    #[test]
+    fn squash_sees_through_requoting() {
+        let command = "echo 'it'\\''s' \"fine\" &&\n sleep 1";
+        let wrapped = format!("bash -c eval '{}'", command.replace('\'', r"'\''"));
+        assert!(squash_all(&wrapped).contains(&squash(command)));
+    }
+
+    #[test]
+    fn details_are_short_single_lines_without_control_characters() {
+        let d = |tool, args| describe(tool, &args, Some("/p"));
+        let json = |k: &str, v: &str| serde_json::json!({ k: v });
+        assert_eq!(
+            d("Bash", json("command", "a \\\n  b\u{1b}[31m\u{202e}")).as_deref(),
+            Some("a \\ b[31m")
+        );
+        assert_eq!(
+            d("Edit", json("file_path", "/p/src/a.rs")).as_deref(),
+            Some("Edit src/a.rs")
+        );
+        assert_eq!(
+            d("Edit", json("file_path", "/project/a.rs")).as_deref(),
+            Some("Edit /project/a.rs")
+        );
+        assert_eq!(
+            d("mcp__github__get_me", Value::Null).as_deref(),
+            Some("github: get_me")
+        );
+        let long = d("Bash", json("command", &"é".repeat(300))).unwrap();
+        assert_eq!(long.chars().count(), 201);
+    }
+
+    #[test]
+    fn rows_put_blocking_requests_first_then_the_longest_wait() {
+        let session = |id: &str, since: u64, idle: bool| Session {
+            id: id.into(),
+            cwd: Some(format!("/x/{id}")),
+            idle,
+            stopped_at: Some(since),
+            requests: if idle {
+                vec![]
+            } else {
+                vec![Request {
+                    agent: None,
+                    tool: None,
+                    input: 0,
+                    reason: Reason::Permission,
+                    detail: Some("d".into()),
+                    command: None,
+                    since,
+                    uptime: 0.0,
+                    notified: true,
+                }]
+            },
+            ..Session::default()
+        };
+        let all = [
+            session("idle", 1, true),
+            session("new", 9, false),
+            session("old", 5, false),
+        ];
+        let r = rows(&all, true);
+        let ids: Vec<&str> = r.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["old", "new", "idle"]);
+        assert_eq!(r[0].detail.as_deref(), Some("d"));
+        assert_eq!(rows(&all, false)[0].detail, None);
+    }
+
+    #[test]
+    fn unsafe_session_ids_get_no_file() {
+        let base = Path::new("/run/x");
+        assert!(session_file(base, "50613d2b-7490").is_some());
+        for bad in ["", "../../etc/passwd", "a/b", ".", "a b"] {
+            assert_eq!(session_file(base, bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn find_accepts_a_unique_prefix() {
+        let s = |id: &str| Session {
+            id: id.into(),
+            ..Session::default()
+        };
+        let all = [s("abc1"), s("abd2"), s("ab")];
+        assert_eq!(find(&all, "abc").unwrap().id, "abc1");
+        assert_eq!(find(&all, "ab").unwrap().id, "ab"); // exact beats prefix
+        assert!(find(&all, "a").is_err());
+        assert!(find(&all, "zz").is_err());
+    }
+
+    #[test]
+    fn parse_focus_wants_one_session() {
+        let p = |a: &[&str]| parse_focus(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            p(&["abc", "--target"]).unwrap(),
+            FocusCmd {
+                session: "abc".into(),
+                target_only: true
+            }
+        );
+        assert!(p(&["abc"]).is_ok());
+        assert!(p(&[]).is_err());
+        assert!(p(&["--target"]).is_err());
+        assert!(p(&["a", "b"]).is_err());
+    }
+
+    #[test]
+    fn install_and_uninstall_scripts_handle_the_same_events() {
+        // A hook only one of them knows is never added, or never removed.
+        for (name, script) in [
+            ("install.sh", include_str!("../scripts/install.sh")),
+            ("uninstall.sh", include_str!("../scripts/uninstall.sh")),
+        ] {
+            for e in TRACKING_EVENTS {
+                assert!(script.contains(&format!("'{e}'")), "{name} lacks {e}");
+            }
+        }
+    }
+}

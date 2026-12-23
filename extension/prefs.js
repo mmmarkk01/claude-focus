@@ -104,6 +104,24 @@ class PrefsUi {
         page.add(behaviour);
         this._settingsGroups.push(behaviour);
 
+        const waiting = new Adw.PreferencesGroup({title: 'Waiting sessions'});
+        this._waitingRow = new Adw.SwitchRow({
+            title: 'Show in top bar',
+            subtitle: 'A menu of the sessions that need you',
+        });
+        this._waitingRow.connect('notify::active', () =>
+            this._set('waiting_list', this._waitingRow.active));
+        waiting.add(this._waitingRow);
+        this._detailsRow = new Adw.SwitchRow({
+            title: 'Show details',
+            subtitle: 'The command or question each session is waiting on',
+        });
+        this._detailsRow.connect('notify::active', () =>
+            this._set('waiting_details', this._detailsRow.active));
+        waiting.add(this._detailsRow);
+        page.add(waiting);
+        this._settingsGroups.push(waiting);
+
         const types = new Adw.PreferencesGroup({
             title: 'Alert me for',
             description: 'Which Claude Code events trigger an alert',
@@ -401,6 +419,11 @@ class PrefsUi {
             // Don't overwrite a change that's still waiting to be saved.
             if (this._pendingTimeoutMs === null)
                 this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
+            // Older binaries don't have these keys: nothing to switch.
+            this._waitingRow.sensitive = c.waiting_list !== undefined;
+            this._waitingRow.active = c.waiting_list ?? false;
+            this._detailsRow.sensitive = c.waiting_list ?? false;
+            this._detailsRow.active = c.waiting_details ?? false;
             this._soundRow.active = c.play_sound;
             this._soundFileRow.subtitle = GLib.markup_escape_text(c.sound_file ?? '(none)', -1);
             this._soundFileRow.sensitive = c.play_sound;

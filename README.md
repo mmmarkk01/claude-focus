@@ -68,6 +68,24 @@ without that, you get every alert.
 after Claude exits. Resume that session in another tab, and its alerts can be
 dropped while you're looking at the old one.
 
+## Which sessions are waiting
+
+While claude-focus is on, its top bar icon shows how many sessions need you. Click it for the list: permission prompts, questions and plans first, then sessions that finished about a minute ago or more. Click a session to go to its window, on any workspace, and to its tmux pane if it has one. It stays listed until you answer it.
+
+From a terminal: `claude-focus list` (add `--json` for scripts) and `claude-focus focus <session>`.
+
+Two settings: `waiting_list` turns the menu off, `waiting_details` hides the command or question from it.
+
+**Requirements.** The list needs Claude Code 2.1.101 or newer and a few more hooks. A new install adds them. So does `claude-focus update` or the **Install** button in Settings. If you update from source, run `make hooks` once. Older Claude Code versions ignore your whole settings file when it has hooks they don't know, so the installer leaves these out there.
+
+**Limits**
+
+- With Claude Code before 2.1.335, a prompt you dismiss with Esc stays listed until your next message in that session.
+- An approved tool that runs long, other than a Bash command, stays listed until it finishes.
+- Terminals like gnome-terminal run all windows in one process. Without [precise matching](#enabling-precise-matching-opt-in), claude-focus goes to the window you last typed to that session in. It can't switch to a background terminal *tab*.
+
+**What it stores.** One small file per session, with the pending command or question, in `$XDG_RUNTIME_DIR/claude-focus/`. Only you can read it, and it's gone when the session ends or you log out. With `waiting_details = false` the text is still kept there, but not shown. Nothing is sent anywhere.
+
 ## Turning it on/off and configuring it
 
 **Quick Settings tile.** After installing (and one log-out/in), a **Claude Focus** tile appears in the top-right system menu:
@@ -191,9 +209,9 @@ The binary is fully static, so it runs on any Linux distribution. The runtime to
 
 **Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
-2. runs that release's `install.sh --bin --ext`
+2. runs that release's `install.sh --bin --ext`, then `install.sh --hooks`
 
-Your config and Claude Code settings are left as they are, and you're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext`.
+Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
 
 **Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
 
@@ -217,7 +235,7 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 2. Copy it to `~/.local/bin/claude-focus`
 3. Install the GNOME Shell extension to `~/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/`
 4. Create the default config at `~/.config/claude-focus/config.toml` (skips if it already exists)
-5. Merge the Notification and SessionStart hooks into `~/.claude/settings.json` (safe merge, won't overwrite existing settings)
+5. Merge the hooks into `~/.claude/settings.json`: Notification, SessionStart, and those for the [list of waiting sessions](#which-sessions-are-waiting) (safe merge, won't overwrite existing settings)
 6. Enable the GNOME Shell extension
 
 ### Post-Install
@@ -241,7 +259,7 @@ gdbus introspect --session \
 Already installed and just want your local changes live? The two artifacts update very differently:
 
 - **The binary** (`src/*.rs`) hot-swaps instantly — the Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the very next notification. No restart.
-- **The GNOME extension** (`extension.js`, `cli.js`, the icon) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed.
+- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed.
 - **The settings window** (`prefs.js`) runs in its own process: just close and reopen it. `make ext` says so instead of asking for a log-out when only `prefs.js` changed.
 
 A `Makefile` wraps `scripts/install.sh` with granular targets:
@@ -251,13 +269,14 @@ A `Makefile` wraps `scripts/install.sh` with granular targets:
 | `make update` | rebuild + reinstall binary **and** extension | everyday "deploy what I changed" |
 | `make bin` | rebuild + reinstall the binary only | the common Rust change — live instantly |
 | `make ext` | reinstall the extension only | changed anything in `extension/` (prints log-out/in notice only if the Shell needs it) |
+| `make hooks` | add missing Claude Code hooks | once, after updating to a version that needs more |
 | `make install` | full install (binary + extension + config + hook + enable) | first-time setup |
 | `make watch` | auto-rebuild + reinstall the binary on every source save | tight inner loop (needs `cargo install cargo-watch`) |
 | `make uninstall` | remove everything (config preserved) | |
 | `make check` | run the dependency-free test suite | before committing |
 | `make help` | list all targets | |
 
-`scripts/install.sh` still works directly with no arguments (full install) for anyone not using `make`; it also accepts `--bin` and `--ext`.
+`scripts/install.sh` still works directly with no arguments (full install) for anyone not using `make`; it also accepts `--bin`, `--ext` and `--hooks`.
 
 ## Versioning
 
@@ -318,7 +337,7 @@ The install script configures claude-focus as a **global** hook — it applies t
 }
 ```
 
-The `"matcher": "*"` means it triggers for all notification types. Filtering is handled by claude-focus itself via the config file, so you only need one hook entry.
+The `"matcher": "*"` means it triggers for all notification types. Filtering is handled by claude-focus itself via the config file, so you only need one hook entry for alerts. `install.sh` also adds `SessionStart` ([window titles](#right-window-every-time-multiple-sessions)) and the hooks for the [list of waiting sessions](#which-sessions-are-waiting).
 
 ### Manual Setup (if not using install.sh)
 
@@ -395,6 +414,8 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
 | `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
+| `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
+| `waiting_details` | `true` / `false` | `true` | Show the command or question in that list |
 | `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
 | `quiet_hours` | `"HH:MM-HH:MM"` or unset | unset | Suppress banner + sound during this local-time window (auto-focus still runs, when `mode` includes focus); may wrap past midnight |
 
@@ -443,7 +464,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, update-check cache, and both hooks (Notification and SessionStart) from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, update-check cache, and all its hooks from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 
@@ -489,6 +510,7 @@ claude-focus/
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
+│   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
 │   └── notify.rs               # notify-send + sound player fallback
@@ -505,6 +527,8 @@ claude-focus/
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   ├── waitingMenu.js          # Top bar menu of the waiting sessions
+│   ├── stylesheet.css          # Its looks
 │   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
 │   └── claude-focus-symbolic.svg  # Tile / top-bar icon
 ├── config/

@@ -11,7 +11,7 @@ claude-focus has two deployable artifacts with very different deploy costs. Get 
 
 - **Binary** (`src/*.rs`): hot-swaps **instantly**. The Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the next notification. No restart.
 - **Settings window** (`extension/prefs.js`): runs in its own process — the user just closes and reopens it. No log-out.
-- **GNOME extension** (`extension/extension.js`, `cli.js`, the icon, `metadata.json`): copying the file is **not enough**. GNOME Shell already has the old code loaded; on **Wayland** you cannot hot-reload (`Alt+F2 → r` is X11-only), so the user **must log out and back in**.
+- **GNOME extension** (everything else in `extension/`): copying the file is **not enough**. GNOME Shell already has the old code loaded; on **Wayland** you cannot hot-reload (`Alt+F2 → r` is X11-only), so the user **must log out and back in**.
 
 ## Quick reference
 
@@ -20,7 +20,7 @@ Run from the repo root. `make help` lists every target; see the README "Updating
 | You changed | Run | Then the user must… |
 |---|---|---|
 | Rust (`src/*.rs`) | `make bin` | nothing — trigger a Claude Code notification to test |
-| Extension (`extension.js`, `cli.js`, icon) | `make ext` | **log out / log in** (Wayland) before it's live |
+| Extension (anything but `prefs.js`) | `make ext` | **log out / log in** (Wayland) before it's live |
 | Settings window only (`prefs.js`) | `make ext` | close and reopen the settings window |
 | Both | `make update` | log out / log in (for the extension half) |
 | First-time setup | `make install` | log out / log in once for the extension |

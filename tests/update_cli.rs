@@ -142,6 +142,26 @@ fn force_update_installs_the_release() {
 }
 
 #[test]
+fn update_adds_missing_hooks_but_does_not_depend_on_them() {
+    let f = Fake::new("hooks", "v9.9.9", "9.9.9");
+    let claude = f.home().join(".local/bin/claude");
+    std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    std::fs::write(&claude, "#!/bin/sh\necho '2.1.200 (Claude Code)'\n").unwrap();
+    make_executable(&claude);
+    let settings = f.home().join(".claude/settings.json");
+
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("PermissionRequest"), "{text}");
+
+    std::fs::write(&settings, "{ not json").unwrap();
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{ not json");
+}
+
+#[test]
 fn checksum_mismatch_installs_nothing() {
     let f = Fake::new("badsum", "v9.9.9", "9.9.9");
     let sums = f.root.join("dl/v9.9.9/SHA256SUMS");

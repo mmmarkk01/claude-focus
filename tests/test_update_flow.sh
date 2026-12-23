@@ -38,6 +38,13 @@ chmod +x target/release/claude-focus
 CARGO
   printf '#!/usr/bin/env bash\nexit 0\n' > "$SB/fakebin/gnome-extensions"
   chmod +x "$SB/fakebin/cargo" "$SB/fakebin/gnome-extensions"
+  fake_claude "2.1.101 (Claude Code)"
+}
+
+# A `claude` whose --version prints $1.
+fake_claude() {
+  printf '#!/usr/bin/env bash\necho "%s"\n' "$1" > "$SB/fakebin/claude"
+  chmod +x "$SB/fakebin/claude"
 }
 
 # Run install.sh inside the sandbox. Captures combined output in $OUT and exit code in $RC.
@@ -207,6 +214,9 @@ print(sum(h.get("command") == sys.argv[3]
 }
 assert_eq       "Notification hook present exactly once" "$(hook_count Notification)" "1"
 assert_eq       "SessionStart hook present exactly once" "$(hook_count SessionStart)" "1"
+for e in UserPromptSubmit PermissionRequest PostToolUse PostToolUseFailure PostToolBatch Stop SubagentStop Interrupt SessionEnd; do
+  assert_eq     "$e hook present exactly once" "$(hook_count "$e")" "1"
+done
 rm -rf "$SB"
 
 echo "== install.sh: preflight hard-fails when cargo is missing =="
@@ -227,7 +237,73 @@ assert_contains "missing cargo names rustup"   "$OUT" "rustup"
 assert_absent   "missing cargo builds nothing" "$BIN_DIR/claude-focus"
 rm -rf "$SB"
 
-echo "== uninstall.sh: removes both hooks, keeps other hooks =="
+echo "== install.sh --hooks: adds only the missing hooks =="
+make_sandbox
+mkdir -p "$(dirname "$SETTINGS_FILE")"
+printf '{"hooks":{"Notification":[{"matcher":"*","hooks":[{"type":"command","command":"%s/claude-focus"}]}]}}' "$BIN_DIR" > "$SETTINGS_FILE"
+run_install --hooks
+assert_eq       "--hooks exits 0"                    "$RC" "0"
+assert_eq       "--hooks keeps one Notification hook" "$(hook_count Notification)" "1"
+assert_eq       "--hooks adds the tracking hooks"    "$(hook_count Stop)" "1"
+assert_absent   "--hooks installs no binary"         "$BIN_DIR/claude-focus"
+assert_not_contains "--hooks doesn't build"          "$OUT" "Building claude-focus"
+rm -rf "$SB"
+
+echo "== install.sh: no tracking hooks for a Claude Code that would choke on them =="
+for v in "2.1.100 (Claude Code)" "2.0.30 (Claude Code)" "" "command not found"; do
+  make_sandbox
+  fake_claude "$v"
+  run_install
+  assert_eq     "'$v': install still exits 0"        "$RC" "0"
+  assert_eq     "'$v': Notification hook added"      "$(hook_count Notification)" "1"
+  assert_eq     "'$v': no tracking hook"             "$(hook_count PermissionRequest)" "0"
+  assert_contains "'$v': says how to add them later" "$OUT" "install.sh --hooks"
+  rm -rf "$SB"
+done
+make_sandbox
+fake_claude "2.2.0 (Claude Code)"
+run_install --hooks
+assert_eq       "2.2.0 gets the tracking hooks"      "$(hook_count PermissionRequest)" "1"
+rm -rf "$SB"
+
+echo "== install.sh: finds a claude that isn't in the desktop's PATH =="
+# Like a settings window started by GNOME: no claude in PATH.
+run_hooks_desktop() {
+  OUT="$(env HOME="$SB/home" SHELL="$SB/shell" PATH="$SB/path" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" \
+         SETTINGS_FILE="$SETTINGS_FILE" "$(command -v bash)" "$INSTALL" --hooks 2>&1)"; RC=$?
+}
+make_desktop_sandbox() {
+  make_sandbox
+  mkdir -p "$SB/home/.local/bin" "$SB/path"
+  local t
+  for t in bash env timeout setsid grep sed head sort python3 mkdir dirname cat id; do
+    ln -s "$(command -v "$t")" "$SB/path/$t"
+  done
+  printf '#!/usr/bin/env bash\necho "command not found: claude" >&2; exit 127\n' > "$SB/shell"
+  chmod +x "$SB/shell"
+}
+make_desktop_sandbox
+run_hooks_desktop
+assert_eq       "nowhere: exits 0"                   "$RC" "0"
+assert_eq       "nowhere: no tracking hook"          "$(hook_count PermissionRequest)" "0"
+rm -rf "$SB"
+make_desktop_sandbox
+cp "$SB/fakebin/claude" "$SB/home/.local/bin/claude"
+run_hooks_desktop
+assert_eq       "in ~/.local/bin: tracking hooks"    "$(hook_count PermissionRequest)" "1"
+rm -rf "$SB"
+make_desktop_sandbox
+printf '#!/usr/bin/env bash\necho "9.9.9 is my motd"; echo "2.1.200 (Claude Code)"\n' > "$SB/shell"
+run_hooks_desktop
+assert_eq       "only in the user's shell: tracking hooks" "$(hook_count PermissionRequest)" "1"
+rm -rf "$SB"
+make_desktop_sandbox
+printf '#!/usr/bin/env bash\necho "9.9.9 is my motd"; echo "2.1.100 (Claude Code)"\n' > "$SB/shell"
+run_hooks_desktop
+assert_eq       "old one in the user's shell: none"  "$(hook_count PermissionRequest)" "0"
+rm -rf "$SB"
+
+echo "== uninstall.sh: removes our hooks, keeps other hooks =="
 make_sandbox
 UH="$SB/home"; mkdir -p "$UH/.claude"
 printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}' > "$UH/.claude/settings.json"
@@ -246,9 +322,9 @@ s.setdefault("env", {})["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
 json.dump(s, open(p, "w"))
 PY
 mkdir -p "$UH/.cache/claude-focus" && echo '{}' > "$UH/.cache/claude-focus/update-check.json"
-OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
 assert_eq           "uninstall exits 0"                  "$RC" "0"
-assert_contains     "uninstall reports both hooks"       "$OUT" "Notification and SessionStart"
+assert_contains     "uninstall reports the hooks"        "$OUT" "Notification, SessionStart, UserPromptSubmit"
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
 assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
 assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/settings.json")" "shared-entry-tool"

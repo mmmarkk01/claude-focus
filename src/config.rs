@@ -36,6 +36,14 @@ pub struct Config {
     #[serde(default)]
     pub quiet_hours: Option<String>,
 
+    /// Track which sessions are waiting and list them in the GNOME top bar.
+    #[serde(default = "default_true")]
+    pub waiting_list: bool,
+
+    /// Show what each waiting session asked (the command, the question).
+    #[serde(default = "default_true")]
+    pub waiting_details: bool,
+
     /// Let the GNOME tile check GitHub for a newer release (about every 6
     /// hours). Manual checks (`claude-focus update --check`) work either way.
     #[serde(default = "default_true")]
@@ -80,6 +88,8 @@ impl Default for Config {
             play_sound: false,
             sound_file: default_sound_file(),
             quiet_hours: None,
+            waiting_list: true,
+            waiting_details: true,
             check_for_updates: true,
         }
     }
