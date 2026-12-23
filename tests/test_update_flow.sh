@@ -4,6 +4,11 @@
 # a tempdir, and fake cargo/gnome-extensions on PATH avoid real builds / real GNOME state.
 set -uo pipefail   # deliberately NOT -e: run all tests, tally failures
 
+# The output is captured, so a question from install.sh would wait unseen: no keyboard.
+exec </dev/null
+# install.sh may ask $SHELL for claude's version. Never start the user's own shell.
+export SHELL=false
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO/scripts/install.sh"
 PASS=0; FAIL=0
