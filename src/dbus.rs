@@ -203,40 +203,25 @@ mod tests {
         assert_eq!(sh_quote(""), "''");
     }
 
-    /// Run `detached_script` with a fake `gdbus` on PATH whose first call fails
-    /// with `first_err` (or succeeds when empty); returns the calls it got.
+    /// Run `detached_script` with a fake `gdbus` whose first call fails with
+    /// `first_err` (or succeeds when empty); returns the calls it got. The fake
+    /// is a shell function: a script on PATH that another test's fork still
+    /// holds open can't be run, and `sh` then moves on to the real gdbus.
     fn run_detached_with_fake_gdbus(first_err: &str) -> String {
-        let dir = std::env::temp_dir().join(format!(
-            "cf-fake-gdbus-{}-{}",
-            std::process::id(),
-            first_err.len()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("calls");
-        let _ = std::fs::remove_file(&log);
-        let fake = dir.join("gdbus");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\necho \"$*\" >> '{log}'\n\
-                 if [ \"$1\" = first ] && [ -n '{first_err}' ]; then echo '{first_err}' >&2; exit 1; fi\n",
-                log = log.display()
-            ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake = r#"
+            gdbus() {
+                echo "$*" >&3
+                if [ "$1" = first ] && [ -n "$FIRST_ERR" ]; then echo "$FIRST_ERR" >&2; return 1; fi
+            }
+        "#;
         let script = detached_script(&["first".into()], Some(&["legacy".into()]));
-        let path = format!("{}:/usr/bin:/bin", dir.display());
-        Command::new("sh")
+        let out = Command::new("sh")
             .arg("-c")
-            .arg(script)
-            .env("PATH", path)
-            .status()
+            .arg(format!("exec 3>&1\n{fake}\n{script}"))
+            .env("FIRST_ERR", first_err)
+            .output()
             .unwrap();
-        let calls = std::fs::read_to_string(&log).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
-        calls
+        String::from_utf8(out.stdout).unwrap()
     }
 
     #[test]
