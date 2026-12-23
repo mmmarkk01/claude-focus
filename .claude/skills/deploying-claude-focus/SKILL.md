@@ -20,14 +20,14 @@ Run from the repo root. `make help` lists every target; see the README "Updating
 | You changed | Run | Then the user must… |
 |---|---|---|
 | Rust (`src/*.rs`) | `make bin` | nothing — trigger a Claude Code notification to test |
-| Extension (anything else in `extension/`) | `make ext` | **log out / log in** (Wayland) before it's live |
+| Extension (anything in `extension/` but the settings window) | `make ext` | **log out / log in** (Wayland) before it's live |
 | Settings window only (`prefs.js`, plus the version number in `metadata.json`) | `make ext` | close and reopen the settings window |
-| Both | `make update` | log out / log in (for the extension half) |
+| Both | `make update` | log out / log in (for the extension half), unless only the settings window changed there |
 | First-time setup | `make install` | log out / log in once for the extension |
 
 ## The rule that prevents the silent failure
 
-If you deployed an **extension** change, you MUST tell the user, in your reply, that they have to **log out and back in** for it to take effect — the change is NOT live until they do. Never report an extension change as done / live / ready-to-test without this.
+If you deployed an **extension** change other than to the settings window, you MUST tell the user, in your reply, that they have to **log out and back in** for it to take effect — the change is NOT live until they do. Never report an extension change as done / live / ready-to-test without this.
 
 `make ext` helps: it prints `Log out/in to load the updated extension.` when a Shell-loaded file changed, `Settings window updated — reopen it…` when only `prefs.js` and the version number in `metadata.json` changed, or `Extension unchanged — nothing to reload.` when the files already match.
 
