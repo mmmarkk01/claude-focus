@@ -1,0 +1,46 @@
+name: Release Please
+
+# Every push to staging opens or updates the release PR. Merging that PR tags
+# vX.Y.Z and creates a draft release, which release.yml then fills and
+# publishes. See README "Releasing".
+on:
+  push:
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    name: release PR
+    runs-on: ubuntu-latest
+    # On the job, not the workflow: a release build shouldn't hold up the next
+    # push. Two runs at once could both create the same release.
+    concurrency:
+      group: release-please-staging
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+        with:
+          token: ${{ github.token }}
+          target-branch: staging
+
+  release:
+    name: release
+    needs: release-please
+    # !cancelled(): the action creates the release before it updates the next
+    # release PR. If that second part fails, the release still needs its files.
+    if: ${{ !cancelled() && needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
