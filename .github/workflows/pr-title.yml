@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   conventional-title:
-    # Keep this name: the staging ruleset requires the check by it (see README
+    # Keep this name: the staging ruleset is meant to require the check by it (see README
     # "Releasing").
     name: conventional title
     runs-on: ubuntu-latest

@@ -37,7 +37,9 @@ jobs:
     name: release
     needs: release-please
     # !cancelled(): the action creates the release before it updates the next
-    # release PR. If that second part fails, the release still needs its files.
+    # release PR. If that update fails, the release still needs its files. This
+    # doesn't cover a failed comment or label call right after creating the
+    # release: release_created isn't set yet then.
     if: ${{ !cancelled() && needs.release-please.outputs.release_created == 'true' }}
     permissions:
       contents: write
