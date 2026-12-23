@@ -41,18 +41,32 @@ do_bin() {
     mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
 
-# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
+# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland, except
+# a new version in metadata.json that only comes with a settings window change.
 SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
 
+# Whether two metadata.json files are the same apart from the version number.
+# A layout this doesn't recognise counts as a difference, which asks for a log-out.
+same_but_version() {
+    local version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*$'
+    cmp -s <(grep -vE "$version_line" "$1") <(grep -vE "$version_line" "$2")
+}
+
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local shell_changed=0 prefs_changed=0 f
+    local shell_changed=0 prefs_changed=0 version_changed=0 f
     for f in "${SHELL_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+        if [ ! -f "$EXT_DIR/$f" ]; then
             shell_changed=1
+        elif ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            if [ "$f" = metadata.json ] && same_but_version "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+                version_changed=1
+            else
+                shell_changed=1
+            fi
         fi
     done
     for f in "${PREFS_FILES[@]}"; do
@@ -63,6 +77,11 @@ do_ext() {
     for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
         cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
     done
+    # Every extension change raises the version, so next to a settings window
+    # change a new version number alone is no reason to log out.
+    if [ "$version_changed" -eq 1 ] && [ "$prefs_changed" -eq 0 ]; then
+        shell_changed=1
+    fi
     if [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
     elif [ "$prefs_changed" -eq 1 ]; then
