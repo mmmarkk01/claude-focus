@@ -1,7 +1,7 @@
 import js from '@eslint/js';
 
 export default [
-    {ignores: ['target/', '.claude/']},
+    {ignores: ['target/', '**/.claude/']},
     js.configs.recommended,
     {
         files: ['extension/*.js'],
