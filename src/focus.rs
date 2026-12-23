@@ -140,22 +140,22 @@ impl Focuser for NoopFocuser {
     fn focus_detached(&self, _target: &FocusTarget) {}
 }
 
-/// Whether `cmd` can be started by name. A pure filesystem scan (no subprocess),
-/// so it's cheap on the notification path, and lets `detect_focuser` avoid even
-/// attempting a gdbus call when the tool isn't installed (spec 4.1).
+/// Whether `$PATH` has an executable file named `cmd`. A pure filesystem scan
+/// (no subprocess), so it's cheap on the notification path, and lets
+/// `detect_focuser` avoid even attempting a gdbus call when the tool isn't
+/// installed (spec 4.1).
 pub fn on_path(cmd: &str) -> bool {
     on_path_in(cmd, std::env::var_os("PATH").as_deref())
 }
 
-/// `on_path` for a given `$PATH`. Unset means the folders a spawn then searches
-/// by default, so the answer matches what starting `cmd` would do.
+/// `on_path` for a given `$PATH`. Unset means the folders the release build
+/// (static musl) then searches when it starts a program.
 fn on_path_in(cmd: &str, path: Option<&OsStr>) -> bool {
-    let path = path.unwrap_or(OsStr::new("/bin:/usr/bin"));
-    !path.is_empty()
-        && std::env::split_paths(path).any(|dir| {
-            std::fs::metadata(dir.join(cmd))
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+    let path = path.unwrap_or(OsStr::new("/usr/local/bin:/bin:/usr/bin"));
+    std::env::split_paths(path).any(|dir| {
+        std::fs::metadata(dir.join(cmd))
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Pick a backend from the environment. GNOME desktop + gdbus → the Shell-

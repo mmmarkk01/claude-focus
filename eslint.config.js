@@ -1,7 +1,7 @@
 import js from '@eslint/js';
 
 export default [
-    {ignores: ['target/']},
+    {ignores: ['target/', '.claude/']},
     js.configs.recommended,
     {
         files: ['extension/*.js'],
@@ -9,9 +9,14 @@ export default [
             // What GNOME's JavaScript engine provides and the extension uses.
             globals: {
                 console: 'readonly',
-                global: 'readonly',
                 TextDecoder: 'readonly',
             },
         },
+    },
+    {
+        // `global` exists only inside GNOME Shell. The other files also load in
+        // the settings window, which doesn't have it.
+        files: ['extension/extension.js', 'extension/waitingMenu.js'],
+        languageOptions: {globals: {global: 'readonly'}},
     },
 ];

@@ -531,6 +531,7 @@ claude-focus/
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
+│   ├── focus.rs                # Picks how to raise the window; the shared PATH lookup
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
 │   └── notify.rs               # notify-send + sound player fallback
 ├── tests/
@@ -541,6 +542,7 @@ claude-focus/
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer drops the alert
+│   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
 │   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
