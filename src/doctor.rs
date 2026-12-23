@@ -405,16 +405,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => {} // already reported by the Notification parse above
             }
             if effective.waiting_list {
-                match missing_tracking_hooks(&s, &expected_command) {
-                    Ok(missing) => warn_line(
+                // A parse error was already reported by the Notification parse above.
+                if let Ok(missing) = missing_tracking_hooks(&s, &expected_command) {
+                    warn_line(
                         missing.is_empty(),
                         "hooks for the list of waiting sessions registered",
                         &format!(
                             "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
                             missing.join(", ")
                         ),
-                    ),
-                    Err(_) => {} // already reported by the Notification parse above
+                    );
                 }
             }
             match disable_title_env_set(&s) {
