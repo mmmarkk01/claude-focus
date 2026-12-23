@@ -5,6 +5,7 @@
 //! See the "Versioning" section of README.md for the documented bump rule.
 
 const METADATA_JSON: &str = include_str!("../extension/metadata.json");
+const RELEASE_MANIFEST: &str = include_str!("../.release-please-manifest.json");
 
 #[test]
 fn metadata_version_is_a_positive_integer() {
@@ -31,4 +32,13 @@ fn cargo_version_is_semver() {
             "non-numeric semver component in {v:?}"
         );
     }
+}
+
+#[test]
+fn release_manifest_matches_cargo_version() {
+    // release-please bumps the manifest and Cargo.toml together. A hand edit to
+    // one of them would make the next release's tag disagree with the binary.
+    let v: serde_json::Value =
+        serde_json::from_str(RELEASE_MANIFEST).expect("the manifest is valid JSON");
+    assert_eq!(v["."].as_str(), Some(env!("CARGO_PKG_VERSION")));
 }
