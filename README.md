@@ -48,15 +48,17 @@ the SessionStart hook and this env var are set.
 
 ### Skipping redundant alerts
 
-If the matched window is already focused, the extension skips the border/raise,
-and in `mode = both` the banner + sound are suppressed too — no flash or beep for
-the window you're already looking at. `test` always alerts.
+If the matched window is already focused, the extension skips the border/raise.
+With [precise matching](#enabling-precise-matching-opt-in) on, `mode = both` skips
+the banner + sound too — no flash or beep for the session you're already looking
+at. `test` always alerts.
 
-The banner is only dropped when claude-focus is sure the focused window is the
-session's: its title carries the session marker, or (with no marker) it's the
-only window with that PID. A guess never silences an alert. For example, the
-focused gnome-terminal window might be showing another tab while Claude asks for
-you in a background tab.
+The banner is only dropped when claude-focus is sure you're looking at the
+session: the focused window's title carries its marker, and no other window's
+does. A PID match is a guess, and a guess never silences an alert: even your only
+terminal window might be showing another tab while Claude asks for you in a
+background tab. So with precise matching off, you also get the banner and sound
+for the session you're looking at.
 
 ## Turning it on/off and configuring it
 

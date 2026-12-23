@@ -50,10 +50,9 @@ pub fn session_marker(session_id: &str) -> Option<String> {
 /// The marker to match a notification's window by: only when precise matching
 /// is on, i.e. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches the hook (Claude
 /// Code passes the `env` from settings.json to hooks). Without it Claude's own
-/// title replaces the SessionStart tag, so a marker would match nothing and,
-/// worse, would make the extension treat even a lone window as a guess, which
-/// never suppresses the banner. With no marker the extension behaves exactly as
-/// before Phase 4 (PID match, a lone window counts as certain).
+/// title replaces the SessionStart tag, so a marker would match nothing. With
+/// no marker the extension matches by PID, which is always a guess and so never
+/// suppresses the banner.
 pub fn notification_marker(
     session_id: Option<&str>,
     disable_terminal_title: Option<&str>,
