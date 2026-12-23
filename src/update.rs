@@ -394,7 +394,8 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
     }
     // The new version may need more Claude Code hooks. It's installed and works
     // without them, so a failure here (say, a broken settings.json) isn't one
-    // of the update; doctor, which the UI runs next, reports missing hooks.
+    // of the update; doctor, which the UI runs next, reports the broken file or
+    // the missing hooks.
     let _ = installer(&["--hooks"]);
     Ok(log.contains("Log out/in"))
 }

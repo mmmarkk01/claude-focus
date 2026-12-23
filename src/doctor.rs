@@ -227,7 +227,7 @@ fn desktop_check(current_desktop: Option<&str>) -> (bool, String) {
     };
     (
         crate::focus::is_gnome(current_desktop),
-        format!("auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP {found}. Desktop notifications still work"),
+        format!("auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP {found}"),
     )
 }
 
@@ -274,8 +274,8 @@ fn warn_line(ok: bool, label: &str, note: &str) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("claude-focus doctor\n");
 
-    // Config parses (tolerant — prints the exact error, never panics). Keep the
-    // effective Config to reuse for the sound-file leg.
+    // The config can be read and parses (prints the error, never panics). The
+    // checks below judge `effective`: the defaults when it doesn't, as alerts do.
     let cfg_path = crate::config::config_path();
     let effective: crate::config::Config = match crate::config_cmd::read_config(&cfg_path) {
         Ok(Some(c)) => match toml::from_str(&c) {

@@ -119,7 +119,8 @@ pub fn current_desktop() -> Option<String> {
 
 /// Whether `current_desktop` is GNOME, the only desktop where we can raise a
 /// window. GNOME-on-X11 works too (the extension is compositor-agnostic), so we
-/// gate on the desktop, not the session type.
+/// gate on the desktop, not the session type. The preflight in scripts/install.sh
+/// has the same test, and also wants Wayland.
 pub fn is_gnome(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
 }
