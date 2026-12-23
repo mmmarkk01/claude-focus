@@ -1,17 +1,19 @@
 //! Integration tests for the SessionStart title-tagging path and the
 //! always-exit-0 hook contract. Runs the real built binary the way Claude Code
-//! does: pipe a JSON payload on stdin. Hermetic: HOME/XDG point at a throwaway
+//! does: pipe a JSON payload on stdin. Hermetic: HOME/XDG point at an empty
 //! dir and PATH is emptied so no real focus/notify subprocess can fire.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
 
 /// Run the binary in hook mode with `payload` on stdin; return (exit_ok, stdout).
 fn run_hook(payload: &str) -> (bool, String) {
-    let home = std::env::temp_dir().join(format!("cf-ss-home-{}", std::process::id()));
-    std::fs::create_dir_all(&home).expect("create temp HOME");
+    // Only ever read, so shared; see `exits_zero` in smoke.rs.
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("session-start-home");
+    std::fs::create_dir_all(&home).expect("create test HOME");
 
     let mut child = Command::new(BIN)
         .env("HOME", &home)
