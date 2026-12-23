@@ -617,6 +617,18 @@ mod tests {
     }
 
     #[test]
+    fn a_toml_error_without_a_reason_still_says_something() {
+        let e = toml::from_str::<crate::config::Config>("mode =").unwrap_err();
+        assert_eq!(e.message(), "");
+        let text = super::describe_toml_error(&e);
+        assert_eq!(
+            text.lines().next(),
+            Some("TOML parse error at line 1, column 7: unexpected character or end of file")
+        );
+        assert!(text.contains("1 | mode ="), "{text}");
+    }
+
+    #[test]
     fn a_toml_error_without_a_position_is_its_reason() {
         let e = <toml::de::Error as serde::de::Error>::custom("no position");
         assert_eq!(super::describe_toml_error(&e), "no position");

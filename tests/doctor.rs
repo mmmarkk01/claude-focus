@@ -45,6 +45,7 @@ fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str
         .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", home) // or `list` cleans up the real session files
         .env("PATH", std::env::join_paths(path).expect("join PATH"));
     if let Some(d) = desktop {
         cmd.env("XDG_CURRENT_DESKTOP", d);
@@ -228,6 +229,8 @@ fn list_does_not_call_the_hooks_fine_when_settings_json_is_broken() {
     write_claude_settings(&dir, "{\"hooks\": {");
     let out = claude_focus(&dir, &[&dir], Some("GNOME"), &["list", "--json"]);
     assert!(out.contains("\"hooks_ok\":false"), "{out}");
+    let sessions = format!("\"dir\":\"{}/", dir.display());
+    assert!(out.contains(&sessions), "not in the test's folder: {out}");
 }
 
 #[test]
