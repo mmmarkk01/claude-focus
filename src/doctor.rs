@@ -32,12 +32,19 @@ pub fn hook_registered_for(
     Ok(found)
 }
 
-/// The tracking hooks that aren't registered for `expected_command`.
-fn missing_tracking_hooks(settings_json: &str, expected_command: &str) -> Vec<&'static str> {
-    crate::sessions::TRACKING_EVENTS
-        .into_iter()
-        .filter(|e| hook_registered_for(settings_json, expected_command, e) != Ok(true))
-        .collect()
+/// The tracking hooks that aren't registered for `expected_command`. Err if
+/// settings.json doesn't parse: then nothing is known about the hooks.
+fn missing_tracking_hooks(
+    settings_json: &str,
+    expected_command: &str,
+) -> Result<Vec<&'static str>, String> {
+    let mut missing = Vec::new();
+    for event in crate::sessions::TRACKING_EVENTS {
+        if !hook_registered_for(settings_json, expected_command, event)? {
+            missing.push(event);
+        }
+    }
+    Ok(missing)
 }
 
 /// The hook command install.sh registers, and Claude Code's settings file.
@@ -52,7 +59,8 @@ fn hook_paths() -> (String, String) {
 /// Whether every hook that tracks waiting sessions is registered.
 pub fn tracking_hooks_registered() -> bool {
     let (command, settings) = hook_paths();
-    std::fs::read_to_string(settings).is_ok_and(|s| missing_tracking_hooks(&s, &command).is_empty())
+    std::fs::read_to_string(settings)
+        .is_ok_and(|s| missing_tracking_hooks(&s, &command).is_ok_and(|m| m.is_empty()))
 }
 
 /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` == "1" in settings.json.
@@ -358,15 +366,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => {} // already reported by the Notification parse above
             }
             if effective.waiting_list {
-                let missing = missing_tracking_hooks(&s, &expected_command);
-                warn_line(
-                    missing.is_empty(),
-                    "hooks for the list of waiting sessions registered",
-                    &format!(
-                        "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
-                        missing.join(", ")
+                match missing_tracking_hooks(&s, &expected_command) {
+                    Ok(missing) => warn_line(
+                        missing.is_empty(),
+                        "hooks for the list of waiting sessions registered",
+                        &format!(
+                            "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                            missing.join(", ")
+                        ),
                     ),
-                );
+                    Err(_) => {} // already reported by the Notification parse above
+                }
             }
             match disable_title_env_set(&s) {
                 Ok(true) => warn_line(true, "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set", ""),
