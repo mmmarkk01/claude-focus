@@ -20,7 +20,10 @@ rm -rf "$EXT_DIR"
 echo "==> Removing update-check cache..."
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"
 
-echo "==> Removing hook from Claude Code settings..."
+echo "==> Removing the list of waiting sessions..."
+rm -rf "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-focus"
+
+echo "==> Removing hooks from Claude Code settings..."
 if [ -f "$SETTINGS_FILE" ]; then
     python3 -c "
 import json
@@ -34,10 +37,13 @@ with open(settings_file) as f:
 hooks = settings.get('hooks', {})
 removed = []
 
-# install.sh registers the same command under both events. Remove only our
+# install.sh registers the same command under all these events. Remove only our
 # own hook from each entry; an entry is dropped only once nothing is left in
 # it, so other tools' hooks that share an entry with ours survive.
-for event in ('Notification', 'SessionStart'):
+for event in ('Notification', 'SessionStart', 'UserPromptSubmit',
+              'PermissionRequest', 'PostToolUse', 'PostToolUseFailure',
+              'PostToolBatch', 'Stop', 'SubagentStop', 'Interrupt',
+              'SessionEnd'):
     entries = hooks.get(event, [])
     kept = []
     found = False
@@ -72,7 +78,7 @@ if removed or title_restored:
     with open(settings_file, 'w') as f:
         json.dump(settings, f, indent=2)
 if removed:
-    print('    Removed', ' and '.join(removed), 'hook from', settings_file)
+    print('    Removed hooks from %s: %s' % (settings_file, ', '.join(removed)))
 else:
     print('    Hook not found, skipping')
 if title_restored:

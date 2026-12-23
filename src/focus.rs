@@ -65,6 +65,11 @@ pub fn notification_marker(
     session_id.and_then(session_marker)
 }
 
+/// Whether precise matching is on for the session that runs this hook.
+pub fn precise_matching_on() -> bool {
+    std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").is_ok_and(|v| v.trim() == "1")
+}
+
 /// Parse gdbus's textual reply for `HighlightBySession`, e.g. `"(true, false)"`,
 /// into a `FocusOutcome`. Anything unexpected → `Unavailable` (never panics,
 /// never false-suppresses).

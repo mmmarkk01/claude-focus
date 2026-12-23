@@ -1,0 +1,57 @@
+/* The menu of waiting sessions (waitingMenu.js). Text keeps the Shell theme's
+   colors, so it works in light and dark. */
+
+.claude-focus-badge {
+    background-color: #00e63a;
+    color: #002b0b;
+    font-size: 0.85em;
+    font-weight: bold;
+    text-align: center;
+    border-radius: 99px;
+    min-width: 1.1em;
+    padding: 1px 4px;
+    margin: 0 4px 0 2px;
+}
+
+.claude-focus-menu {
+    width: 27em;
+}
+
+.claude-focus-heading {
+    font-weight: bold;
+}
+
+.claude-focus-row {
+    spacing: 12px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+}
+
+.claude-focus-reason {
+    icon-size: 16px;
+    padding: 8px;
+    border-radius: 99px;
+    color: #ffffff;
+    background-color: #a34400;
+}
+
+.claude-focus-question {
+    background-color: #1c71d8;
+}
+
+.claude-focus-plan {
+    background-color: #813d9c;
+}
+
+.claude-focus-finished {
+    background-color: #5e5c64;
+}
+
+.claude-focus-project {
+    font-weight: bold;
+}
+
+.claude-focus-dim {
+    font-size: 0.9em;
+    opacity: 200;
+}

@@ -117,6 +117,24 @@ function parseJson(r, oldBinaryMessage) {
     return {error: r.missing ? r.stderr : (r.stderr && !r.ok ? r.stderr : oldBinaryMessage)};
 }
 
+// {dir, hooks_ok, sessions: [{id, project, reason, label, detail, since}],
+// prompts: {id: ms}} from `claude-focus list`, or null when it failed or its
+// format isn't the one this UI knows.
+export async function listWaiting(cancellable = null) {
+    const r = await run(['list', '--json'], cancellable);
+    const data = parseJson(r, 'unreadable');
+    return r.ok && data.api === 1 ? data : null;
+}
+
+// Show the session's tmux pane, if it has one. {pid, marker, duration_ms} of
+// the window to raise, or {error}.
+export async function focusTarget(id) {
+    const r = await run(['focus', id, '--target']);
+    if (!r.ok)
+        return {error: r.stderr.replace(/^claude-focus: /, '') || 'Command failed'};
+    return parseJson(r, 'Unreadable answer from claude-focus');
+}
+
 export function modeLabel(id) {
     return (MODES.find(([m]) => m === id) ?? MODES[0])[1];
 }
