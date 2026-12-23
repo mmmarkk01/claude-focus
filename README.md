@@ -287,32 +287,50 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` follows the CLI's own release cadence and is unrelated to the extension integer.
+**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
 
-CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
+CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
 
 The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
 
 ## Releasing
 
-Maintainers: a release is cut by pushing a tag, and GitHub Actions does the rest.
+Releases come from `staging`, and [release-please](https://github.com/googleapis/release-please) does the version, changelog and tag.
 
-1. Bump `version` in `Cargo.toml` (semver) and commit it on the branch you release from.
-2. Tag that commit and push the tag:
-   ```bash
-   git tag v0.2.0 && git push origin v0.2.0
-   ```
-3. `.github/workflows/release.yml` then:
+1. Merge pull requests into `staging`. Their titles decide the next version (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+2. release-please opens a pull request titled `chore(staging): release X.Y.Z` and keeps it up to date. It bumps `Cargo.toml`, `Cargo.lock` and `.release-please-manifest.json`, and adds to `CHANGELOG.md`. Types that don't release, such as `docs` and `ci`, don't open one.
+3. On that pull request, click **Approve workflows to run** to start its checks. GitHub asks for this again each time release-please updates it.
+4. Merge it when you want to release. `.github/workflows/release-please.yml` tags `vX.Y.Z` and creates a draft release with the changelog, then calls `.github/workflows/release.yml`, which:
    - checks that the tag matches `Cargo.toml`
    - runs the full CI suite
    - builds static x86_64 and aarch64 binaries
    - packages them with `scripts/package-release.sh`
    - test-installs each tarball with no Rust present
-   - publishes a GitHub Release with the tarballs, `SHA256SUMS` and auto-generated notes
+   - attaches the tarballs and `SHA256SUMS`, then publishes the release
 
-The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable.
+The release stays a draft until its files are attached, so `claude-focus update` and the install links never see one without them.
 
-A tag with a hyphen (e.g. `v0.3.0-rc1`) is published as a **pre-release**. GitHub never treats a pre-release as "latest", so neither the install links nor `claude-focus update` will offer it. That makes it a safe way to trial a release (set `Cargo.toml` to the same `0.3.0-rc1` for that run). Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them.
+`extension/metadata.json` isn't part of this. Bump it by hand in the pull request that changes the extension (see [Versioning](#versioning)).
+
+**If a build fails**, the release stays a draft and users keep getting the previous one. Run it again for the same tag:
+
+```bash
+gh workflow run release.yml -f tag=vX.Y.Z
+```
+
+If only the last step fails with a 403 or 404, GitHub is refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Publish it yourself: download the `claude-focus-*` artifacts from that run, then
+
+```bash
+sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
+gh release upload vX.Y.Z claude-focus-*-linux.tar.gz SHA256SUMS --clobber
+gh release edit vX.Y.Z --draft=false
+```
+
+The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable. Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them.
+
+The repository needs two settings for this:
+- **Settings ▸ Actions ▸ General ▸ Allow GitHub Actions to create and approve pull requests** is on. Without it release-please can't open its pull request.
+- The `staging` ruleset requires the `conventional title` check.
 
 ## Using It Globally with Claude Code
 
@@ -538,9 +556,16 @@ claude-focus/
 │   ├── uninstall.sh            # Remove everything
 │   ├── package-release.sh      # Build a release tarball around a compiled binary
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
-└── .github/workflows/
-    ├── ci.yml                  # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
-    └── release.yml             # on a v* tag: CI, static builds, tarballs, GitHub Release
+├── release-please-config.json  # Version bump and changelog rules
+├── .release-please-manifest.json  # Last released version (written by release-please)
+├── CONTRIBUTING.md             # Pull request titles and checks
+└── .github/
+    ├── pull_request_template.md
+    └── workflows/
+        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
+        ├── pr-title.yml        # PR titles into staging follow Conventional Commits
+        ├── release-please.yml  # on a push to staging: release PR; once merged, tag + draft release
+        └── release.yml         # for a tag: CI, static builds, tarballs, publish the draft
 ```
 
 ## License
