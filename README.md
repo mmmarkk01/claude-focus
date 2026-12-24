@@ -248,10 +248,8 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 ```bash
 gnome-extensions info focus-by-pid@claude.local
 
-# Test the D-Bus interface
-gdbus introspect --session \
-    --dest org.gnome.Shell \
-    --object-path /org/gnome/Shell/Extensions/FocusByPid
+# Test the D-Bus interface: look for "extension answering on D-Bus"
+claude-focus doctor
 ```
 
 ## Updating & Development

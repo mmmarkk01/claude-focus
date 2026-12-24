@@ -2,7 +2,8 @@
 
 #![allow(dead_code)] // no test file uses all of it
 
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -75,17 +76,28 @@ impl OldExtension {
 
 const EXTENSION_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 
-/// The `DBUS_SESSION_BUS_ADDRESS` of the bus in `dir`.
-pub fn address(dir: &Path) -> String {
-    format!("unix:path={}", dir.join("bus").display())
+/// The socket of the bus for `dir`: an abstract one named after the folder, as
+/// the path of a socket file can't be longer than 107 bytes.
+fn socket_name(dir: &Path) -> &str {
+    dir.file_name().and_then(|n| n.to_str()).expect("a name")
 }
 
-/// Serve every client of a new bus in `dir`, for as long as the test process runs.
+fn listen(dir: &Path) -> UnixListener {
+    let address = SocketAddr::from_abstract_name(socket_name(dir)).expect("socket address");
+    UnixListener::bind_addr(&address).expect("listen on the fake bus")
+}
+
+/// The `DBUS_SESSION_BUS_ADDRESS` of the bus for `dir`.
+pub fn address(dir: &Path) -> String {
+    format!("unix:abstract={}", socket_name(dir))
+}
+
+/// Serve every client of a new bus for `dir`, for as long as the test process runs.
 fn serve(
     dir: &Path,
     add: impl Fn(connection::Builder<'static>) -> connection::Builder<'static> + Send + Sync + 'static,
 ) {
-    let listener = UnixListener::bind(dir.join("bus")).expect("listen on the fake bus");
+    let listener = listen(dir);
     let add = Arc::new(add);
     std::thread::spawn(move || {
         for client in listener.incoming() {
@@ -106,7 +118,7 @@ fn serve(
     });
 }
 
-/// A bus in `dir` whose Shell runs the current extension.
+/// A bus for `dir` whose Shell runs the current extension.
 pub fn with_extension(
     dir: &Path,
     answer: impl Fn() -> (bool, bool) + Send + Sync + 'static,
@@ -120,7 +132,7 @@ pub fn with_extension(
     calls
 }
 
-/// A bus in `dir` whose Shell still runs an extension without `HighlightBySession`.
+/// A bus for `dir` whose Shell still runs an extension without `HighlightBySession`.
 pub fn with_old_extension(dir: &Path) -> Calls {
     let calls = Calls::default();
     let log = calls.clone();
@@ -130,13 +142,13 @@ pub fn with_old_extension(dir: &Path) -> Calls {
     calls
 }
 
-/// A bus in `dir` whose Shell doesn't run the extension.
+/// A bus for `dir` whose Shell doesn't run the extension.
 pub fn without_extension(dir: &Path) {
     serve(dir, |bus| bus);
 }
 
-/// A bus in `dir` that takes connections and then says nothing. It lasts as long
+/// A bus for `dir` that takes connections and then says nothing. It lasts as long
 /// as the returned listener.
 pub fn hung(dir: &Path) -> UnixListener {
-    UnixListener::bind(dir.join("bus")).expect("listen on the hung bus")
+    listen(dir)
 }

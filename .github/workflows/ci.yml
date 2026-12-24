@@ -57,8 +57,9 @@ jobs:
       - name: Smoke test — release binary exits 0 on a payload
         run: |
           payload='{"notification_type":"permission_prompt","message":"ci smoke"}'
-          # Empty PATH so the fire-and-forget focus/notify spawns are no-ops;
-          # the binary is invoked by relative path, so it still execs.
+          # Empty PATH so the fire-and-forget notify spawns are no-ops; the
+          # binary is invoked by relative path, so it still execs. It doesn't try
+          # to focus a window, as the runner has no GNOME desktop.
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 

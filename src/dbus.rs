@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use zbus::zvariant::Type;
-use zbus::Connection;
+use zbus::{connection, Connection, Type};
 
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 
@@ -66,6 +65,22 @@ impl<T: Send + 'static> Pending<T> {
     }
 }
 
+/// Connect to the session bus. `DBUS_SESSION_BUS_ADDRESS` may list several
+/// addresses, to be tried in order, but zbus takes the whole list for one.
+async fn session_bus() -> zbus::Result<Connection> {
+    let Ok(addresses) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
+        return Connection::session().await;
+    };
+    let mut failure = zbus::Error::Address(addresses.clone());
+    for address in addresses.split(';').filter(|a| !a.is_empty()) {
+        match connection::Builder::address(address).build().await {
+            Ok(bus) => return Ok(bus),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
 /// Call `interface.method(args)` on the extension's object.
 async fn call<R: DeserializeOwned + Type>(
     bus: &Connection,
@@ -114,7 +129,7 @@ async fn highlight(
     pid: Option<u32>,
     duration_ms: u32,
 ) -> zbus::Result<FocusOutcome> {
-    let bus = Connection::session().await?;
+    let bus = session_bus().await?;
     let args = (marker, pid.unwrap_or(0), duration_ms);
     match (call(&bus, IFACE, "HighlightBySession", &args).await, pid) {
         (Ok(reply), _) => Ok(session_outcome(reply)),
@@ -153,7 +168,7 @@ impl Focuser for GnomeShellFocuser {
 /// is loaded: GNOME Shell answers for a path that doesn't exist too.
 pub(crate) fn introspect() -> Option<String> {
     Pending::start(DOCTOR_LIMIT, async {
-        let bus = Connection::session().await?;
+        let bus = session_bus().await?;
         let interface = "org.freedesktop.DBus.Introspectable";
         call(&bus, interface, "Introspect", &()).await
     })
@@ -164,7 +179,7 @@ pub(crate) fn introspect() -> Option<String> {
 /// The `metadata.json` version of the running extension.
 pub(crate) fn extension_version() -> Option<u32> {
     Pending::start(DOCTOR_LIMIT, async {
-        let bus = Connection::session().await?;
+        let bus = session_bus().await?;
         call(&bus, IFACE, "ExtensionVersion", &()).await
     })
     .wait()?

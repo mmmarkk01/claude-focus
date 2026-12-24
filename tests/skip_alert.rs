@@ -90,7 +90,7 @@ fn run_hook(name: &str, mut cmd: Command) -> bool {
 
 /// The binary, set to focus and notify, with a fresh `root_dir(name)` as its
 /// HOME, the stubs as its PATH, and `gsettings` as the body of that stub. Its
-/// session bus is the one that `common` can put in that folder.
+/// session bus is the one that `common` can start for that folder.
 fn command(name: &str, gsettings: &str) -> Command {
     let root = root_dir(name);
     let _ = std::fs::remove_dir_all(&root);
@@ -183,6 +183,21 @@ fn without_a_marker_a_hung_bus_does_not_delay_the_alert() {
         sent_after < Duration::from_millis(800),
         "the alert took {sent_after:?}"
     );
+}
+
+#[test]
+fn every_address_of_the_session_bus_is_tried() {
+    let name = "address-list";
+    let mut cmd = command(name, DND_OFF);
+    let bus = common::address(&root_dir(name));
+    cmd.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path=/dev/null;{bus}"),
+    );
+    common::with_extension(&root_dir(name), ALREADY_FOCUSED);
+    let sent = send_prompt(name, cmd, true, None);
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert!(!sent, "the second address wasn't tried");
 }
 
 #[test]
