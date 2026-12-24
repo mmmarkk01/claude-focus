@@ -1,0 +1,5 @@
+  [FAIL] config parses
+         fix: fix the TOML error: TOML parse error at line 2, column 8: unknown variant `loud`, expected one of `both`, `focus-only`, `notify-only`
+  |
+2 | mode = "loud"
+  |        ^^^^^^

@@ -510,7 +510,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME with Wayland
+- Auto-focus only works on GNOME with Wayland. `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -528,17 +528,17 @@ claude-focus/
 │   ├── config.rs               # TOML config loading and defaults
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
-│   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
+│   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
-│   ├── focus.rs                # Picks how to raise the window; the shared PATH lookup
+│   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
 │   ├── notify.rs               # notify-send + sound player fallback
 │   └── subprocess.rs           # waits for a helper program, up to a deadline
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
-│   ├── doctor.rs               # how `doctor` finds programs on PATH
+│   ├── doctor.rs               # what `doctor` reports for a given setup
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh

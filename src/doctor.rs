@@ -32,12 +32,19 @@ pub fn hook_registered_for(
     Ok(found)
 }
 
-/// The tracking hooks that aren't registered for `expected_command`.
-fn missing_tracking_hooks(settings_json: &str, expected_command: &str) -> Vec<&'static str> {
-    crate::sessions::TRACKING_EVENTS
-        .into_iter()
-        .filter(|e| hook_registered_for(settings_json, expected_command, e) != Ok(true))
-        .collect()
+/// The tracking hooks that aren't registered for `expected_command`. Err if
+/// settings.json doesn't parse: then nothing is known about the hooks.
+fn missing_tracking_hooks(
+    settings_json: &str,
+    expected_command: &str,
+) -> Result<Vec<&'static str>, String> {
+    let mut missing = Vec::new();
+    for event in crate::sessions::TRACKING_EVENTS {
+        if !hook_registered_for(settings_json, expected_command, event)? {
+            missing.push(event);
+        }
+    }
+    Ok(missing)
 }
 
 /// The hook command install.sh registers, and Claude Code's settings file.
@@ -52,7 +59,8 @@ fn hook_paths() -> (String, String) {
 /// Whether every hook that tracks waiting sessions is registered.
 pub fn tracking_hooks_registered() -> bool {
     let (command, settings) = hook_paths();
-    std::fs::read_to_string(settings).is_ok_and(|s| missing_tracking_hooks(&s, &command).is_empty())
+    std::fs::read_to_string(settings)
+        .is_ok_and(|s| missing_tracking_hooks(&s, &command).is_ok_and(|m| m.is_empty()))
 }
 
 /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` == "1" in settings.json.
@@ -210,12 +218,45 @@ pub fn extension_version_check(
     }
 }
 
+/// The doctor line for the desktop: `(ok, note)`, where `ok = false` prints a
+/// WARN. On any other desktop than GNOME, alerts don't try to raise the window.
+fn desktop_check(current_desktop: Option<&str>) -> (bool, String) {
+    let found = match current_desktop {
+        Some(d) if !d.is_empty() => format!("is \"{d}\""),
+        _ => "isn't set".to_string(),
+    };
+    (
+        crate::focus::is_gnome(current_desktop),
+        format!("auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP {found}"),
+    )
+}
+
 fn extension_enabled() -> bool {
     Command::new("gnome-extensions")
         .args(["list", "--enabled"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("focus-by-pid@claude.local"))
         .unwrap_or(false)
+}
+
+/// A TOML error with its reason right after the position, then the quoted line
+/// from the file. toml prints the reason last, on lines of its own that aren't
+/// indented, and the settings window drops those.
+fn describe_toml_error(e: &toml::de::Error) -> String {
+    let reason = match e.message().trim() {
+        // toml gives none for e.g. `mode =` at the very end of the file.
+        "" => "unexpected character or end of file".to_string(),
+        message => message.lines().collect::<Vec<_>>().join(", "),
+    };
+    let full = e.to_string();
+    let before_reason = full
+        .trim_end()
+        .strip_suffix(e.message().trim_end())
+        .unwrap_or_default();
+    match before_reason.trim_end().split_once('\n') {
+        Some((position, excerpt)) => format!("{position}: {reason}\n{excerpt}"),
+        None => reason,
+    }
 }
 
 fn line(ok: bool, label: &str, fix: &str) {
@@ -237,22 +278,30 @@ fn warn_line(ok: bool, label: &str, note: &str) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("claude-focus doctor\n");
 
-    // Config parses (tolerant — prints the exact error, never panics). Keep the
-    // effective Config to reuse for the sound-file leg.
+    // The config can be read and parses (prints the error, never panics). The
+    // checks below judge `effective`: the defaults when it doesn't, as alerts do.
     let cfg_path = crate::config::config_path();
-    let effective: crate::config::Config = match std::fs::read_to_string(&cfg_path) {
-        Ok(c) => match toml::from_str(&c) {
+    let effective: crate::config::Config = match crate::config_cmd::read_config(&cfg_path) {
+        Ok(Some(c)) => match toml::from_str(&c) {
             Ok(cfg) => {
                 line(true, "config parses", "");
                 cfg
             }
             Err(e) => {
-                line(false, "config parses", &format!("fix the TOML error: {e}"));
+                line(
+                    false,
+                    "config parses",
+                    &format!("fix the TOML error: {}", describe_toml_error(&e)),
+                );
                 crate::config::Config::default()
             }
         },
-        Err(_) => {
+        Ok(None) => {
             line(true, "config parses (none yet — defaults in use)", "");
+            crate::config::Config::default()
+        }
+        Err(e) => {
+            line(false, "config parses", &e);
             crate::config::Config::default()
         }
     };
@@ -281,6 +330,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // The desktop allows auto-focus, unless the user chose notifications only.
+    if effective.mode != crate::config::Mode::NotifyOnly {
+        let (ok, note) = desktop_check(crate::focus::current_desktop().as_deref());
+        warn_line(ok, "desktop is GNOME", &note);
+    }
+
     // Dependencies on PATH.
     let gdbus = on_path("gdbus");
     line(
@@ -292,15 +347,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|(prog, _)| *prog)
         .find(|prog| on_path(prog));
-    let player_label = match player {
-        Some(p) => format!("sound player on PATH ({p})"),
-        None => "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)".to_string(),
-    };
-    line(
-        player.is_some(),
-        &player_label,
-        "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
-    );
+    match player {
+        Some(p) => line(true, &format!("sound player on PATH ({p})"), ""),
+        None if effective.play_sound => line(
+            false,
+            "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)",
+            "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
+        ),
+        None => {} // sound is off, so none is needed
+    }
     line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 
     // Extension reachable over D-Bus (depends on gdbus; report once).
@@ -354,15 +409,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(_) => {} // already reported by the Notification parse above
             }
             if effective.waiting_list {
-                let missing = missing_tracking_hooks(&s, &expected_command);
-                warn_line(
-                    missing.is_empty(),
-                    "hooks for the list of waiting sessions registered",
-                    &format!(
-                        "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
-                        missing.join(", ")
-                    ),
-                );
+                // A parse error was already reported by the Notification parse above.
+                if let Ok(missing) = missing_tracking_hooks(&s, &expected_command) {
+                    warn_line(
+                        missing.is_empty(),
+                        "hooks for the list of waiting sessions registered",
+                        &format!(
+                            "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                            missing.join(", ")
+                        ),
+                    );
+                }
             }
             match disable_title_env_set(&s) {
                 Ok(true) => warn_line(true, "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set", ""),
@@ -531,5 +588,49 @@ mod tests {
             disable_title_env_set(r#"{"env":{"CLAUDE_CODE_DISABLE_TERMINAL_TITLE":"0"}}"#),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn missing_tracking_hooks_does_not_judge_broken_json() {
+        assert!(super::missing_tracking_hooks("{ not json", EXPECTED).is_err());
+        assert_eq!(
+            super::missing_tracking_hooks("{}", EXPECTED),
+            Ok(crate::sessions::TRACKING_EVENTS.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_toml_reason_over_several_lines_stays_next_to_the_position() {
+        let e = toml::from_str::<crate::config::Config>("[ broken\n").unwrap_err();
+        assert!(e.message().contains('\n'), "{e:?}");
+        let text = super::describe_toml_error(&e);
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("TOML parse error at line 1, column "),
+            "{text}"
+        );
+        assert!(
+            first.ends_with(&format!(": {}", e.message().replace('\n', ", "))),
+            "{text}"
+        );
+        assert!(text.contains("1 | [ broken"), "{text}");
+    }
+
+    #[test]
+    fn a_toml_error_without_a_reason_still_says_something() {
+        let e = toml::from_str::<crate::config::Config>("mode =").unwrap_err();
+        assert_eq!(e.message(), "");
+        let text = super::describe_toml_error(&e);
+        assert_eq!(
+            text.lines().next(),
+            Some("TOML parse error at line 1, column 7: unexpected character or end of file")
+        );
+        assert!(text.contains("1 | mode ="), "{text}");
+    }
+
+    #[test]
+    fn a_toml_error_without_a_position_is_its_reason() {
+        let e = <toml::de::Error as serde::de::Error>::custom("no position");
+        assert_eq!(super::describe_toml_error(&e), "no position");
     }
 }
