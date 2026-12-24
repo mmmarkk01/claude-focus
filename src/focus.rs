@@ -28,7 +28,8 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// The backend was asked, but the call failed/timed out.
+    /// From a `Focuser`: the backend was asked, but the call failed/timed out.
+    /// `dispatch` also uses it when it wanted no focus or didn't wait for the result.
     Unavailable,
     /// There is no backend to ask here, so nothing was tried. Holds what is
     /// missing, from `missing_for_focus`.
