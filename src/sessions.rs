@@ -679,14 +679,19 @@ pub fn focus(cmd: FocusCmd) -> Result<(), String> {
         println!("{v}");
         return Ok(());
     }
-    match detect_focuser().focus(&target) {
-        FocusOutcome::Raised | FocusOutcome::AlreadyFocused => Ok(()),
-        FocusOutcome::NotFound => Err("couldn't find that session's terminal window".into()),
+    let problem = match detect_focuser().focus(&target) {
+        FocusOutcome::Raised | FocusOutcome::AlreadyFocused => return Ok(()),
+        FocusOutcome::NotFound => "couldn't find that session's terminal window".into(),
         FocusOutcome::Unavailable => {
-            Err("the GNOME extension didn't answer (see `claude-focus doctor`)".into())
+            "the GNOME extension didn't answer (see `claude-focus doctor`)".into()
         }
-        FocusOutcome::NotAsked(missing) => Err(format!("can't raise the window: {missing}")),
-    }
+        FocusOutcome::NotAsked(missing) => format!("can't raise the window: {missing}"),
+    };
+    // Still an error with the pane showing: its window may be out of sight.
+    Err(match s.tmux {
+        Some(_) => format!("switched to its tmux pane, but {problem}"),
+        None => problem,
+    })
 }
 
 /// The session whose id is or starts with `id`.

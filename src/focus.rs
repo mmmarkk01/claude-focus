@@ -121,12 +121,17 @@ pub fn current_desktop() -> Option<String> {
     std::env::var("XDG_CURRENT_DESKTOP").ok()
 }
 
-/// Whether `current_desktop` is GNOME, the only desktop where we can raise a
-/// window. GNOME-on-X11 works too (the extension is compositor-agnostic), so we
-/// gate on the desktop, not the session type. The preflight in scripts/install.sh
-/// has the same test, and also wants Wayland.
+/// Whether `current_desktop` runs GNOME Shell, the only desktop where we can
+/// raise a window. Budgie (`Budgie:GNOME`) and GNOME Flashback
+/// (`GNOME-Flashback:GNOME`) name GNOME too, but have a shell of their own that
+/// can't load the extension. GNOME-on-X11 works too (the extension is
+/// compositor-agnostic), so we gate on the desktop, not the session type. The
+/// preflight in scripts/install.sh has the same test, and also wants Wayland.
 pub fn is_gnome(current_desktop: Option<&str>) -> bool {
-    current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
+    current_desktop.is_some_and(|d| {
+        let d = d.to_ascii_lowercase();
+        d.contains("gnome") && !d.contains("budgie") && !d.contains("gnome-flashback")
+    })
 }
 
 /// What to tell the user when `is_gnome(current_desktop)` is false.
@@ -135,7 +140,7 @@ pub fn needs_gnome(current_desktop: Option<&str>) -> String {
         Some(d) if !d.is_empty() => format!("is \"{d}\""),
         _ => "isn't set".to_string(),
     };
-    format!("it needs GNOME, and XDG_CURRENT_DESKTOP {found}")
+    format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
 }
 
 /// What the GNOME Shell extension backend lacks here, or `None` when it can be
@@ -294,11 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_desktop_that_names_gnome_is_gnome() {
-        for desktop in ["GNOME", "ubuntu:GNOME", "gnome"] {
+    fn only_a_desktop_with_gnome_shell_is_gnome() {
+        for desktop in ["GNOME", "ubuntu:GNOME", "gnome", "GNOME-Classic:GNOME"] {
             assert!(is_gnome(Some(desktop)), "{desktop}");
         }
-        for desktop in [Some("KDE"), Some(""), None] {
+        for desktop in [
+            Some("KDE"),
+            Some("Budgie:GNOME"),
+            Some("GNOME-Flashback:GNOME"),
+            Some(""),
+            None,
+        ] {
             assert!(!is_gnome(desktop), "{desktop:?}");
         }
     }
@@ -328,7 +339,9 @@ mod tests {
             ] {
                 assert_eq!(
                     missing_for_focus(desktop, gdbus),
-                    Some(format!("it needs GNOME, and XDG_CURRENT_DESKTOP {found}"))
+                    Some(format!(
+                        "it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}"
+                    ))
                 );
             }
         }
