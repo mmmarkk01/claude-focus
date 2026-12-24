@@ -6,6 +6,7 @@ use crate::focus::{
     is_unknown_method_error, parse_focus_outcome, parse_legacy_outcome, FocusOutcome, FocusTarget,
     Focuser, UNKNOWN_METHOD,
 };
+use crate::subprocess::output_by;
 
 /// The bus name we call. The extension runs inside GNOME Shell and shares its
 /// connection, so its object answers under the Shell's own name. It also owns
@@ -80,27 +81,17 @@ impl GnomeShellFocuser {
 /// Run gdbus; `Ok(stdout)` on success, `Err(stderr)` otherwise. The `Err` is
 /// empty when gdbus couldn't be started, or was killed at `CALL_LIMIT`.
 fn run_gdbus(args: &[String]) -> Result<String, String> {
-    let mut child = Command::new("gdbus")
+    let child = Command::new("gdbus")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| String::new())?;
-    let deadline = Instant::now() + CALL_LIMIT;
-    // Its few lines of output fit in the pipes, so it can exit before we read.
-    while !matches!(child.try_wait(), Ok(Some(_))) {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(String::new());
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    match child.wait_with_output() {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
-        Err(_) => Err(String::new()),
+    match output_by(child, Instant::now() + CALL_LIMIT) {
+        Some(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Some(o) => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
+        None => Err(String::new()),
     }
 }
 

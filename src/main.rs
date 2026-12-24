@@ -6,6 +6,7 @@ mod focus;
 mod notify;
 mod process_tree;
 mod sessions;
+mod subprocess;
 mod update;
 
 use config::Mode;
@@ -159,7 +160,11 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     // session's own window by its title marker, like a real notification.
     let session_id = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
     let plan = test_plan(which, &config.notify_types);
-    for (ty, in_allowlist) in plan {
+    for (i, (ty, in_allowlist)) in plan.into_iter().enumerate() {
+        // Space them out, so each one can be seen on its own.
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+        }
         let note = if in_allowlist {
             ""
         } else {
@@ -174,7 +179,6 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
             &config,
             true,
         );
-        std::thread::sleep(std::time::Duration::from_millis(800));
     }
     Ok(())
 }
@@ -271,6 +275,10 @@ fn dispatch(
     let should_focus = force || config.mode == Mode::Both || config.mode == Mode::FocusOnly;
     let should_notify = force || config.mode == Mode::Both || config.mode == Mode::NotifyOnly;
 
+    // Runs alongside the focus call below, which can take a while. `test` always
+    // alerts, so it doesn't ask.
+    let dnd = (should_notify && !force).then(notify::DndCheck::start);
+
     let outcome = if should_focus {
         let target = focus::FocusTarget {
             pid: process_tree::find_terminal_pid(),
@@ -302,7 +310,7 @@ fn dispatch(
     let suppress =
         focus::focus_suppresses_notify(&outcome, force) && process_tree::tmux_pane_is_showing();
     if should_notify && !suppress {
-        notify::send_notification(notification_type, message, cwd, config, force);
+        notify::send_notification(notification_type, message, cwd, config, dnd);
     }
 }
 
