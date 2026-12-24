@@ -79,12 +79,17 @@ fn send_prompt(
 /// Send a permission prompt to `cmd`, from `command(name, …)`; return whether
 /// the banner was sent.
 fn run_hook(name: &str, mut cmd: Command) -> bool {
+    assert!(run(&mut cmd));
+    banner_sent(name)
+}
+
+/// Send a permission prompt to `cmd`; return whether it exited well.
+fn run(cmd: &mut Command) -> bool {
     let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(PAYLOAD.as_bytes()).unwrap();
     drop(stdin);
-    assert!(child.wait().unwrap().success());
-    banner_sent(name)
+    child.wait().unwrap().success()
 }
 
 /// The binary, set to focus and notify, with a fresh `root_dir(name)` as its
@@ -171,6 +176,127 @@ fn a_hung_do_not_disturb_check_delays_the_alert_by_about_a_second() {
 }
 
 #[test]
+fn a_hung_tmux_does_not_hold_up_the_question_whether_our_pane_shows() {
+    let name = "tmux-hung-pane";
+    let mut hook = command(name, "echo '(true, true)'", DND_OFF);
+    hook.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
+    assert_hung_tmux_delays_little(name, in_tmux(name, &["kitty"], &hook));
+}
+
+#[test]
+fn a_hung_tmux_does_not_hold_up_the_search_for_the_terminal() {
+    let name = "tmux-hung-server";
+    let hook = command(name, RAISED, DND_OFF);
+    assert_hung_tmux_delays_little(name, in_tmux(name, &["kitty", "tmux: server"], &hook));
+}
+
+/// Check that `cmd` still alerts in time with a tmux that never answers.
+fn assert_hung_tmux_delays_little(name: &str, cmd: Command) {
+    stub(&root_dir(name).join("bin"), "tmux", &hang(name));
+    let start = Instant::now();
+    let sent = run_hook(name, cmd);
+    let took = start.elapsed();
+
+    assert!(took < Duration::from_secs(5), "the alert took {took:?}");
+    assert!(sent, "the alert was lost");
+    assert_hung_stub_was_stopped(name);
+}
+
+#[test]
+fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
+    let name = "tmux-clients";
+    let root = root_dir(name);
+    let asked = root.join("asked");
+    let gdbus = format!("echo \"$@\" > '{}'; {RAISED}", asked.display());
+    let mut hook = command(name, &gdbus, DND_OFF);
+    hook.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"); // so that it waits for gdbus
+    let sessions = root.join("run/claude-focus/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let session = serde_json::json!({"id": "50613d2b", "cwd": null, "pid": null,
+        "pid_start": null, "tmux": {"socket": "/tmp/tmux-stub", "pane": "%3"},
+        "precise": false, "prompted_at": null, "requests": [], "idle": true,
+        "stopped_at": 1, "last_message": null});
+    std::fs::write(sessions.join("50613d2b.json"), session.to_string()).unwrap();
+
+    // These wait until their input is closed.
+    let mut terminals = ["foot", "xterm"].map(|terminal| {
+        let mut cmd = Command::new(shell_named(name, terminal));
+        cmd.args(["-c", "read x"]).stdin(Stdio::piped());
+        cmd.spawn().unwrap()
+    });
+    let [ours, other] = [terminals[0].id(), terminals[1].id()];
+    // The one used last shows another session. Process 1 has no terminal above
+    // it, like a client over ssh.
+    let elsewhere = format!("$2 30 {other} c\\n$1 20 1 b\\n");
+    let here = format!("{elsewhere}$1 10 {ours} a\\n");
+
+    // The PIDs that are found by the hook, and by `focus` outside tmux.
+    let mut in_tmux = in_tmux(name, &["kitty", "tmux: server"], &hook);
+    let mut found = |clients: &str| {
+        let tmux = format!(
+            "case \"$*\" in
+                'display-message -p -t %3 '*' ; list-clients -F '*) printf '$1\\n{clients}';;
+                *display-message*) echo '$1';;
+                *list-clients*) printf '{clients}';;
+            esac"
+        );
+        stub(&root.join("bin"), "tmux", &tmux);
+        assert!(run(&mut in_tmux));
+        let by_hook = std::fs::read_to_string(&asked).unwrap();
+        let by_hook = by_hook.split_whitespace().rev().nth(1).unwrap().to_string();
+
+        let mut focus = Command::new(BIN);
+        focus
+            .args(["focus", "50613d2b", "--target"])
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("PATH", root.join("bin"));
+        let out = focus.output().unwrap();
+        let target: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+        (by_hook, target["pid"].to_string())
+    };
+    let here = found(&here);
+    let elsewhere = found(&elsewhere);
+
+    for terminal in &mut terminals {
+        drop(terminal.stdin.take());
+        terminal.wait().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    let both = |pid: u32| (pid.to_string(), pid.to_string());
+    assert_eq!(here, both(ours));
+    assert_eq!(elsewhere, both(0)); // no window rather than the wrong one
+}
+
+/// The `hook` as if in tmux's pane %3, started by shells with the names in
+/// `parents`, the last one directly. The first should be a terminal's name:
+/// there the search for the terminal ends. It would otherwise go on to the
+/// terminal, or the tmux server, that the tests are run in.
+fn in_tmux(name: &str, parents: &[&str], hook: &Command) -> Command {
+    let mut words = Vec::new();
+    for parent in parents {
+        words.push(shell_named(name, parent).into_os_string());
+        words.extend(["-c", "\"$@\"; exit $?", "sh"].map(Into::into));
+    }
+    words.push(BIN.into());
+    let mut cmd = Command::new(&words[0]);
+    cmd.args(&words[1..])
+        .env_clear()
+        .envs(hook.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("TMUX", "/tmp/tmux-stub,1,0")
+        .env("TMUX_PANE", "%3");
+    cmd
+}
+
+/// The path of a shell whose processes are called `process`.
+fn shell_named(name: &str, process: &str) -> PathBuf {
+    let path = root_dir(name).join(process);
+    std::os::unix::fs::symlink("/bin/sh", &path).unwrap();
+    path
+}
+
+#[test]
 fn a_dropped_alert_leaves_no_do_not_disturb_check_behind() {
     // Answer only once the check runs, so that there is one to stop.
     let name = "dnd-left";
@@ -182,20 +308,24 @@ fn a_dropped_alert_leaves_no_do_not_disturb_check_behind() {
     assert_hung_stub_was_stopped(name);
 }
 
-/// A stub body that writes its PID to `root_dir(name)/pid` and becomes a
+/// A stub body that adds its PID to `root_dir(name)/pid` and becomes a
 /// `sleep` that would outlast any limit. PATH holds only the stubs, so it needs
 /// the full path.
 fn hang(name: &str) -> String {
     let pid_file = root_dir(name).join("pid");
-    format!("echo $$ > '{}'; exec /bin/sleep 8", pid_file.display())
+    format!("echo $$ >> '{}'; exec /bin/sleep 8", pid_file.display())
 }
 
-/// Check that the `hang(name)` stub ran and is gone, then clean up.
+/// Check that the `hang(name)` stub ran once and is gone, then clean up.
 fn assert_hung_stub_was_stopped(name: &str) {
-    let pid = std::fs::read_to_string(root_dir(name).join("pid")).expect("the stub was called");
+    let pids = std::fs::read_to_string(root_dir(name).join("pid")).expect("the stub was called");
     let _ = std::fs::remove_dir_all(root_dir(name));
+    let pids: Vec<&str> = pids.lines().collect();
+    let [pid] = pids[..] else {
+        panic!("it was called {} times", pids.len()); // each call costs the time limit
+    };
     assert!(
-        !Path::new("/proc").join(pid.trim()).exists(),
+        !Path::new("/proc").join(pid).exists(),
         "it is still running"
     );
 }
@@ -210,6 +340,14 @@ fn do_not_disturb_drops_the_alert() {
     assert!(!alerts("dnd-on", DND_ON));
     assert!(alerts("dnd-off", DND_OFF));
     assert!(alerts("dnd-fails", "exit 1"));
+}
+
+#[test]
+fn do_not_disturb_drops_the_alert_even_if_the_extension_hangs() {
+    let name = "dnd-focus-hung";
+    let sent = send_prompt(name, &hang(name), DND_ON, true, None);
+    assert!(!sent, "the answer about Do Not Disturb was lost");
+    assert_hung_stub_was_stopped(name);
 }
 
 #[test]

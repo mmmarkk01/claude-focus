@@ -53,6 +53,18 @@ fn session_start_emits_terminal_sequence_and_exits_zero() {
 }
 
 #[test]
+fn a_folder_name_cannot_add_escape_sequences() {
+    let payload = r#"{"session_id":"50613d2b","cwd":"/tmp/a\u0007\u001b]52;c;aGk=\u0007b","hook_event_name":"SessionStart"}"#;
+    let (ok, stdout) = run_hook(payload);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        v["terminalSequence"].as_str().unwrap(),
+        "\u{1b}]2;claude · a]52;c;aGk=b [cf:50613d2b]\u{7}"
+    );
+}
+
+#[test]
 fn session_start_without_session_id_exits_zero_and_is_silent() {
     let payload = r#"{"cwd":"/tmp","hook_event_name":"SessionStart","source":"startup"}"#;
     let (ok, stdout) = run_hook(payload);
