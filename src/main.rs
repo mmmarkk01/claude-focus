@@ -12,6 +12,8 @@ mod update;
 use config::Mode;
 use serde::Deserialize;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::time::Duration;
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
@@ -51,6 +53,10 @@ fn main() {
         Command::List { json } => exit_on_err(sessions::list(json)),
         Command::Focus(cmd) => exit_on_err(cmd.and_then(sessions::focus)),
         Command::Hook => run(),
+        Command::AlertIfOpen { session, delay } => {
+            alert_if_open(&session, delay);
+            Ok(())
+        }
         Command::Version => {
             println!("claude-focus {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -80,10 +86,17 @@ fn exit_on_err(r: Result<(), String>) -> ! {
 #[derive(Debug)]
 enum Command {
     Hook,
+    /// Internal, so not in the help: see `alert_later`.
+    AlertIfOpen {
+        session: String,
+        delay: Duration,
+    },
     Config(Result<config_cmd::ConfigCmd, String>),
     Enable(bool),
     Update(Result<update::UpdateCmd, String>),
-    List { json: bool },
+    List {
+        json: bool,
+    },
     Focus(Result<sessions::FocusCmd, String>),
     Version,
     Test(Option<String>),
@@ -97,6 +110,13 @@ enum Command {
 fn parse_args(args: &[String]) -> Command {
     match args.first().map(|s| s.as_str()) {
         None | Some("hook") => Command::Hook,
+        Some("alert-if-open") => match (args.get(1), args.get(2).and_then(|d| d.parse().ok())) {
+            (Some(session), Some(ms)) => Command::AlertIfOpen {
+                session: session.clone(),
+                delay: Duration::from_millis(ms),
+            },
+            _ => Command::Help,
+        },
         Some("--version") | Some("-V") => Command::Version,
         Some("doctor") => Command::Doctor,
         Some("config") => Command::Config(config_cmd::parse(&args[1..])),
@@ -163,7 +183,7 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     for (i, (ty, in_allowlist)) in plan.into_iter().enumerate() {
         // Space them out, so each one can be seen on its own.
         if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(800));
+            std::thread::sleep(Duration::from_millis(800));
         }
         let note = if in_allowlist {
             ""
@@ -178,6 +198,7 @@ fn run_test(which: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
             session_id.as_deref(),
             &config,
             true,
+            std::process::id(),
         );
     }
     Ok(())
@@ -205,13 +226,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config = config::load_config();
-    sessions::record(&hook_input, config.enabled && config.waiting_list);
+    let track = config.enabled && config.waiting_list;
+    let already_alerted = sessions::record(&hook_input, track);
+    if track && hook_input.hook_event_name.as_deref() == Some("PermissionRequest") {
+        if let Some(id) = &hook_input.session_id {
+            alert_later(id, config.alert_delay_ms);
+        }
+    }
     // The other events are only for tracking.
     let is_notification = hook_input
         .hook_event_name
         .as_deref()
         .is_none_or(|e| e == "Notification");
-    if !config.enabled || !is_notification {
+    if !config.enabled || !is_notification || already_alerted {
         return Ok(());
     }
 
@@ -229,9 +256,58 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         hook_input.session_id.as_deref(),
         &config,
         false,
+        std::process::id(),
     );
 
     Ok(())
+}
+
+/// Leave a process behind that runs `alert_if_open` after `delay_ms`, so that
+/// neither the hook nor Claude waits for it. If it can't be started, Claude
+/// Code's Notification still brings the alert, about 6 s after the request.
+fn alert_later(session_id: &str, delay_ms: u32) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = std::process::Command::new(exe)
+        .args(["alert-if-open", session_id, &delay_ms.to_string()])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Wait for `delay`, then list the session and alert if what it asked for then
+/// is still open.
+fn alert_if_open(session_id: &str, delay: Duration) {
+    std::thread::sleep(delay);
+    // Read it only now: we may have been turned off in the meantime.
+    let config = config::load_config();
+    if !config.enabled || !config.waiting_list {
+        return;
+    }
+    let Some(asker) = sessions::claim_alert(session_id, delay) else {
+        return;
+    };
+    // What Claude Code calls all of them, questions and plans too.
+    let notification_type = "permission_prompt";
+    if !should_act(notification_type, &config.notify_types) {
+        return;
+    }
+    let done = dispatch(
+        notification_type,
+        "",
+        asker.cwd.as_deref(),
+        Some(session_id),
+        &config,
+        false,
+        // The hook that started us is gone, so we're no longer below Claude.
+        asker.pid.unwrap_or_else(std::process::id),
+    );
+    if !done {
+        sessions::unclaim_alert(session_id);
+    }
 }
 
 /// Whether this notification type should trigger action, given the allowlist.
@@ -264,6 +340,8 @@ fn session_start_terminal_sequence(session_id: Option<&str>, cwd: Option<&str>) 
 /// Perform the focus and/or notify actions for a notification.
 /// Shared by the real hook path (`force = false`, honors `mode`) and the
 /// `test` subcommand (`force = true`, fires BOTH legs regardless of `mode`).
+/// `pid` is a process in the terminal to focus. Returns false if there was
+/// nothing to do, because the user is already looking at the session.
 fn dispatch(
     notification_type: &str,
     message: &str,
@@ -271,7 +349,8 @@ fn dispatch(
     session_id: Option<&str>,
     config: &config::Config,
     force: bool,
-) {
+    pid: u32,
+) -> bool {
     let should_focus = force || config.mode == Mode::Both || config.mode == Mode::FocusOnly;
     let should_notify = force || config.mode == Mode::Both || config.mode == Mode::NotifyOnly;
 
@@ -281,7 +360,7 @@ fn dispatch(
 
     let outcome = if should_focus {
         let target = focus::FocusTarget {
-            pid: process_tree::find_terminal_pid(),
+            pid: process_tree::terminal_pid_from(pid),
             session_marker: focus::notification_marker(
                 session_id,
                 std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
@@ -312,6 +391,7 @@ fn dispatch(
     if should_notify && !suppress {
         notify::send_notification(notification_type, message, cwd, config, dnd);
     }
+    !suppress
 }
 
 #[cfg(test)]
@@ -346,6 +426,18 @@ mod tests {
     #[test]
     fn no_args_is_hook() {
         assert!(matches!(parse_args(&[]), Command::Hook));
+    }
+
+    #[test]
+    fn alert_if_open_wants_a_session_and_a_delay() {
+        let p = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(matches!(
+            p(&["alert-if-open", "abc", "1000"]),
+            Command::AlertIfOpen { session, delay }
+                if session == "abc" && delay == Duration::from_secs(1)
+        ));
+        assert!(matches!(p(&["alert-if-open", "abc"]), Command::Help));
+        assert!(matches!(p(&["alert-if-open", "abc", "x"]), Command::Help));
     }
 
     #[test]

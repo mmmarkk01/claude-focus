@@ -27,6 +27,12 @@ pub struct Config {
     #[serde(default = "default_timeout")]
     pub notification_timeout_ms: u32,
 
+    /// How long a permission prompt, question or plan may stay open before we
+    /// alert. Claude Code's own Notification comes about 6 s after it opened;
+    /// with a longer delay than that, we alert on the Notification.
+    #[serde(default = "default_alert_delay")]
+    pub alert_delay_ms: u32,
+
     #[serde(default)]
     pub play_sound: bool,
 
@@ -74,6 +80,10 @@ fn default_timeout() -> u32 {
     5000
 }
 
+fn default_alert_delay() -> u32 {
+    1000
+}
+
 fn default_sound_file() -> Option<String> {
     Some("/usr/share/sounds/freedesktop/stereo/bell.oga".into())
 }
@@ -85,6 +95,7 @@ impl Default for Config {
             mode: Mode::default(),
             notify_types: default_notify_types(),
             notification_timeout_ms: default_timeout(),
+            alert_delay_ms: default_alert_delay(),
             play_sound: false,
             sound_file: default_sound_file(),
             quiet_hours: None,

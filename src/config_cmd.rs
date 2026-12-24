@@ -22,11 +22,12 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "enabled",
     "mode",
     "notify_types",
     "notification_timeout_ms",
+    "alert_delay_ms",
     "play_sound",
     "sound_file",
     "quiet_hours",
@@ -37,6 +38,7 @@ pub const KEYS: [&str; 10] = [
 
 const MODES: [&str; 3] = ["both", "focus-only", "notify-only"];
 const MAX_TIMEOUT_MS: u32 = 600_000;
+const MAX_ALERT_DELAY_MS: u32 = 60_000;
 
 #[derive(Debug, PartialEq)]
 pub enum ConfigCmd {
@@ -259,16 +261,8 @@ pub fn apply_set(contents: &str, key: &str, value: &str) -> Result<String, Strin
             }
             Value::Array(arr)
         }
-        "notification_timeout_ms" => {
-            let n: u32 = value
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid timeout {value:?}: expected milliseconds"))?;
-            if n > MAX_TIMEOUT_MS {
-                return Err(format!("timeout {n} ms is too long (max {MAX_TIMEOUT_MS})"));
-            }
-            i64::from(n).into()
-        }
+        "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
+        "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
         "sound_file" => {
             if value.trim().is_empty() {
                 return Err(
@@ -291,6 +285,18 @@ pub fn apply_set(contents: &str, key: &str, value: &str) -> Result<String, Strin
     };
     set_preserving_decor(&mut doc, key, new);
     finish(doc)
+}
+
+/// A number of milliseconds from 0 to `max`; `what` names it in the error.
+fn parse_ms(what: &str, value: &str, max: u32) -> Result<i64, String> {
+    let n: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid {what} {value:?}: expected milliseconds"))?;
+    if n > max {
+        return Err(format!("{what} {n} ms is too long (max {max})"));
+    }
+    Ok(n.into())
 }
 
 /// Pure: return `contents` with `key` removed (so its default applies).
@@ -495,6 +501,17 @@ mod tests {
         );
         assert!(apply_set("", "notification_timeout_ms", "-1").is_err());
         assert!(apply_set("", "notification_timeout_ms", "999999999").is_err());
+    }
+
+    #[test]
+    fn alert_delay_bounds() {
+        let delay = |v| apply_set("", "alert_delay_ms", v).map(|c| cfg(&c).alert_delay_ms);
+        assert_eq!(delay("0"), Ok(0));
+        assert_eq!(delay("2500"), Ok(2500));
+        assert!(delay("1.5").is_err());
+        assert!(delay("60001").is_err());
+        // Configs written before this key existed get the default.
+        assert_eq!(cfg("mode = \"both\"\n").alert_delay_ms, 1000);
     }
 
     #[test]

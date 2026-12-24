@@ -46,15 +46,8 @@ fn is_tmux(name: &str) -> bool {
     name.starts_with("tmux:")
 }
 
-/// Walk the process tree from the current process upward to find the terminal PID.
+/// The terminal that `pid` runs in: walk the process tree from there upward.
 /// Tmux-aware: if we encounter a tmux server, we find the client PID and continue from there.
-pub fn find_terminal_pid() -> Option<u32> {
-    let start_pid = std::process::id();
-    let mut visited = HashSet::new();
-    walk_tree(start_pid, &mut visited)
-}
-
-/// The terminal that `pid` runs in.
 pub fn terminal_pid_from(pid: u32) -> Option<u32> {
     walk_tree(pid, &mut HashSet::new())
 }
