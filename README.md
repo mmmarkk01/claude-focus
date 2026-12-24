@@ -163,7 +163,7 @@ Claude Code emits notification
 
 To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
-If it encounters a **tmux server** in the process tree, it asks tmux for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for tmux to answer. A visited-PID set prevents infinite cycles.
+If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for tmux to answer. A visited-PID set prevents infinite cycles.
 
 If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
 

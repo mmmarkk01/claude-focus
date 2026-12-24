@@ -61,10 +61,11 @@ pub fn terminal_pid_from(pid: u32) -> Option<u32> {
     walk_tree(pid, &mut HashSet::new())
 }
 
-/// `visited` keeps a tmux client that runs inside tmux itself from leading back
-/// to where we came from.
+/// `visited` keeps tmux clients that run inside each other's sessions from
+/// leading back to where we came from.
 fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
-    while visited.insert(pid) {
+    let mut child = None;
+    loop {
         let stat = Stat::read(pid)?;
         let name = stat.name()?;
         if is_known_terminal(name) {
@@ -72,13 +73,16 @@ fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
         }
         if is_tmux_server(name) {
             // Not every client has a terminal here: think of one over ssh.
-            return tmux_client_pids()
+            return tmux_client_pids(pid, child?)
                 .into_iter()
                 .find_map(|client| walk_tree(client, visited));
         }
+        if !visited.insert(pid) {
+            return None;
+        }
+        child = Some(pid);
         pid = stat.parent()?;
     }
-    None
 }
 
 /// The one line of `/proc/<pid>/stat`, which has all we want to know about a
@@ -131,7 +135,10 @@ const SHOW_LIMIT: Duration = Duration::from_secs(10);
 
 /// What `tmux <args>` prints.
 fn tmux(args: &[&str], limit: Duration) -> Result<String> {
-    let out = output_within(Command::new("tmux").args(args), limit).context("can't run tmux")?;
+    let mut cmd = Command::new("tmux");
+    // With an empty target, tmux would take the pane from here.
+    cmd.args(args).env_remove("TMUX_PANE");
+    let out = output_within(&mut cmd, limit).context("can't run tmux")?;
     ensure!(
         out.status.success(),
         "tmux: {}",
@@ -143,19 +150,87 @@ fn tmux(args: &[&str], limit: Duration) -> Result<String> {
 /// What `pick_clients` reads.
 const CLIENT_FORMAT: &str = "#{session_id} #{client_activity} #{client_pid} #{client_name}";
 
-/// The PIDs of the tmux clients to look for our terminal from, best one first.
-/// One call asks for all of it, so a tmux that hangs costs the time limit once.
-fn tmux_client_pids() -> Vec<u32> {
-    let pane = std::env::var("TMUX_PANE").unwrap_or_default();
-    let session = ["display-message", "-p", "-t", &pane, "#{session_id}"];
+/// The PIDs of the clients of the tmux server `server` to look for the terminal
+/// of `child` from, best one first. The server started `child`.
+fn tmux_client_pids(server: u32, child: u32) -> Vec<u32> {
+    // An empty target is the session used last.
+    let target = tmux_target(server, child).unwrap_or_default();
+    // One call asks for all of it, so a tmux that hangs costs the time limit once.
+    let session = [
+        "display-message",
+        "-p",
+        "-t",
+        &target,
+        "#{pid} #{session_id}",
+    ];
     let clients = ["list-clients", "-F", CLIENT_FORMAT];
-    let Ok(answer) = tmux(&[&session[..], &[";"], &clients].concat(), HOOK_LIMIT) else {
+    let mut args = [&session[..], &[";"], &clients].concat();
+    // Without it, tmux picks a server by itself: ours, or else the default one.
+    let socket = listening_socket(server);
+    if let Some(socket) = &socket {
+        args.splice(..0, ["-S", socket]);
+    }
+    let Ok(answer) = tmux(&args, HOOK_LIMIT) else {
         return Vec::new();
     };
-    // The first line is empty when our pane is gone.
-    let (session, clients) = answer.split_once('\n').unwrap_or((&answer, ""));
+    let (first, clients) = answer.split_once('\n').unwrap_or((&answer, ""));
+    // There is no session when the pane is gone.
+    let (pid, session) = first.split_once(' ').unwrap_or((first, ""));
+    if pid.parse() != Ok(server) {
+        return Vec::new(); // another server's panes and sessions
+    }
     let clients = pick_clients(clients, session);
     clients.iter().map(|client| client.pid).collect()
+}
+
+/// Where the tmux server `server` started `child`: its pane or session.
+fn tmux_target(server: u32, child: u32) -> Option<String> {
+    let environ = fs::read(format!("/proc/{child}/environ")).unwrap_or_default();
+    let environ = String::from_utf8_lossy(&environ);
+    let theirs = |name: &str| {
+        let mut variables = environ.split('\0').filter_map(|v| v.split_once('='));
+        Some(variables.find(|(n, _)| *n == name)?.1.to_string())
+    };
+    let ours = |name: &str| std::env::var(name).ok();
+    // Some programs overwrite their environment to change their title. Ours will
+    // do as well, unless it is about another server: tmux may run inside tmux.
+    target_in(theirs).or_else(|| {
+        let tmux = ours("TMUX")?;
+        let is_same = tmux.rsplit(',').nth(1)?.parse() == Ok(server);
+        is_same.then(|| target_in(ours))?
+    })
+}
+
+/// The pane in $TMUX_PANE. A popup has none: then the session, the last part of
+/// $TMUX ("<socket>,<server pid>,<session>").
+fn target_in(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    variable("TMUX_PANE")
+        .filter(|pane| !pane.is_empty())
+        .or_else(|| Some(format!("${}", variable("TMUX")?.rsplit_once(',')?.1)))
+}
+
+/// The path of the Unix socket that `pid` listens on.
+fn listening_socket(pid: u32) -> Option<String> {
+    let files = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let open: Vec<_> = files
+        .filter_map(|f| fs::read_link(f.ok()?.path()).ok())
+        .collect();
+    let sockets = fs::read(format!("/proc/{pid}/net/unix")).ok()?;
+    let sockets = String::from_utf8_lossy(&sockets); // every program's
+    let path = sockets.lines().find_map(|line| {
+        // "<address>: <references> <protocol> <flags> <type> <state> <inode> <path>"
+        let (fields, path) = line.split_once(" /")?;
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        let [_, _, _, "00010000", _, _, inode] = fields[..] else {
+            return None; // it doesn't listen
+        };
+        let link = format!("socket:[{inode}]");
+        open.iter()
+            .any(|l| l.as_os_str() == link.as_str())
+            .then(|| format!("/{path}"))
+    })?;
+    // A path that isn't UTF-8 can't be passed on.
+    (!path.contains(char::REPLACEMENT_CHARACTER)).then_some(path)
 }
 
 /// A pane of a tmux server, as Claude Code's own environment names it.
@@ -343,6 +418,55 @@ fn lists_pane(shown: &str, pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn a_tmux_target_is_a_pane_or_else_a_session() {
+        let target = |tmux: Option<&str>, pane: Option<&str>| {
+            target_in(|name| if name == "TMUX" { tmux } else { pane }.map(str::to_string))
+        };
+        let tmux = Some("/tmp/a,b/default,42,7");
+        assert_eq!(target(tmux, Some("%3")).as_deref(), Some("%3"));
+        assert_eq!(target(None, Some("%3")).as_deref(), Some("%3"));
+        assert_eq!(target(tmux, None).as_deref(), Some("$7"));
+        assert_eq!(target(tmux, Some("")).as_deref(), Some("$7"));
+        assert_eq!(target(Some(""), None), None);
+        assert_eq!(target(None, None), None);
+    }
+
+    #[test]
+    fn a_tmux_target_comes_from_the_process_itself() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .envs([("TMUX", "/tmp/inner,1,2"), ("TMUX_PANE", "%inner")])
+            .spawn()
+            .unwrap();
+        // The child is still our own image until it has exec'd.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut target = None;
+        while target.as_deref() != Some("%inner") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            target = tmux_target(1, child.id());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(target.as_deref(), Some("%inner"));
+    }
+
+    #[test]
+    fn finds_the_socket_a_process_listens_on() {
+        let dir = std::env::temp_dir().join(format!("cf socket {}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a, b");
+        let odd = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let found = [&path, &odd].map(|path| {
+            let _listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+            listening_socket(std::process::id())
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [path.to_str().map(str::to_string), None]);
+        assert_eq!(listening_socket(std::process::id()), None);
+    }
 
     #[test]
     fn picks_the_clients_on_the_panes_session_or_else_all() {

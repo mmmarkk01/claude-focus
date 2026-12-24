@@ -235,7 +235,9 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let mut found = |clients: &str| {
         let tmux = format!(
             "case \"$*\" in
-                'display-message -p -t %3 '*' ; list-clients -F '*) printf '$1\\n{clients}';;
+                'display-message -p -t %3 '*' ; list-clients -F '*)
+                    read -r _ _ _ server _ < /proc/$PPID/stat
+                    echo \"$server $(printf '$1\\n{clients}')\";;
                 *display-message*) echo '$1';;
                 *list-clients*) printf '{clients}';;
             esac"
