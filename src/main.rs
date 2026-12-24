@@ -279,6 +279,8 @@ fn dispatch(
     // alerts, so it doesn't ask.
     let dnd = (should_notify && !force).then(notify::DndCheck::start);
 
+    // A focus request whose outcome doesn't matter; see the end.
+    let mut unanswered = None;
     let outcome = if should_focus {
         let target = focus::FocusTarget {
             pid: process_tree::find_terminal_pid(),
@@ -295,11 +297,11 @@ fn dispatch(
             // Need the result to gate notify (4.3b): synchronous, bounded call.
             focuser.focus(&target)
         } else {
-            // Nothing to gate — keep the fast fire-and-forget path. Either
+            // Nothing to gate, so don't hold up the alert. Either
             // focus-only, or no marker: then the window is only a PID guess,
             // which must not drop the alert. Extensions before v7 can still
-            // answer "already focused" to one (#68), so don't even ask.
-            focuser.focus_detached(&target);
+            // answer "already focused" to one (#68), so ignore the outcome.
+            unanswered = Some(focuser.start(&target));
             focus::FocusOutcome::Unavailable
         }
     } else {
@@ -311,6 +313,12 @@ fn dispatch(
         focus::focus_suppresses_notify(&outcome, force) && process_tree::tmux_pane_is_showing();
     if should_notify && !suppress {
         notify::send_notification(notification_type, message, cwd, config, dnd);
+    }
+
+    // The request is made by this process, so it must be out before we exit, and
+    // an older extension needs a second one after its answer to the first.
+    if let Some(pending) = unanswered {
+        pending.wait();
     }
 }
 

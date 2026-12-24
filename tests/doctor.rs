@@ -1,6 +1,8 @@
 //! What `claude-focus doctor` reports for a given setup. Runs the real binary
 //! with a PATH that holds only stubs, so there is no `sh` to ask.
 
+mod common;
+
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,6 +48,7 @@ fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_RUNTIME_DIR", home) // or `list` cleans up the real session files
+        .env("DBUS_SESSION_BUS_ADDRESS", common::address(home))
         .env("PATH", std::env::join_paths(path).expect("join PATH"));
     if let Some(d) = desktop {
         cmd.env("XDG_CURRENT_DESKTOP", d);
@@ -300,4 +303,68 @@ fn gnome_gets_no_desktop_warning() {
 fn notifications_only_gets_no_desktop_warning() {
     let dir = TestDir::new("desktop-notify-only");
     assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
+}
+
+/// Doctor's rows about the running extension, with `installed` as the version in
+/// the installed metadata.json.
+fn extension_rows(home: &Path, installed: u32) -> Vec<String> {
+    let dir = home.join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
+    std::fs::create_dir_all(&dir).expect("create extension dir");
+    std::fs::write(
+        dir.join("metadata.json"),
+        format!("{{\"version\": {installed}}}"),
+    )
+    .expect("write metadata.json");
+    let out = doctor(home);
+    let mut found = rows(&out, "extension answering on D-Bus");
+    found.extend(rows(&out, "running extension"));
+    found
+}
+
+const ANSWERING: &str = "[PASS] extension answering on D-Bus";
+const NOT_ANSWERING: &str = "[FAIL] extension answering on D-Bus | fix: log out/in or restart GNOME Shell to load the extension";
+
+#[test]
+fn a_running_extension_is_compared_with_the_installed_one() {
+    let dir = TestDir::new("extension-running");
+    common::with_extension(&dir, || (true, false));
+    assert_eq!(
+        extension_rows(&dir, 7),
+        [
+            ANSWERING,
+            "[PASS] running extension is the installed one (v7)"
+        ]
+    );
+    let found = extension_rows(&dir, 8);
+    assert!(
+        found[1].starts_with("[WARN] running extension v7 is older than the installed v8"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn an_extension_that_cannot_report_its_version_is_older() {
+    let dir = TestDir::new("extension-old");
+    common::with_old_extension(&dir);
+    let found = extension_rows(&dir, 7);
+    assert_eq!(found[0], ANSWERING);
+    assert!(
+        found[1].starts_with("[WARN] running extension is older than the installed v7"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_shell_without_the_extension_does_not_answer() {
+    let dir = TestDir::new("extension-missing");
+    common::without_extension(&dir);
+    assert_eq!(extension_rows(&dir, 7), [NOT_ANSWERING]);
+}
+
+#[test]
+fn a_missing_or_hung_bus_does_not_answer() {
+    let dir = TestDir::new("bus-missing");
+    assert_eq!(extension_rows(&dir, 7), [NOT_ANSWERING]);
+    let _bus = common::hung(&dir);
+    assert_eq!(extension_rows(&dir, 7), [NOT_ANSWERING]);
 }

@@ -1,6 +1,6 @@
 //! `claude-focus update`: check GitHub Releases for a newer version and install
 //! it. Uses the system's `curl`, `tar` and `sha256sum` (like the rest of
-//! claude-focus shells out to notify-send/gdbus) rather than bundling an HTTP
+//! claude-focus shells out to notify-send) rather than bundling an HTTP
 //! and TLS stack into the binary.
 //!
 //! Install = download the release tarball for this CPU and SHA256SUMS, verify

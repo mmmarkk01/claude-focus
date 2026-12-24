@@ -74,29 +74,14 @@ pub fn disable_title_env_set(settings_json: &str) -> Result<bool, String> {
         .unwrap_or(false))
 }
 
-use crate::dbus::{DEST, IFACE, OBJECT_PATH};
+use crate::dbus::IFACE;
 use crate::focus::on_path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// The running extension's D-Bus introspection XML, or `None` when the
 /// extension isn't loaded.
 fn dbus_introspect() -> Option<String> {
-    Command::new("gdbus")
-        .args([
-            "introspect",
-            "--session",
-            "--xml",
-            "--dest",
-            DEST,
-            "--object-path",
-            OBJECT_PATH,
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .filter(|xml| has_extension_interface(xml))
+    crate::dbus::introspect().filter(|xml| has_extension_interface(xml))
 }
 
 /// Whether introspection XML describes the extension's object. GNOME Shell
@@ -121,39 +106,7 @@ fn loaded_extension_version(introspection: &str) -> LoadedVersion {
     if !introspection.contains("\"ExtensionVersion\"") {
         return LoadedVersion::PreSelfReporting;
     }
-    Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--timeout",
-            "1",
-            "--dest",
-            DEST,
-            "--object-path",
-            OBJECT_PATH,
-            "--method",
-            &format!("{IFACE}.ExtensionVersion"),
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_uint32_reply(&String::from_utf8_lossy(&o.stdout)))
-        .map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
-}
-
-/// Parse gdbus's reply for a single `u`, e.g. `"(uint32 5,)"`.
-pub fn parse_uint32_reply(stdout: &str) -> Option<u32> {
-    stdout
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim_end_matches(',')
-        .trim()
-        .trim_start_matches("uint32")
-        .trim()
-        .parse()
-        .ok()
+    crate::dbus::extension_version().map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
 }
 
 /// The integer `version` of an extension `metadata.json`.
@@ -337,7 +290,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Dependencies on PATH.
-    let gdbus = on_path("gdbus");
     line(
         on_path("notify-send"),
         "notify-send on PATH",
@@ -356,27 +308,23 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         None => {} // sound is off, so none is needed
     }
-    line(gdbus, "gdbus on PATH", "install libglib2.0-bin");
 
-    // Extension reachable over D-Bus (depends on gdbus; report once).
-    if gdbus {
-        let introspection = dbus_introspect();
-        line(
-            introspection.is_some(),
-            "extension answering on D-Bus",
-            "log out/in or restart GNOME Shell to load the extension",
-        );
-        if let Some(xml) = introspection {
-            let home = std::env::var("HOME").unwrap_or_default();
-            let installed = std::fs::read_to_string(format!(
-                "{home}/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json"
-            ))
-            .ok()
-            .and_then(|m| metadata_version(&m));
-            let (ok, label, note) =
-                extension_version_check(loaded_extension_version(&xml), installed);
-            warn_line(ok, &label, &note);
-        }
+    // Extension reachable over D-Bus.
+    let introspection = dbus_introspect();
+    line(
+        introspection.is_some(),
+        "extension answering on D-Bus",
+        "log out/in or restart GNOME Shell to load the extension",
+    );
+    if let Some(xml) = introspection {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let installed = std::fs::read_to_string(format!(
+            "{home}/.local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json"
+        ))
+        .ok()
+        .and_then(|m| metadata_version(&m));
+        let (ok, label, note) = extension_version_check(loaded_extension_version(&xml), installed);
+        warn_line(ok, &label, &note);
     }
 
     // Extension enabled.
@@ -443,14 +391,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn parses_gdbus_uint32_reply() {
-        assert_eq!(super::parse_uint32_reply("(uint32 5,)\n"), Some(5));
-        assert_eq!(super::parse_uint32_reply("(5,)"), Some(5));
-        assert_eq!(super::parse_uint32_reply(""), None);
-        assert_eq!(super::parse_uint32_reply("(true,)"), None);
-    }
-
     #[test]
     fn reads_metadata_version() {
         assert_eq!(

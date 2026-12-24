@@ -145,7 +145,7 @@ Claude Code emits notification
                           ┌──────────────┘   │   └──────────────┐
                           ▼                  ▼                  ▼
                     ┌───────────┐    ┌──────────────┐    ┌─────────────┐
-                    │  gdbus →  │    │ notify-send  │    │  pw-play    │
+                    │  D-Bus →  │    │ notify-send  │    │  pw-play    │
                     │  GNOME    │    │ (desktop     │    │  (sound)    │
                     │  Shell    │    │  notification│    │             │
                     │  Extension│    │  )           │    │             │
@@ -185,7 +185,7 @@ If you give untrusted software access to your session bus (for example a Flatpak
 ## Requirements
 
 - **Linux** with GNOME desktop (tested on GNOME Shell 46, Ubuntu 24.04)
-- **Rust toolchain**, only when installing from source (release tarballs are prebuilt)
+- **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt)
 - **notify-send** (usually pre-installed on GNOME)
 - A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
@@ -205,7 +205,7 @@ tar xzf claude-focus-$ARCH-linux.tar.gz
 ./claude-focus/install.sh
 ```
 
-The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `gdbus`, `pw-play`) still come from your system.
+The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `pw-play`) still come from your system.
 
 **Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
@@ -522,7 +522,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 ```
 claude-focus/
 ├── LICENSE                     # MIT
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit)
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, zbus)
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
@@ -532,7 +532,7 @@ claude-focus/
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
-│   ├── dbus.rs                 # gdbus call to GNOME Shell extension
+│   ├── dbus.rs                 # D-Bus calls to the GNOME Shell extension (zbus)
 │   ├── notify.rs               # notify-send + sound player fallback
 │   └── subprocess.rs           # waits for a helper program, up to a deadline
 ├── tests/

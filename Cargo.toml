@@ -3,12 +3,19 @@ name = "claude-focus"
 version = "0.2.2"
 edition = "2021"
 license = "MIT"
+# What zbus needs.
+rust-version = "1.89"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 toml_edit = "0.22"
+zbus = { version = "6.8", default-features = false, features = ["default-rt"] }
+
+[dev-dependencies]
+# Also a D-Bus server, for the tests' fake session bus.
+zbus = { version = "6.8", default-features = false, features = ["default-rt", "p2p", "service"] }
 
 [profile.release]
 # Smaller release binaries; nothing here needs debug symbols in production.
