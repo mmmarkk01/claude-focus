@@ -28,8 +28,11 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// No usable backend, or the call failed/timed out.
+    /// The backend was asked, but the call failed/timed out.
     Unavailable,
+    /// There is no backend to ask here, so nothing was tried. Holds what is
+    /// missing, from `missing_for_focus`.
+    NotAsked(String),
 }
 
 pub trait Focuser {
@@ -125,11 +128,26 @@ pub fn is_gnome(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
 }
 
-/// Whether the GNOME Shell extension backend should be used: GNOME desktop AND
-/// `gdbus` present. Non-GNOME or no gdbus → `NoopFocuser`, so the binary never even attempts
-/// a gdbus call into the void (spec 4.1).
-pub fn should_use_gnome_shell(current_desktop: Option<&str>, gdbus_present: bool) -> bool {
-    gdbus_present && is_gnome(current_desktop)
+/// What to tell the user when `is_gnome(current_desktop)` is false.
+pub fn needs_gnome(current_desktop: Option<&str>) -> String {
+    let found = match current_desktop {
+        Some(d) if !d.is_empty() => format!("is \"{d}\""),
+        _ => "isn't set".to_string(),
+    };
+    format!("it needs GNOME, and XDG_CURRENT_DESKTOP {found}")
+}
+
+/// What the GNOME Shell extension backend lacks here, or `None` when it can be
+/// used: it takes a GNOME desktop AND `gdbus`. The desktop goes first, since
+/// installing gdbus doesn't help on another one.
+pub fn missing_for_focus(current_desktop: Option<&str>, gdbus_present: bool) -> Option<String> {
+    if !is_gnome(current_desktop) {
+        Some(needs_gnome(current_desktop))
+    } else if !gdbus_present {
+        Some("it needs gdbus, which isn't on PATH (install libglib2.0-bin)".into())
+    } else {
+        None
+    }
 }
 
 /// 4.3b: suppress the banner+sound when the target window is already focused —
@@ -138,13 +156,13 @@ pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
     !force && *outcome == FocusOutcome::AlreadyFocused
 }
 
-/// Fallback backend: no compositor integration available. Still lets the caller
-/// notify; never spawns anything.
-pub struct NoopFocuser;
+/// Fallback backend: no compositor integration available, for the reason it
+/// holds. Still lets the caller notify; never spawns anything.
+pub struct NoopFocuser(String);
 
 impl Focuser for NoopFocuser {
     fn focus(&self, _target: &FocusTarget) -> FocusOutcome {
-        FocusOutcome::Unavailable
+        FocusOutcome::NotAsked(self.0.clone())
     }
     fn focus_detached(&self, _target: &FocusTarget) {}
 }
@@ -183,10 +201,9 @@ fn may_execute(path: &Path) -> bool {
 /// extension backend; anything else → `NoopFocuser` (so the binary never even
 /// attempts a gdbus call into the void). X11/non-GNOME is Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
-    if should_use_gnome_shell(current_desktop().as_deref(), on_path("gdbus")) {
-        Box::new(crate::dbus::GnomeShellFocuser)
-    } else {
-        Box::new(NoopFocuser)
+    match missing_for_focus(current_desktop().as_deref(), on_path("gdbus")) {
+        None => Box::new(crate::dbus::GnomeShellFocuser),
+        Some(missing) => Box::new(NoopFocuser(missing)),
     }
 }
 
@@ -287,22 +304,33 @@ mod tests {
 
     #[test]
     fn gnome_desktop_with_gdbus_selects_gnome_backend() {
-        assert!(should_use_gnome_shell(Some("ubuntu:GNOME"), true));
-        assert!(should_use_gnome_shell(Some("GNOME"), true));
+        assert_eq!(missing_for_focus(Some("ubuntu:GNOME"), true), None);
+        assert_eq!(missing_for_focus(Some("GNOME"), true), None);
     }
 
     #[test]
     fn no_gdbus_never_selects_gnome_backend() {
         // Spec 4.1: with gdbus absent, do NOT attempt a gdbus call.
-        assert!(!should_use_gnome_shell(Some("ubuntu:GNOME"), false));
+        let missing = missing_for_focus(Some("ubuntu:GNOME"), false).unwrap();
+        assert!(missing.contains("gdbus"), "{missing}");
     }
 
     #[test]
     fn non_gnome_or_absent_desktop_does_not() {
-        assert!(!should_use_gnome_shell(Some("KDE"), true));
-        assert!(!should_use_gnome_shell(Some("XFCE"), true));
-        assert!(!should_use_gnome_shell(None, true));
-        assert!(!should_use_gnome_shell(Some(""), true));
+        // The desktop is the reason to give, also when gdbus is missing too.
+        for gdbus in [true, false] {
+            for (desktop, found) in [
+                (Some("KDE"), "is \"KDE\""),
+                (Some("XFCE"), "is \"XFCE\""),
+                (None, "isn't set"),
+                (Some(""), "isn't set"),
+            ] {
+                assert_eq!(
+                    missing_for_focus(desktop, gdbus),
+                    Some(format!("it needs GNOME, and XDG_CURRENT_DESKTOP {found}"))
+                );
+            }
+        }
     }
 
     #[test]
@@ -345,19 +373,21 @@ mod tests {
             FocusOutcome::Raised,
             FocusOutcome::NotFound,
             FocusOutcome::Unavailable,
+            FocusOutcome::NotAsked("no gdbus".into()),
         ] {
             assert!(!focus_suppresses_notify(&o, false));
         }
     }
 
     #[test]
-    fn noop_focuser_is_always_unavailable() {
+    fn noop_focuser_says_why_it_did_not_ask() {
         let t = FocusTarget {
             pid: Some(1),
             session_marker: None,
             duration_ms: 0,
         };
-        assert_eq!(NoopFocuser.focus(&t), FocusOutcome::Unavailable);
-        NoopFocuser.focus_detached(&t); // must not panic
+        let noop = NoopFocuser("no gdbus".into());
+        assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no gdbus".into()));
+        noop.focus_detached(&t); // must not panic
     }
 }

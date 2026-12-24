@@ -539,6 +539,7 @@ claude-focus/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── focus_cli.rs            # what `focus` says when it can't raise the window
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh

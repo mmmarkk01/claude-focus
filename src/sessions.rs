@@ -685,6 +685,7 @@ pub fn focus(cmd: FocusCmd) -> Result<(), String> {
         FocusOutcome::Unavailable => {
             Err("the GNOME extension didn't answer (see `claude-focus doctor`)".into())
         }
+        FocusOutcome::NotAsked(missing) => Err(format!("can't raise the window: {missing}")),
     }
 }
 

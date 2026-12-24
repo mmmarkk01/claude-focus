@@ -221,13 +221,12 @@ pub fn extension_version_check(
 /// The doctor line for the desktop: `(ok, note)`, where `ok = false` prints a
 /// WARN. On any other desktop than GNOME, alerts don't try to raise the window.
 fn desktop_check(current_desktop: Option<&str>) -> (bool, String) {
-    let found = match current_desktop {
-        Some(d) if !d.is_empty() => format!("is \"{d}\""),
-        _ => "isn't set".to_string(),
-    };
     (
         crate::focus::is_gnome(current_desktop),
-        format!("auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP {found}"),
+        format!(
+            "auto-focus is off: {}",
+            crate::focus::needs_gnome(current_desktop)
+        ),
     )
 }
 
