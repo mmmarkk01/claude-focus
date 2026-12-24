@@ -156,7 +156,7 @@ Claude Code emits notification
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus, on Wayland and X11 alike (on Wayland, a program outside the compositor can't raise another program's window).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
 ### Process Tree Walking (tmux-aware)
@@ -184,7 +184,7 @@ If you give untrusted software access to your session bus (for example a Flatpak
 
 ## Requirements
 
-- **Linux** with GNOME desktop (tested on GNOME Shell 46, Ubuntu 24.04)
+- **Linux** with GNOME desktop, on Wayland or X11 (tested on GNOME Shell 46, Ubuntu 24.04)
 - **Rust toolchain**, only when installing from source (release tarballs are prebuilt)
 - **notify-send** (usually pre-installed on GNOME)
 - A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
@@ -510,7 +510,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME with Wayland. `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
+- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
