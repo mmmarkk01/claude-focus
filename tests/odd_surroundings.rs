@@ -217,6 +217,22 @@ fn without_a_home_folder_nothing_is_written_elsewhere() {
 }
 
 #[test]
+fn an_empty_xdg_folder_counts_as_none() {
+    let dir = TestDir::new("empty-xdg");
+    let mut cmd = dir.claude_focus();
+    let out = cmd
+        .env("XDG_CONFIG_HOME", "")
+        .args(["config", "path"])
+        .output()
+        .expect("run it");
+    let path = dir.0.join(".config/claude-focus/config.toml");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!("{}\n", path.display())
+    );
+}
+
+#[test]
 fn the_hook_uses_the_defaults_without_a_home_folder() {
     let dir = TestDir::new("hook-no-home");
     let mut cmd = dir.claude_focus();

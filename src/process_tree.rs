@@ -65,24 +65,27 @@ pub fn terminal_pid_from(pid: u32) -> Option<u32> {
 /// leading back to where we came from.
 fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
     let mut child = None;
-    loop {
+    while !visited.contains(&pid) {
         let stat = Stat::read(pid)?;
         let name = stat.name()?;
         if is_known_terminal(name) {
             return Some(pid);
         }
         if is_tmux_server(name) {
+            let Some(clients) = tmux_client_pids(pid, child?) else {
+                visited.insert(pid); // it may hang, so it isn't asked again
+                return None;
+            };
             // Not every client has a terminal here: think of one over ssh.
-            return tmux_client_pids(pid, child?)
+            return clients
                 .into_iter()
                 .find_map(|client| walk_tree(client, visited));
         }
-        if !visited.insert(pid) {
-            return None;
-        }
+        visited.insert(pid);
         child = Some(pid);
         pid = stat.parent()?;
     }
+    None
 }
 
 /// The one line of `/proc/<pid>/stat`, which has all we want to know about a
@@ -151,8 +154,9 @@ fn tmux(args: &[&str], limit: Duration) -> Result<String> {
 const CLIENT_FORMAT: &str = "#{session_id} #{client_activity} #{client_pid} #{client_name}";
 
 /// The PIDs of the clients of the tmux server `server` to look for the terminal
-/// of `child` from, best one first. The server started `child`.
-fn tmux_client_pids(server: u32, child: u32) -> Vec<u32> {
+/// of `child` from, best one first. The server started `child`. `None` when it
+/// doesn't answer.
+fn tmux_client_pids(server: u32, child: u32) -> Option<Vec<u32>> {
     // An empty target is the session used last.
     let target = tmux_target(server, child).unwrap_or_default();
     // One call asks for all of it, so a tmux that hangs costs the time limit once.
@@ -170,17 +174,15 @@ fn tmux_client_pids(server: u32, child: u32) -> Vec<u32> {
     if let Some(socket) = &socket {
         args.splice(..0, ["-S", socket]);
     }
-    let Ok(answer) = tmux(&args, HOOK_LIMIT) else {
-        return Vec::new();
-    };
+    let answer = tmux(&args, HOOK_LIMIT).ok()?;
     let (first, clients) = answer.split_once('\n').unwrap_or((&answer, ""));
     // There is no session when the pane is gone.
     let (pid, session) = first.split_once(' ').unwrap_or((first, ""));
     if pid.parse() != Ok(server) {
-        return Vec::new(); // another server's panes and sessions
+        return None; // another server's panes and sessions
     }
     let clients = pick_clients(clients, session);
-    clients.iter().map(|client| client.pid).collect()
+    Some(clients.iter().map(|client| client.pid).collect())
 }
 
 /// Where the tmux server `server` started `child`: its pane or session.
@@ -256,23 +258,26 @@ impl TmuxPane {
         tmux(&[&["-S", &self.socket], args].concat(), SHOW_LIMIT)
     }
 
-    /// Make a client show this pane; returns that client's PID. That is the
-    /// first of `pick_clients` with a terminal here: another may be over ssh.
-    pub fn show(&self) -> Result<u32> {
+    /// Make a client show this pane; returns the terminal which that runs in. It
+    /// is the first of `pick_clients` that has one here: another may be over ssh.
+    pub fn show(&self) -> Result<Option<u32>> {
         let session = self.tmux(&["display-message", "-p", "-t", &self.pane, "#{session_id}"])?;
         let clients = self.tmux(&["list-clients", "-F", CLIENT_FORMAT])?;
         let clients = pick_clients(&clients, &session);
-        let client = clients
-            .iter()
-            .find(|client| terminal_pid_from(client.pid).is_some())
-            .or_else(|| clients.first())
+        let first = clients
+            .first()
             .context("that session's tmux isn't attached to any terminal")?;
+        let mut visited = HashSet::new();
+        let (client, terminal) = clients
+            .iter()
+            .find_map(|client| Some((client, Some(walk_tree(client.pid, &mut visited)?))))
+            .unwrap_or((first, None));
         if !client.on_session {
             self.tmux(&["switch-client", "-c", client.name, "-t", &session])?;
         }
         self.tmux(&["select-window", "-t", &self.pane])?;
         self.tmux(&["select-pane", "-t", &self.pane])?;
-        Ok(client.pid)
+        Ok(terminal)
     }
 }
 

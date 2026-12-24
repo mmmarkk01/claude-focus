@@ -4,7 +4,7 @@
 //! `gsettings`, `date`, `tmux` and `notify-send` as the only programs on PATH, so
 //! nothing reaches the desktop.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -202,6 +202,114 @@ fn assert_hung_tmux_delays_little(name: &str, cmd: Command) {
     assert_hung_stub_was_stopped(name);
 }
 
+/// Record session 50613d2b as waiting in pane %3 of a tmux server.
+fn wait_in_tmux(root: &Path) {
+    let sessions = root.join("run/claude-focus/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let session = serde_json::json!({"id": "50613d2b", "cwd": null, "pid": null,
+        "pid_start": null, "tmux": {"socket": "/tmp/tmux-stub", "pane": "%3"},
+        "precise": false, "prompted_at": null, "requests": [], "idle": true,
+        "stopped_at": 1, "last_message": null});
+    std::fs::write(sessions.join("50613d2b.json"), session.to_string()).unwrap();
+}
+
+#[test]
+fn going_to_a_session_shows_its_tmux_pane() {
+    let name = "tmux-show";
+    let root = root_dir(name);
+    let mut cmd = command(name, RAISED, DND_OFF);
+    cmd.args(["focus", "50613d2b", "--target"])
+        .env("XDG_RUNTIME_DIR", root.join("run"));
+    wait_in_tmux(&root);
+    let asked = root.join("asked");
+    // What tmux is asked to do when its only client shows `session`.
+    let mut commands = |session: &str| -> Vec<String> {
+        let tmux = format!(
+            "echo \"$*\" >> '{}'
+            case \"$*\" in
+                *display-message*) echo '$1';;
+                *list-clients*) echo '{session} 10 1 /dev/pts/9';;
+            esac",
+            asked.display()
+        );
+        stub(&root.join("bin"), "tmux", &tmux);
+        assert!(cmd.stdout(Stdio::null()).status().unwrap().success());
+        let all = std::fs::read_to_string(&asked).unwrap();
+        std::fs::remove_file(&asked).unwrap();
+        let commands = all
+            .lines()
+            .map(|c| c.strip_prefix("-S /tmp/tmux-stub ").expect(c));
+        let questions = ["display-message", "list-clients"];
+        commands
+            .filter(|c| !questions.iter().any(|q| c.starts_with(q)))
+            .map(str::to_string)
+            .collect()
+    };
+    let ours = commands("$1");
+    let other = commands("$2");
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert_eq!(ours, ["select-window -t %3", "select-pane -t %3"]);
+    assert_eq!(other[0], "switch-client -c /dev/pts/9 -t $1");
+    assert_eq!(other[1..], ours);
+}
+
+#[test]
+fn a_hung_tmux_around_ours_is_asked_only_once() {
+    let name = "tmux-around";
+    let root = root_dir(name);
+    let hook = command(name, RAISED, DND_OFF);
+    let mut hook = in_tmux(name, &["tmux: server"], &hook);
+    wait_in_tmux(&root);
+
+    // The other tmux shows our session in two panes, until its input is closed.
+    let mut around = Command::new(root.join("tmux: server"))
+        .args([
+            "-c",
+            "sleep 60 & a=$!; sleep 60 & echo $a $!; read x; kill $a $!",
+        ])
+        .env("TMUX_PANE", "%9")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut panes = String::new();
+    let mut stdout = BufReader::new(around.stdout.take().unwrap());
+    stdout.read_line(&mut panes).unwrap();
+    let client = |pid| format!("$1 10 {pid} c\\n");
+    let clients: String = panes.split_whitespace().map(client).collect();
+    let tmux = format!(
+        "case \"$*\" in
+            *' -t %9 '*) {};;
+            'display-message -p -t %3 '*' ; list-clients -F '*)
+                read -r _ _ _ server _ < /proc/$PPID/stat
+                echo \"$server $(printf '$1\\n{clients}')\";;
+            *display-message*) echo '$1';;
+            *list-clients*) printf '{clients}';;
+        esac",
+        hang(name)
+    );
+    stub(&root.join("bin"), "tmux", &tmux);
+    let times_asked = |cmd: &mut Command| {
+        assert!(run(cmd));
+        let pids = std::fs::read_to_string(root.join("pid")).unwrap_or_default();
+        let _ = std::fs::remove_file(root.join("pid"));
+        pids.lines().count()
+    };
+    let by_hook = times_asked(&mut hook);
+    let by_focus = times_asked(
+        Command::new(BIN)
+            .args(["focus", "50613d2b", "--target"])
+            .env_clear()
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("PATH", root.join("bin"))
+            .stdout(Stdio::null()),
+    );
+    drop(around.stdin.take());
+    around.wait().unwrap();
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert_eq!((by_hook, by_focus), (1, 1));
+}
+
 #[test]
 fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let name = "tmux-clients";
@@ -210,13 +318,7 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let gdbus = format!("echo \"$@\" > '{}'; {RAISED}", asked.display());
     let mut hook = command(name, &gdbus, DND_OFF);
     hook.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"); // so that it waits for gdbus
-    let sessions = root.join("run/claude-focus/sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let session = serde_json::json!({"id": "50613d2b", "cwd": null, "pid": null,
-        "pid_start": null, "tmux": {"socket": "/tmp/tmux-stub", "pane": "%3"},
-        "precise": false, "prompted_at": null, "requests": [], "idle": true,
-        "stopped_at": 1, "last_message": null});
-    std::fs::write(sessions.join("50613d2b.json"), session.to_string()).unwrap();
+    wait_in_tmux(&root);
 
     // These wait until their input is closed.
     let mut terminals = ["foot", "xterm"].map(|terminal| {
@@ -388,6 +490,52 @@ fn a_single_test_notification_ignores_do_not_disturb_and_does_not_linger() {
     assert!(sent, "the test alert was dropped");
     // The pause between notifications is 800 ms; one alone needs none.
     assert!(took < Duration::from_millis(800), "it took {took:?}");
+}
+
+#[test]
+fn a_test_without_a_type_shows_all_four() {
+    let name = "test-all";
+    let mut cmd = command(name, RAISED, DND_OFF);
+    let root = root_dir(name);
+    std::fs::write(
+        root.join("config/claude-focus/config.toml"),
+        "notify_types = [\"idle_prompt\"]\nplay_sound = false\n",
+    )
+    .unwrap();
+    let sent = root.join("all");
+    let body = format!("echo x >> '{}'", sent.display());
+    stub(&root.join("bin"), "notify-send", &body);
+    let out = cmd.arg("test").output().unwrap();
+    let count = || std::fs::read_to_string(&sent).map_or(0, |s| s.lines().count());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count() < 4 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let count = count();
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert_eq!(count, 4);
+    let forced = "  (not in your notify_types — forcing anyway)";
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "→ firing permission_prompt{forced}\n→ firing idle_prompt\n\
+             → firing elicitation_dialog{forced}\n→ firing auth_success{forced}\n"
+        )
+    );
+}
+
+#[test]
+fn a_broken_config_still_alerts_but_one_that_says_off_does_not() {
+    let alerts = |name: &str, config: &str| {
+        let cmd = command(name, RAISED, DND_OFF);
+        let file = root_dir(name).join("config/claude-focus/config.toml");
+        std::fs::write(file, config).unwrap();
+        let sent = run_hook(name, cmd);
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        sent
+    };
+    assert!(alerts("config-broken", "enabled = maybe\n"));
+    assert!(!alerts("config-off", "enabled = false\n"));
 }
 
 #[test]

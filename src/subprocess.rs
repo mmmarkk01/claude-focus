@@ -37,7 +37,8 @@ pub(crate) fn output_by(mut child: Child, deadline: Instant) -> Option<Output> {
     let stdout = read_in_background(child.stdout.take());
     let stderr = read_in_background(child.stderr.take());
     let status = loop {
-        if let Ok(Some(status)) = child.try_wait() {
+        // It isn't ours to wait for, or to kill, when we ignore SIGCHLD.
+        if let Some(status) = child.try_wait().ok()? {
             break status;
         }
         if Instant::now() >= deadline {

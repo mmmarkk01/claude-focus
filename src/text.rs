@@ -8,7 +8,7 @@ pub fn one_line(text: &str) -> Option<String> {
     const MAX: usize = 200;
     let hidden = |c: char| {
         c.is_control()
-            || matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+            || matches!(c, '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
     };
     let words: Vec<String> = text
         .split_whitespace()
@@ -45,7 +45,7 @@ mod tests {
         for name in ["👨\u{200d}👩\u{200d}👧", "می\u{200c}خواهم"] {
             assert_eq!(project_name(name).as_deref(), Some(name));
         }
-        let hidden = "a\u{200b}\u{200e}\u{200f}\u{202e}\u{feff}b";
+        let hidden = "a\u{61c}\u{200b}\u{200e}\u{200f}\u{202e}\u{feff}b";
         assert_eq!(project_name(hidden).as_deref(), Some("ab"));
     }
 
