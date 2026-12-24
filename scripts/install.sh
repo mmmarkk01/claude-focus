@@ -312,8 +312,9 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
     fi
-    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}"; then
-        echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
+    # Same test as is_gnome in src/focus.rs: Wayland and X11 both work.
+    if ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}"; then
+        echo "    [warn] auto-focus needs GNOME; desktop notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
         echo "    Aborting: install the hard requirement(s) above and re-run." >&2
