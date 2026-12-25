@@ -8,6 +8,7 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
+use crate::claude_settings::precise_matching;
 use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
 use crate::notification::NotificationType;
 use crate::output::outln;
@@ -92,19 +93,18 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
             let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
             let report = Report::new(&path, &target, read_text(&target));
             if json {
-                // By way of a `Value`, which sorts the keys.
-                outln!("{:#}", serde_json::to_value(&report)?);
+                outln!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 outln!("{report}");
             }
         }
         ConfigCmd::Path => outln!("{}", path.display()),
         ConfigCmd::Set { key, value } => {
-            update(&path, |c| apply_set(c, &key, &value))?;
+            update(&path, TEMPLATE, |c| apply_set(c, &key, &value))?;
             outln!("{key} updated");
         }
         ConfigCmd::Unset { key } => {
-            update(&path, |c| apply_unset(c, &key))?;
+            update(&path, TEMPLATE, |c| apply_unset(c, &key))?;
             outln!("{key} reset to default");
         }
     }
@@ -113,7 +113,7 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
 
 /// `on` / `off`.
 pub fn set_enabled(on: bool) -> Result<()> {
-    update(&config_path()?, |c| {
+    update(&config_path()?, TEMPLATE, |c| {
         apply_set(c, "enabled", if on { "true" } else { "false" })
     })?;
     outln!("claude-focus is {}", if on { "on" } else { "off" });
@@ -137,6 +137,9 @@ struct Report {
     /// Always there (defaults when the file is missing or broken), so the UI
     /// can render.
     config: Config,
+    /// See `claude_settings::precise_matching`. Not in `config`, because it's in
+    /// Claude Code's settings. `None` when those can't be read.
+    precise_matching: Option<bool>,
 }
 
 impl Report {
@@ -176,6 +179,7 @@ impl Report {
             error,
             warnings,
             config,
+            precise_matching: precise_matching().ok(),
         }
     }
 }
@@ -205,13 +209,13 @@ impl fmt::Display for Report {
     }
 }
 
-/// Read → transform → validate → atomic write. A missing file starts from the
-/// commented template.
-fn update(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+/// Read → transform → validate → atomic write. A missing file starts as
+/// `new_file`.
+pub fn update(path: &Path, new_file: &str, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
     // A symlinked config (dotfile managers) must stay a symlink: write to the
     // file it points at, not over the link — even if that file doesn't exist yet.
     let target = resolve_symlinks(path)?;
-    let current = read_text(&target)?.unwrap_or_else(|| TEMPLATE.to_string());
+    let current = read_text(&target)?.unwrap_or_else(|| new_file.to_string());
     let next = f(&current)?;
     write_atomic(&target, &next).with_context(|| format!("can't write {}", target.display()))
 }
@@ -383,14 +387,16 @@ fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".config.toml.{}.tmp", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
+        // Before writing: a private file must not be readable for a moment.
+        if let Ok(meta) = std::fs::metadata(path) {
+            f.set_permissions(meta.permissions())?;
+        }
         f.write_all(contents.as_bytes())?;
         f.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
         std::fs::rename(&tmp, path)
     })();
     if result.is_err() {

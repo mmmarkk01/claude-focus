@@ -1,5 +1,6 @@
 //! Integration tests for the commands the GNOME UI drives: `on`, `off`,
-//! `config get --json`, `config set`. Hermetic: each test gets its own HOME.
+//! `config get --json`, `config set`, `precise`. Hermetic: each test gets its
+//! own HOME.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -148,5 +149,77 @@ fn unreadable_config_is_an_error_not_missing() {
     let v = json(&home);
     assert_eq!(v["exists"], true);
     assert!(v["error"].is_string());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Claude Code's settings in `home`; `None` when there are none.
+fn claude_settings(home: &Path) -> Option<String> {
+    std::fs::read_to_string(home.join(".claude/settings.json")).ok()
+}
+
+#[test]
+fn precise_changes_only_its_own_line_of_claudes_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = temp_home("precise");
+    let path = home.join(".claude/settings.json");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    // The keys aren't sorted, and must stay so.
+    let off = r#"{
+  "model": "opus",
+  "env": {
+    "Z_KEY": "secret",
+    "A_KEY": "é"
+  },
+  "hooks": {}
+}
+"#;
+    let on = off.replace(
+        "\"é\"\n",
+        "\"é\",\n    \"CLAUDE_CODE_DISABLE_TERMINAL_TITLE\": \"1\"\n",
+    );
+    std::fs::write(&path, off).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(json(&home)["precise_matching"], false);
+
+    for (word, expected) in [("on", on.as_str()), ("off", off)] {
+        assert!(run(&home, &["precise", word]).status.success());
+        assert_eq!(claude_settings(&home).as_deref(), Some(expected));
+        assert_eq!(json(&home)["precise_matching"], word == "on");
+        let out = run(&home, &["precise"]).stdout;
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            format!("precise matching is {word}\n")
+        );
+    }
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn precise_works_without_claude_settings() {
+    let home = temp_home("precise-new");
+    assert!(run(&home, &["precise", "off"]).status.success());
+    assert_eq!(claude_settings(&home), None); // nothing to change
+    assert!(run(&home, &["precise", "on"]).status.success());
+    assert_eq!(json(&home)["precise_matching"], true);
+    assert!(run(&home, &["precise", "off"]).status.success());
+    assert_eq!(claude_settings(&home).as_deref(), Some("{}"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn precise_leaves_settings_it_does_not_understand_alone() {
+    let home = temp_home("precise-broken");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    for text in ["{not json", "[]", r#"{"env": "x"}"#] {
+        std::fs::write(home.join(".claude/settings.json"), text).unwrap();
+        let out = run(&home, &["precise", "on"]);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains(".claude/settings.json"), "{why}");
+        assert_eq!(claude_settings(&home).as_deref(), Some(text));
+    }
+    assert_eq!(run(&home, &["precise", "yes"]).status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1,11 +1,16 @@
 //! Claude Code's own `settings.json`: which hooks are registered in it, and
-//! whether it stops Claude from changing the terminal title.
+//! whether precise window matching is on. That needs a terminal title with our
+//! tag in it, so Claude must not set its own.
 
 use crate::dirs;
 use crate::sessions::TRACKING_EVENTS;
-use anyhow::{Context, Result};
-use serde_json::Value;
-use std::path::Path;
+use crate::{config_cmd, output::outln};
+use anyhow::{bail, Context, Result};
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// The variable that stops Claude from changing the terminal title.
+const DISABLE_TITLE: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
 
 pub struct ClaudeSettings {
     json: Value,
@@ -16,8 +21,7 @@ pub struct ClaudeSettings {
 impl ClaudeSettings {
     /// Read `~/.claude/settings.json`. `None` when it doesn't exist.
     pub fn load() -> Result<Option<Self>> {
-        let home = dirs::home().context("can't find settings.json: HOME isn't set")?;
-        let path = home.join(".claude/settings.json");
+        let (home, path) = location()?;
         let Some(text) = crate::config::read_text(&path)? else {
             return Ok(None);
         };
@@ -54,10 +58,75 @@ impl ClaudeSettings {
             .collect()
     }
 
-    /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is "1".
+    /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is "1", so whether
+    /// precise matching is on.
     pub fn disables_terminal_title(&self) -> bool {
-        self.json["env"]["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] == "1"
+        self.json["env"][DISABLE_TITLE] == "1"
     }
+}
+
+/// HOME, and where the settings are in it.
+fn location() -> Result<(PathBuf, PathBuf)> {
+    let home = dirs::home().context("can't find settings.json: HOME isn't set")?;
+    let path = home.join(".claude/settings.json");
+    Ok((home, path))
+}
+
+/// Whether precise matching is on for new sessions.
+pub fn precise_matching() -> Result<bool> {
+    Ok(ClaudeSettings::load()?.is_some_and(|s| s.disables_terminal_title()))
+}
+
+/// Parse the words after `precise`: whether to turn it on or off, or neither.
+pub fn parse_precise(args: &[String]) -> Result<Option<bool>> {
+    match args {
+        [] => Ok(None),
+        [word] if word == "on" => Ok(Some(true)),
+        [word] if word == "off" => Ok(Some(false)),
+        _ => bail!("usage: claude-focus precise [on|off]"),
+    }
+}
+
+/// Turn precise matching on or off, or tell which it is.
+pub fn precise(wanted: Option<bool>) -> Result<()> {
+    let is_on = precise_matching()?;
+    let on = wanted.unwrap_or(is_on);
+    // Don't touch the file for nothing: writing it also changes its layout.
+    if on != is_on {
+        let path = location()?.1;
+        config_cmd::update(&path, "{}", |text| {
+            with_title_disabled(text, on)
+                .with_context(|| format!("can't change {}", path.display()))
+        })?;
+    }
+    let word = if on { "on" } else { "off" };
+    if wanted.is_some() {
+        outln!("precise matching is {word} for Claude sessions that you start from now on");
+    } else {
+        outln!("precise matching is {word}");
+    }
+    Ok(())
+}
+
+/// The settings in `text`, with Claude's own terminal title disabled or not.
+fn with_title_disabled(text: &str, disabled: bool) -> Result<String> {
+    let mut settings: Map<String, Value> = serde_json::from_str(text)?;
+    let env = settings
+        .entry("env")
+        .or_insert_with(|| Map::new().into())
+        .as_object_mut()
+        .context("its \"env\" isn't an object")?;
+    if disabled {
+        env.insert(DISABLE_TITLE.into(), "1".into());
+    } else {
+        // Not `remove`, which moves the last one into its place.
+        env.shift_remove(DISABLE_TITLE);
+        if env.is_empty() {
+            settings.shift_remove("env");
+        }
+    }
+    let end = if text.ends_with('\n') { "\n" } else { "" };
+    Ok(serde_json::to_string_pretty(&settings)? + end)
 }
 
 #[cfg(test)]

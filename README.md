@@ -37,8 +37,10 @@ tagging each terminal's title with the Claude session id and matching that:
 
 ### Enabling precise matching (opt-in)
 
-The title tag only persists if Claude Code's own dynamic title is off. The
-installer asks; choosing yes sets this in `~/.claude/settings.json`:
+The title tag only persists if Claude Code's own dynamic title is off. Turn on
+*Precise window matching* in the [settings window](#turning-it-onoff-and-configuring-it),
+or run `claude-focus precise on`. The installer asks too. It applies to Claude
+sessions you start after that, and sets this in `~/.claude/settings.json`:
 
 ```json
 { "env": { "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1" } }
@@ -46,8 +48,8 @@ installer asks; choosing yes sets this in `~/.claude/settings.json`:
 
 Trade-off: you lose Claude's task-summary spinner title and get a stable
 `claude · <project> [cf:…]` title instead (which is easier to tell apart in the
-taskbar). To revert, remove that env entry. `claude-focus doctor` reports whether
-the SessionStart hook and this env var are set.
+taskbar). To revert, use the same switch or `claude-focus precise off`.
+`claude-focus doctor` reports whether the SessionStart hook and this env var are set.
 
 ### Skipping redundant alerts
 
@@ -115,6 +117,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 ```bash
 claude-focus off                      # stop alerting (the hook stays installed)
 claude-focus on
+claude-focus precise on               # precise window matching (off by default)
 claude-focus config                   # show the effective settings
 claude-focus config set mode notify-only
 claude-focus config set notify_types permission_prompt,idle_prompt

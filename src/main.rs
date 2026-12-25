@@ -74,6 +74,7 @@ fn run(command: Command) -> Result<()> {
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
+        Command::Precise(wanted) => claude_settings::precise(wanted)?,
         Command::Update(cmd) => update::run(cmd)?,
         Command::List { json } => sessions::list(json),
         Command::Focus(cmd) => sessions::focus(&cmd)?,
@@ -95,6 +96,7 @@ enum Command {
     },
     Config(config_cmd::ConfigCmd),
     Enable(bool),
+    Precise(Option<bool>),
     Update(update::UpdateCmd),
     List {
         json: bool,
@@ -132,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "focus" => Command::Focus(sessions::parse_focus(rest)?),
         "on" => Command::Enable(true),
         "off" => Command::Enable(false),
+        "precise" => Command::Precise(claude_settings::parse_precise(rest)?),
         "test" => Command::Test(rest.first().map(|t| t.as_str().into())),
         _ => Command::Help, // `--help` and `-h` too
     })
@@ -147,6 +150,7 @@ fn print_help() {
          claude-focus list       Show the sessions that are waiting for you (`--json` for scripts)\n  \
          claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
+         claude-focus precise    Precise window matching: `precise on`, `precise off`\n  \
          claude-focus update     Install the latest release (`update --check` to just look)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version\n\n\
