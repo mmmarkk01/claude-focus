@@ -27,22 +27,12 @@ const CALL_LIMIT: Duration = Duration::from_secs(1);
 const DOCTOR_LIMIT: Duration = Duration::from_secs(3);
 
 /// An answer that is still on its way.
-pub struct Pending<T> {
+struct Pending<T> {
     answer: Option<Receiver<T>>,
     deadline: Instant,
 }
 
 impl<T: Send + 'static> Pending<T> {
-    /// An answer that is already there.
-    pub fn ready(answer: T) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let _ = tx.send(answer);
-        Self {
-            answer: Some(rx),
-            deadline: Instant::now(),
-        }
-    }
-
     /// Run `work` on a thread of its own, giving it until `limit` from now.
     /// zbus can limit only the wait for a reply, but a hung bus can also hold up
     /// connecting. A thread that is out of time is left behind; it ends with the
@@ -61,7 +51,7 @@ impl<T: Send + 'static> Pending<T> {
 
     /// Wait for the answer. `None` when it isn't there by the deadline. One that
     /// has already come counts even after that.
-    pub fn wait(self) -> Option<T> {
+    fn wait(self) -> Option<T> {
         let left = self.deadline.saturating_duration_since(Instant::now());
         self.answer?.recv_timeout(left).ok()
     }
@@ -155,14 +145,13 @@ async fn highlight(
 pub struct GnomeShellFocuser;
 
 impl Focuser for GnomeShellFocuser {
-    fn start(&self, target: &FocusTarget) -> Pending<FocusOutcome> {
+    fn focus(&self, target: &FocusTarget) -> FocusOutcome {
         let marker = target.session_marker.clone().unwrap_or_default();
         let (pid, duration_ms) = (target.pid, target.duration_ms);
-        Pending::start(CALL_LIMIT, async move {
-            highlight(marker, pid, duration_ms)
-                .await
-                .unwrap_or(FocusOutcome::Unavailable)
-        })
+        Pending::start(CALL_LIMIT, highlight(marker, pid, duration_ms))
+            .wait()
+            .and_then(Result::ok)
+            .unwrap_or(FocusOutcome::Unavailable)
     }
 }
 
@@ -230,10 +219,5 @@ mod tests {
         let pending = Pending::start(Duration::from_millis(100), async { 7 });
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(pending.wait(), Some(7));
-    }
-
-    #[test]
-    fn an_answer_that_is_already_there_is_given() {
-        assert_eq!(Pending::ready(7).wait(), Some(7));
     }
 }
