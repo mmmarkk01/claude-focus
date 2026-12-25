@@ -85,6 +85,21 @@ impl Config {
         self.notify_types.contains(notification_type)
     }
 
+    /// What's wrong with each name in `notify_types` that isn't a type we know,
+    /// so most likely a typo that never matches. An empty name is no mistake:
+    /// it stands for a notification without a type.
+    pub fn notify_types_errors(&self) -> Vec<Error> {
+        self.notify_types
+            .iter()
+            .filter_map(|t| match t {
+                NotificationType::Other(name) if !name.is_empty() => {
+                    Some(NotificationType::unknown_error(name))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Why `quiet_hours` is ignored, if it is.
     pub fn quiet_hours_error(&self) -> Option<Error> {
         self.quiet_hours.as_deref()?.parse::<QuietHours>().err()
@@ -211,6 +226,29 @@ mod tests {
         assert!(!cfg.enabled);
         assert!(cfg.alerts_for(&NotificationType::IdlePrompt));
         assert!(cfg.alerts_for(&"brand_new".into()));
+    }
+
+    #[test]
+    fn a_name_that_is_no_type_is_an_error() {
+        let errors = |types: &str| -> Vec<String> {
+            parse(&format!("notify_types = [{types}]\n"))
+                .notify_types_errors()
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let expected =
+            "expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success";
+        assert_eq!(
+            errors(r#""permision_prompt", "idle_prompt", "Idle_Prompt""#),
+            [
+                format!("unknown notification type \"permision_prompt\": {expected}"),
+                format!("unknown notification type \"Idle_Prompt\": {expected}"),
+            ]
+        );
+        // These can alert: a type that `config set` doesn't take, and no type.
+        assert_eq!(errors(r#""elicitation_complete", """#), [""; 0]);
+        assert!(Config::default().notify_types_errors().is_empty());
     }
 
     #[test]

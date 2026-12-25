@@ -152,9 +152,13 @@ impl Report {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
+        let mut warnings: Vec<String> = config
+            .notify_types_errors()
+            .iter()
+            .map(|e| format!("notify_types has an {e}"))
+            .collect();
         // The hook treats a malformed window as "never quiet"; report what it
         // actually does rather than echoing the bad string back.
-        let mut warnings = Vec::new();
         if let Some(e) = config.quiet_hours_error() {
             warnings.push(format!("quiet_hours {e}, so it is ignored"));
             config.quiet_hours = None;
@@ -252,11 +256,7 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
             for t in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 ensure!(
                     NotificationType::CONFIGURABLE.contains(&t.into()),
-                    "unknown notification type {t:?}: expected any of {}",
-                    NotificationType::CONFIGURABLE
-                        .each_ref()
-                        .map(NotificationType::name)
-                        .join(", ")
+                    NotificationType::unknown_error(t)
                 );
                 if !seen.contains(&t) {
                     seen.push(t);
@@ -637,6 +637,18 @@ mod tests {
         assert!(bad_quiet["config"]["quiet_hours"].is_null());
         assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
         assert!(bad_quiet["error"].is_null());
+
+        // A misspelled type is kept in the list, but said to be unknown.
+        let typo = get_json(p, p, ok("notify_types = [\"idle_promt\"]\n"));
+        assert_eq!(
+            typo["warnings"],
+            serde_json::json!(["notify_types has an unknown notification type \"idle_promt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success"])
+        );
+        assert_eq!(
+            typo["config"]["notify_types"],
+            serde_json::json!(["idle_promt"])
+        );
+        assert!(typo["error"].is_null());
 
         let linked = get_json(p, Path::new("/dots/cf.toml"), Ok(None));
         assert_eq!(

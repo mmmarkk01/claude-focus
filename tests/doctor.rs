@@ -480,3 +480,18 @@ fn quiet_hours_that_are_ignored_are_reported() {
         ["[WARN] quiet_hours is ignored | \"22:00-24:00\" isn't \"HH:MM-HH:MM\". Set it, for example: claude-focus config set quiet_hours 22:00-08:00"]
     );
 }
+
+#[test]
+fn unknown_names_in_notify_types_are_reported() {
+    let dir = TestDir::new("notify-types");
+    let report = |types: &str| {
+        write_config(&dir, &format!("notify_types = [{types}]\n"));
+        rows(&doctor(&dir), "notify_types")
+    };
+    // The second alerts when it's in the file, though `config set` refuses it.
+    assert_eq!(report(r#""idle_prompt", "elicitation_complete""#), [""; 0]);
+    assert_eq!(
+        report(r#""permision_prompt", "idle_prompt""#),
+        ["[WARN] notify_types has an unknown name | unknown notification type \"permision_prompt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success"]
+    );
+}
