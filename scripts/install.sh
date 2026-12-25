@@ -158,10 +158,10 @@ do_hook() {
         :
     elif [ -t 0 ]; then
         echo ""
-        echo "    claude-focus can skip the banner and sound while you're looking at Claude."
-        echo "    To recognise Claude's window, it keeps a fixed title on it, for example"
-        echo "    'claude · myproject [cf:1a2b3c4d]', instead of showing what Claude is"
-        echo "    working on. You can change this later in the settings window."
+        echo "    claude-focus can skip the banner and sound when Claude's window is already"
+        echo "    in front. Downside: your terminal's title bar shows"
+        echo "    'claude · myproject [cf:1a2b3c4d]' instead of the task, like 'Fix login bug'."
+        echo "    You can change this later in the settings window."
         # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
         # `set -e` would abort the install half-done — treat it as "default N".
         read -r -p "    Skip alerts while you're looking at Claude? [y/N] " ans || true

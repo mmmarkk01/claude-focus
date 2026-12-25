@@ -119,7 +119,7 @@ class PrefsUi {
         // Claude Code itself.
         this._preciseRow = new Adw.SwitchRow({
             title: 'Skip alerts while I\'m looking at Claude',
-            subtitle: 'No banner or sound when Claude\'s window is already in front. The window then keeps a fixed title, like “claude · myproject [cf:1a2b3c4d]”, instead of showing what Claude is working on. For new Claude sessions.',
+            subtitle: 'No banner or sound when Claude\'s window is already in front. Downside: your terminal\'s title bar shows “claude · myproject [cf:1a2b3c4d]” instead of the task, like “Fix login bug”. Only for Claude sessions you start after changing this.',
         });
         this._preciseRow.connect('notify::active', () =>
             this._write(() => Cli.setPrecise(this._preciseRow.active)));
