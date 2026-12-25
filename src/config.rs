@@ -54,6 +54,8 @@ pub struct Config {
     /// Let the GNOME tile check GitHub for a newer release (about every 6
     /// hours). Manual checks (`claude-focus update --check`) work either way.
     pub check_for_updates: bool,
+    /// Write down what alerts do (see `debug_log.rs`).
+    pub debug_log: bool,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             waiting_list: true,
             waiting_details: true,
             check_for_updates: true,
+            debug_log: false,
         }
     }
 }
@@ -127,7 +130,8 @@ impl Config {
         })
     }
 
-    fn load_file() -> Result<Self> {
+    /// `load`, but with an error when the file can't be used.
+    pub fn load_file() -> Result<Self> {
         let path = config_path()?;
         match read_text(&path)? {
             Some(contents) => Self::parse(&contents)

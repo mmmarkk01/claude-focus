@@ -1,13 +1,32 @@
-//! A session bus with only GNOME Shell on it, for tests that run the real binary.
+//! Stub programs, and a session bus with only GNOME Shell on it, for tests that run
+//! the real binary.
 
 #![allow(dead_code)] // no test file uses all of it
 
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use zbus::{block_on, connection, interface, Guid};
+
+/// Make the program `name` in `dir`, a shell script that runs `body`.
+///
+/// `sh` writes the file, so no other test's fork can hold it open for writing:
+/// running it would then fail with "Text file busy".
+pub fn stub(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    let written = Command::new("sh")
+        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
+        .arg(&path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 /// What the extension answers to `HighlightBySession`; runs on every call.
 type Answer = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;

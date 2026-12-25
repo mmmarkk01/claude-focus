@@ -2,6 +2,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
+use crate::debug_log::{self, debug};
 use crate::notification::NotificationType;
 use crate::quiet_hours::parse_time;
 use crate::subprocess::{kill, output_by, output_within, start_detached};
@@ -35,8 +36,9 @@ impl DndCheck {
             .args(["get", "org.gnome.desktop.notifications", "show-banners"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(debug_log::stderr())
+            .spawn()
+            .inspect_err(|e| debug!("can't start gsettings: {e}"));
         Self {
             child: child.ok(),
             deadline: Instant::now() + DND_LIMIT,
@@ -48,10 +50,16 @@ impl DndCheck {
     /// non-GNOME, parse miss, no answer in time) ⇒ false, i.e. notify normally.
     /// Never false-suppress.
     fn active(mut self) -> bool {
-        self.child
-            .take()
-            .and_then(|child| output_by(child, self.deadline))
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "false")
+        let Some(child) = self.child.take() else {
+            return false;
+        };
+        let Some(answer) = output_by(child, self.deadline) else {
+            debug!("gsettings: no answer within {DND_LIMIT:?}");
+            return false;
+        };
+        let show_banners = String::from_utf8_lossy(&answer.stdout);
+        debug!("gsettings: show-banners is {:?}", show_banners.trim());
+        show_banners.trim() == "false"
     }
 }
 
@@ -114,6 +122,7 @@ pub fn send_notification(
 ) {
     // Auto-focus is unaffected (it lives in main::dispatch).
     if dnd.is_some_and(|d| notifications_silenced(d, config)) {
+        debug!("no banner or sound: Do Not Disturb or quiet hours");
         return;
     }
 
@@ -152,9 +161,12 @@ pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [
 
 /// Fire-and-forget the first player in `SOUND_PLAYERS` that spawns.
 fn play_sound(sound_file: &str) {
-    play_with_first_available(sound_file, |prog, args| {
+    let player = play_with_first_available(sound_file, |prog, args| {
         start_detached(Command::new(prog).args(args))
     });
+    if player.is_none() {
+        debug!("no sound: none of the players could be started");
+    }
 }
 
 /// Try each player in order until `spawn` succeeds; return the one that did.

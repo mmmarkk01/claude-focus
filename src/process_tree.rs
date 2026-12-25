@@ -1,3 +1,4 @@
+use crate::debug_log::debug;
 use crate::subprocess::output_within;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -53,7 +54,11 @@ fn is_tmux_server(name: &str) -> bool {
 /// The terminal that `pid` runs in: its nearest ancestor that is one. Inside
 /// tmux, that of a client which shows the session.
 pub fn terminal_pid_from(pid: u32) -> Option<u32> {
-    walk_tree(pid, &mut HashSet::new())
+    let terminal = walk_tree(pid, &mut HashSet::new());
+    if terminal.is_none() {
+        debug!("no known terminal above process {pid}");
+    }
+    terminal
 }
 
 /// `visited` keeps tmux clients that run inside each other's sessions from
@@ -63,6 +68,7 @@ fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
     while !visited.contains(&pid) {
         let stat = Stat::read(pid)?;
         let name = stat.name()?;
+        debug!("looking for the terminal: process {pid} is {name:?}");
         if is_known_terminal(name) {
             return Some(pid);
         }
@@ -174,6 +180,7 @@ fn tmux_client_pids(server: u32, child: u32) -> Option<Vec<u32>> {
     // There is no session when the pane is gone.
     let (pid, session) = first.split_once(' ').unwrap_or((first, ""));
     if pid.parse() != Ok(server) {
+        debug!("tmux server {pid:?} answered instead of {server}");
         return None; // another server's panes and sessions
     }
     let clients = pick_clients(clients, session);

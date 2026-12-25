@@ -1,6 +1,7 @@
 //! Where the user's files are.
 
-use std::path::PathBuf;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
 
 /// The folder that the environment variable `name` holds. `None` when it's
 /// unset or empty, which the XDG spec treats alike.
@@ -25,6 +26,19 @@ pub fn config() -> Option<PathBuf> {
 /// default.
 pub fn cache() -> Option<PathBuf> {
     ours(from_env("XDG_CACHE_HOME"), home(), ".cache")
+}
+
+/// Our folder for logs, `~/.local/state/claude-focus` by default.
+pub fn state() -> Option<PathBuf> {
+    ours(from_env("XDG_STATE_HOME"), home(), ".local/state")
+}
+
+/// Make `dir`, and the folders above it that aren't there yet, for this user only.
+pub fn create_private(dir: &Path) -> std::io::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 /// Our folder in `xdg`, or in the `default` folder of `home` without that.

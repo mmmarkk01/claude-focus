@@ -9,8 +9,8 @@
 
 mod common;
 
+use common::stub;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,20 +33,6 @@ const NO_ID: &str = r#"{"cwd":"/tmp","hook_event_name":"Notification","notificat
 struct Tmux {
     pane: Option<&'static str>,
     shown: Option<&'static str>,
-}
-
-/// `sh` writes the file, so no other test's fork can hold it open for writing:
-/// running it would then fail with "Text file busy".
-fn stub(dir: &Path, name: &str, body: &str) {
-    let path = dir.join(name);
-    let written = Command::new("sh")
-        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
-        .arg(&path)
-        .arg(body)
-        .status()
-        .unwrap();
-    assert!(written.success());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn root_dir(name: &str) -> PathBuf {

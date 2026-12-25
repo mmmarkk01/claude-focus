@@ -371,7 +371,8 @@ s.setdefault("env", {})["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
 json.dump(s, open(p, "w"))
 PY
 mkdir -p "$UH/.cache/claude-focus" && echo '{}' > "$UH/.cache/claude-focus/update-check.json"
-OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+mkdir -p "$UH/.local/state/claude-focus" && : > "$UH/.local/state/claude-focus/debug.log"
+OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
 assert_eq           "uninstall exits 0"                  "$RC" "0"
 assert_contains     "uninstall reports the hooks"        "$OUT" "Notification, SessionStart, UserPromptSubmit"
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
@@ -381,6 +382,7 @@ assert_not_contains "terminal-title override removed"    "$(cat "$UH/.claude/set
 assert_contains     "uninstall says title is back"       "$OUT" "terminal title is back"
 assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
 assert_absent       "uninstall removes the update cache" "$UH/.cache/claude-focus"
+assert_absent       "uninstall removes the debug log"    "$UH/.local/state/claude-focus"
 assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
 rm -rf "$SB"
 

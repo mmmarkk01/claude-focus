@@ -20,6 +20,9 @@ rm -rf "$EXT_DIR"
 echo "==> Removing update-check cache..."
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"
 
+echo "==> Removing the debug log..."
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/claude-focus"
+
 echo "==> Removing the list of waiting sessions..."
 rm -rf "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-focus"
 

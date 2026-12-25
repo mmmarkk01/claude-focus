@@ -36,3 +36,7 @@ waiting_details = true
 # every 6 hours; it sends nothing but the request). `claude-focus update
 # --check` works either way.
 check_for_updates = true
+
+# Write down what every alert does and why, for when one doesn't come. The log is
+# ~/.local/state/claude-focus/debug.log. It leaves out what Claude asks or says.
+debug_log = false

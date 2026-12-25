@@ -7,6 +7,8 @@
 use std::fmt::Arguments;
 use std::io::{self, ErrorKind, Write};
 
+use crate::debug_log::debug;
+
 /// `println!` for commands. It doesn't matter if nobody reads the output any
 /// more, but not being able to write it for another reason (a full disk) ends
 /// the program. The hook must not use it: see `hook_line`.
@@ -14,7 +16,8 @@ macro_rules! outln {
     ($($arg:tt)*) => { $crate::output::print_line(format_args!($($arg)*)) };
 }
 
-/// `eprintln!`, except that a message nobody can read is dropped.
+/// `eprintln!`, except that a message nobody can read is dropped. It goes in the
+/// debug log too, since nobody sees what the hook prints.
 macro_rules! errln {
     ($($arg:tt)*) => { $crate::output::print_error_line(format_args!($($arg)*)) };
 }
@@ -38,10 +41,13 @@ pub fn print_line(line: Arguments) {
 /// Behind `errln!`.
 pub fn print_error_line(line: Arguments) {
     let _ = writeln!(io::stderr(), "{line}");
+    debug!("{line}");
 }
 
-/// Print a line for Claude Code. Failing to is ignored, because the hook always
-/// exits 0.
+/// Print a line for Claude Code. Failing to is only logged, because the hook
+/// always exits 0.
 pub fn hook_line(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
+    if let Err(e) = writeln!(io::stdout(), "{line}") {
+        debug!("can't give Claude Code the title: {e}");
+    }
 }
