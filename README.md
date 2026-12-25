@@ -510,7 +510,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME with Wayland. `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
+- Auto-focus only works on GNOME with Wayland. `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -545,6 +545,7 @@ claude-focus/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── focus_cli.rs            # what `focus` says when it can't raise the window
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file

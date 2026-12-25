@@ -676,12 +676,18 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
         outln!("{v}");
         return Ok(());
     }
-    match detect_focuser().focus(&target) {
-        FocusOutcome::Raised | FocusOutcome::AlreadyFocused => Ok(()),
-        FocusOutcome::NotFound => bail!("couldn't find that session's terminal window"),
+    let problem = match detect_focuser().focus(&target) {
+        FocusOutcome::Raised | FocusOutcome::AlreadyFocused => return Ok(()),
+        FocusOutcome::NotFound => "couldn't find that session's terminal window".into(),
         FocusOutcome::Unavailable => {
-            bail!("the GNOME extension didn't answer (see `claude-focus doctor`)")
+            "the GNOME extension didn't answer (see `claude-focus doctor`)".into()
         }
+        FocusOutcome::NotAsked(missing) => format!("can't raise the window: {missing}"),
+    };
+    // Still an error with the pane showing: its window may be out of sight.
+    match s.tmux {
+        Some(_) => bail!("switched to its tmux pane, but {problem}"),
+        None => bail!("{problem}"),
     }
 }
 

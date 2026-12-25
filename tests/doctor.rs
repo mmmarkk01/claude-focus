@@ -368,12 +368,16 @@ fn another_desktop_warns_that_auto_focus_is_off() {
     for mode in ["both", "focus-only"] {
         assert_eq!(
             desktop_rows(&dir, mode, Some("KDE")),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP is \"KDE\""]
+            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+        );
+        assert_eq!(
+            desktop_rows(&dir, mode, Some("Budgie:GNOME")),
+            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"Budgie:GNOME\""]
         );
         for unset in [None, Some("")] {
             assert_eq!(
                 desktop_rows(&dir, mode, unset),
-                ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP isn't set"]
+                ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP isn't set"]
             );
         }
     }
