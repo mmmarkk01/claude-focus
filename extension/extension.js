@@ -7,6 +7,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {newestOnly} from './cliOutput.js';
 import {WaitingMenu} from './waitingMenu.js';
 import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
@@ -65,7 +66,13 @@ class FocusToggle extends QuickMenuToggle {
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         this._sound = new PopupMenu.PopupSwitchMenuItem('Play sound', false);
-        this._sound.connect('toggled', (_item, state) => ext.setValue('play_sound', state));
+        // Since GNOME 47 this signal also comes when sync() sets the switch, and
+        // writing that back could undo a change made since. Not using the
+        // signal's own value: in 47.0 it's always true.
+        this._sound.connect('toggled', () => {
+            if (!this._syncing)
+                ext.setValue('play_sound', this._sound.state);
+        });
         this.menu.addMenuItem(this._sound);
         this._test = this.menu.addAction('Send test notification', () => ext.sendTest());
 
@@ -104,6 +111,7 @@ class FocusToggle extends QuickMenuToggle {
         const cfg = ok ? state.config : null;
         this._syncing = true;
         this.checked = ok && cfg.enabled;
+        this._sound.setToggleState(ok && cfg.play_sound);
         this._syncing = false;
         if (state.status === 'missing')
             this.subtitle = 'Not installed';
@@ -123,7 +131,6 @@ class FocusToggle extends QuickMenuToggle {
         }
         if (!ok || cfg.check_for_updates === false)
             this.setUpdate(null);
-        this._sound.setToggleState(ok && cfg.play_sound);
         this._sound.setSensitive(ok);
         this._test.setSensitive(ok);
     }
@@ -163,6 +170,7 @@ export default class FocusByPidExtension extends Extension {
     _unwatch = null;
     _watchedPath = null;
     _state = {status: 'missing'};
+    _loadState = newestOnly(Cli.loadState);
     _updateTimer = 0;
 
     enable() {
@@ -278,9 +286,9 @@ export default class FocusByPidExtension extends Extension {
     // Re-read settings from the binary and update the tile. Also (re)starts
     // watching the config file so `claude-focus on/off` in a terminal shows up.
     async refresh() {
-        const state = await Cli.loadState(this._cancellable);
-        if (!this._indicator)
-            return; // disabled while we were waiting
+        const state = await this._loadState(this._cancellable);
+        if (!state || !this._indicator)
+            return; // a later refresh was faster, or disabled while we were waiting
         this._state = state;
         this._indicator.sync(state, this._syncWaiting(state));
         const paths = state.status === 'ok' ? Cli.watchPathsOf(state).join('\n') : null;

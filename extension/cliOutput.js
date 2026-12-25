@@ -28,6 +28,21 @@ export function stateOf(result) {
     return {status: 'ok', ...data};
 }
 
+// `load`, for when calls can overlap: an answer that comes in after the answer
+// to a later call is out of date, and becomes null.
+export function newestOnly(load) {
+    let calls = 0;
+    let answered = 0;
+    return async (...args) => {
+        const call = ++calls;
+        const result = await load(...args);
+        if (call < answered)
+            return null;
+        answered = call;
+        return result;
+    };
+}
+
 // `claude-focus doctor` prints "  [PASS] label" lines, with FAIL/WARN followed
 // by an indented "fix: …" or note line.
 export function parseDoctor(stdout) {
