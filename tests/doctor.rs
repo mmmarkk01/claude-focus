@@ -206,11 +206,105 @@ fn a_broken_settings_json_is_the_only_thing_said_about_hooks() {
     let out = doctor(&dir);
     let found = rows(&out, "settings.json parses");
     assert_eq!(found.len(), 1, "{out}");
-    assert!(
-        found[0].starts_with("[FAIL] settings.json parses | fix: settings.json is not valid JSON"),
-        "{found:?}"
+    let expected = format!(
+        "[FAIL] settings.json parses | fix: {}/.claude/settings.json is not valid JSON: ",
+        dir.display()
     );
+    assert!(found[0].starts_with(&expected), "{found:?}");
     assert_eq!(rows(&out, "hook"), [""; 0], "{out}");
+}
+
+#[test]
+fn a_settings_json_that_cannot_be_read_does_not_count_as_a_missing_hook() {
+    let dir = TestDir::new("settings-unreadable");
+    // A folder in its place can't be read by anyone, root included.
+    let settings = dir.join(".claude/settings.json");
+    std::fs::create_dir_all(&settings).expect("create folder at settings.json");
+    let out = doctor(&dir);
+    let found = rows(&out, "settings.json parses");
+    assert_eq!(found.len(), 1, "{out}");
+    let expected = format!(
+        "[FAIL] settings.json parses | fix: can't read {}: Is a directory",
+        settings.display()
+    );
+    assert!(found[0].starts_with(&expected), "{found:?}");
+    assert_eq!(rows(&out, "hook"), [""; 0], "{out}");
+}
+
+#[test]
+fn no_settings_json_means_the_hook_is_missing() {
+    let dir = TestDir::new("settings-none");
+    let out = doctor(&dir);
+    assert_eq!(
+        rows(&out, "hook"),
+        ["[FAIL] Notification hook registered | fix: run scripts/install.sh"]
+    );
+    assert_eq!(rows(&out, "settings.json"), [""; 0]);
+    assert!(!list_says_hooks_are_ok(&dir));
+}
+
+/// Whether `list` finds all hooks it needs. If not, the menu of waiting
+/// sessions says that the setup is incomplete.
+fn list_says_hooks_are_ok(home: &Path) -> bool {
+    let out = claude_focus(home, &[home], None, &["list", "--json"]);
+    let list: serde_json::Value = serde_json::from_str(&out).expect("list prints JSON");
+    list["hooks_ok"].as_bool().expect("hooks_ok is a bool")
+}
+
+#[test]
+fn each_hook_is_checked_on_its_own() {
+    let dir = TestDir::new("settings-one-hook");
+    let settings = serde_json::json!({"hooks": {"Notification": [{"hooks": [{
+        "type": "command",
+        "command": format!("{}/.local/bin/claude-focus", dir.display())}]}]}});
+    write_claude_settings(&dir, &settings.to_string());
+    write_config(&dir, "waiting_list = false\n");
+    // The hooks for the list aren't needed then.
+    assert_eq!(
+        rows(&doctor(&dir), "hook"),
+        [
+            "[PASS] Notification hook registered",
+            "[FAIL] SessionStart hook registered (title tagging) | fix: re-run scripts/install.sh to enable precise window matching",
+        ]
+    );
+    assert!(!list_says_hooks_are_ok(&dir));
+}
+
+#[test]
+fn registered_hooks_are_found() {
+    let dir = TestDir::new("settings-full");
+    let entry = serde_json::json!([{"hooks": [{"type": "command",
+        "command": format!("{}/.local/bin/claude-focus", dir.display())}]}]);
+    let events = [
+        "Notification",
+        "SessionStart",
+        "UserPromptSubmit",
+        "PermissionRequest",
+    ];
+    let more = ["PostToolUse", "PostToolUseFailure", "PostToolBatch", "Stop"];
+    let rest = ["SubagentStop", "Interrupt", "SessionEnd"];
+    let hooks: serde_json::Map<String, serde_json::Value> = [&events[..], &more, &rest]
+        .concat()
+        .into_iter()
+        .map(|event| (event.to_string(), entry.clone()))
+        .collect();
+    let settings = serde_json::json!({"hooks": hooks,
+        "env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"}});
+    write_claude_settings(&dir, &settings.to_string());
+    let out = doctor(&dir);
+    assert_eq!(
+        rows(&out, "hook"),
+        [
+            "[PASS] Notification hook registered",
+            "[PASS] SessionStart hook registered (title tagging)",
+            "[PASS] hooks for the list of waiting sessions registered",
+        ]
+    );
+    assert_eq!(
+        rows(&out, "TERMINAL_TITLE"),
+        ["[PASS] CLAUDE_CODE_DISABLE_TERMINAL_TITLE set"]
+    );
+    assert!(list_says_hooks_are_ok(&dir));
 }
 
 #[test]
@@ -304,4 +398,18 @@ fn gnome_gets_no_desktop_warning() {
 fn notifications_only_gets_no_desktop_warning() {
     let dir = TestDir::new("desktop-notify-only");
     assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
+}
+
+#[test]
+fn quiet_hours_that_are_ignored_are_reported() {
+    let dir = TestDir::new("quiet-hours");
+    let report = |value: &str| {
+        write_config(&dir, &format!("quiet_hours = \"{value}\"\n"));
+        rows(&doctor(&dir), "quiet_hours")
+    };
+    assert_eq!(report("22:00-08:00"), [""; 0]);
+    assert_eq!(
+        report("22:00-24:00"),
+        ["[WARN] quiet_hours is ignored | \"22:00-24:00\" isn't \"HH:MM-HH:MM\". Set it, for example: claude-focus config set quiet_hours 22:00-08:00"]
+    );
 }

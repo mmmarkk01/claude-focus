@@ -47,14 +47,16 @@ pub trait Focuser {
 /// Derive the per-window marker from a Claude `session_id`: the first 8 chars
 /// wrapped as `[cf:<id8>]`. `None` for an empty id (then matching uses the PID
 /// fallback). The bracketed form is what both the title and the matcher use, so
-/// substring matching can't collide with bare hex elsewhere in a title.
+/// substring matching can't collide with bare hex elsewhere in a title. Control
+/// characters are left out, because the title is set with an escape sequence.
 pub fn session_marker(session_id: &str) -> Option<String> {
-    let id = session_id.trim();
-    if id.is_empty() {
-        return None;
-    }
-    let short: String = id.chars().take(8).collect();
-    Some(format!("[cf:{short}]"))
+    let short: String = session_id
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(8)
+        .collect();
+    (!short.is_empty()).then(|| format!("[cf:{short}]"))
 }
 
 /// The marker to match a notification's window by: only when precise matching
@@ -83,7 +85,7 @@ pub fn precise_matching_on() -> bool {
 /// never false-suppresses).
 pub fn parse_focus_outcome(stdout: &str) -> FocusOutcome {
     let inner = stdout.trim().trim_start_matches('(').trim_end_matches(')');
-    let parts: Vec<&str> = inner.split(',').map(|p| p.trim()).collect();
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
     match (parts.first().copied(), parts.get(1).copied()) {
         (Some("true"), Some("true")) => FocusOutcome::AlreadyFocused,
         (Some("true"), Some("false")) => FocusOutcome::Raised,
@@ -184,7 +186,7 @@ pub fn on_path(cmd: &str) -> bool {
 /// `on_path` for a given `$PATH`. Unset means the folders the release build
 /// (static musl) then searches when it starts a program.
 fn on_path_in(cmd: &str, path: Option<&OsStr>) -> bool {
-    let path = path.unwrap_or(OsStr::new("/usr/local/bin:/bin:/usr/bin"));
+    let path = path.unwrap_or_else(|| OsStr::new("/usr/local/bin:/bin:/usr/bin"));
     std::env::split_paths(path).any(|dir| {
         let file = dir.join(cmd);
         file.is_file() && may_execute(&file)
@@ -229,6 +231,15 @@ mod tests {
     fn marker_none_for_empty_or_blank() {
         assert_eq!(session_marker(""), None);
         assert_eq!(session_marker("   "), None);
+    }
+
+    #[test]
+    fn marker_has_no_control_characters() {
+        assert_eq!(
+            session_marker("a\u{1b}]\u{7}bc").as_deref(),
+            Some("[cf:a]bc]")
+        );
+        assert_eq!(session_marker("\u{7}\u{1b}"), None);
     }
 
     #[test]
