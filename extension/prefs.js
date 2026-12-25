@@ -9,7 +9,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import * as Cli from './cli.js';
-import {parseDoctor} from './cliOutput.js';
+import {newestOnly, parseDoctor} from './cliOutput.js';
 
 Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 
@@ -31,6 +31,7 @@ class PrefsUi {
         this._metadata = metadata;
         this._loading = false;
         this._state = {status: 'missing'};
+        this._loadState = newestOnly(Cli.loadState);
         this._unwatch = null;
         this._watchedPath = null;
         // Changed numbers that aren't saved yet: key -> {timer, ms}.
@@ -374,7 +375,9 @@ class PrefsUi {
     // ---- State --------------------------------------------------------------
 
     async reload() {
-        const state = await Cli.loadState();
+        const state = await this._loadState();
+        if (!state)
+            return; // a later reload was faster
         this._state = state;
         const ok = state.status === 'ok';
 

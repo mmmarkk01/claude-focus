@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {URL} from 'node:url';
-import {REQUIRED_API, parseDoctor, stateOf} from '../../extension/cliOutput.js';
+import {REQUIRED_API, newestOnly, parseDoctor, stateOf} from '../../extension/cliOutput.js';
 
 // What `run` in cli.js returns once the binary has finished.
 const finished = (stdout, ok = true) => ({ok, missing: false, stdout, stderr: ''});
@@ -37,6 +37,34 @@ test('a newer API is "ui-outdated"', () => {
 test('a failed run is "outdated", whatever it printed', () => {
     assert.deepEqual(stateOf(settings({api: REQUIRED_API}, false)), {status: 'outdated'});
     assert.deepEqual(stateOf(settings({api: REQUIRED_API + 1}, false)), {status: 'outdated'});
+});
+
+// A `load` whose calls are answered by hand, in any order.
+function manualLoad() {
+    const answers = [];
+    return {answers, load: newestOnly(() => new Promise(resolve => answers.push(resolve)))};
+}
+
+test('an answer that comes in after that of a later call is dropped', async () => {
+    const {answers, load} = manualLoad();
+    const [older, newer] = [load(), load()];
+    answers[1]('new');
+    assert.equal(await newer, 'new');
+    answers[0]('old');
+    assert.equal(await older, null);
+});
+
+test('answers that come in in order are all passed on', async () => {
+    const {answers, load} = manualLoad();
+    const [first, second] = [load(), load()];
+    answers[0]('a');
+    assert.equal(await first, 'a');
+    answers[1]('b');
+    assert.equal(await second, 'b');
+});
+
+test('newestOnly passes the arguments on', async () => {
+    assert.deepEqual(await newestOnly(async (...args) => args)(1, 2), [1, 2]);
 });
 
 test('doctor lines become rows, with the fix or note of the line above', () => {

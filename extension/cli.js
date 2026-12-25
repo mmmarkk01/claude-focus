@@ -126,31 +126,55 @@ export function watchPathsOf(state) {
     return state.watch_paths ?? [state.path];
 }
 
+// What to watch to notice changes to `path`: the file itself or, while its
+// directory doesn't exist, the first directory that has to be created. Gio only
+// looks for a missing directory every few seconds, and doesn't tell when it's
+// there.
+function watchable(path) {
+    let file = Gio.File.new_for_path(path);
+    for (let dir = file.get_parent(); dir && !dir.query_exists(null); dir = dir.get_parent())
+        file = dir;
+    return file;
+}
+
 // Call `callback` (debounced) whenever any of `paths` changes, including
 // `claude-focus on/off` from a terminal and the atomic rename `config set`
-// does. Returns a function that stops watching.
+// does. Also once at the start, for a change made after the caller read the
+// files and before we were watching. Returns a function that stops watching.
 export function watchConfig(paths, callback) {
     let timeoutId = 0;
+    let monitors = [];
     const onChange = () => {
         if (timeoutId)
             GLib.source_remove(timeoutId);
         timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
             timeoutId = 0;
+            // A directory may have been created or removed. Before `callback`,
+            // so that it reads what changed until now.
+            unwatch();
+            watch();
             callback();
             return GLib.SOURCE_REMOVE;
         });
     };
-    const monitors = paths.map(path => {
-        const monitor = Gio.File.new_for_path(path)
-            .monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
-        return [monitor, monitor.connect('changed', onChange)];
-    });
-    return () => {
-        if (timeoutId)
-            GLib.source_remove(timeoutId);
+    const watch = () => {
+        monitors = paths.map(path => {
+            const monitor = watchable(path).monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
+            return [monitor, monitor.connect('changed', onChange)];
+        });
+    };
+    const unwatch = () => {
         for (const [monitor, id] of monitors) {
             monitor.disconnect(id);
             monitor.cancel();
         }
+        monitors = [];
+    };
+    watch();
+    onChange();
+    return () => {
+        if (timeoutId)
+            GLib.source_remove(timeoutId);
+        unwatch();
     };
 }
