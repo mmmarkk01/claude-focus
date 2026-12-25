@@ -44,15 +44,15 @@ test('doctor lines become rows, with the fix or note of the line above', () => {
         'claude-focus doctor',
         '',
         '  [PASS] config parses',
-        '  [FAIL] gdbus on PATH',
-        '         fix: install libglib2.0-bin',
+        '  [FAIL] notify-send on PATH',
+        '         fix: install libnotify-bin',
         '  [WARN] claude-focus is on',
         "         it's switched off",
         '',
     ].join('\n');
     assert.deepEqual(parseDoctor(stdout), [
         {level: 'PASS', label: 'config parses', note: ''},
-        {level: 'FAIL', label: 'gdbus on PATH', note: 'Fix: install libglib2.0-bin'},
+        {level: 'FAIL', label: 'notify-send on PATH', note: 'Fix: install libnotify-bin'},
         {level: 'WARN', label: 'claude-focus is on', note: "it's switched off"},
     ]);
 });

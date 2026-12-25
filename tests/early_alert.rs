@@ -1,17 +1,21 @@
 //! End-to-end: a permission prompt that stays open brings the alert after
 //! `alert_delay_ms`, without waiting for Claude Code's Notification. Runs the
-//! real binary with stub `gdbus`, `gsettings` and `notify-send` as the only
-//! programs on PATH, so nothing reaches the desktop.
+//! real binary with a session bus of its own, and stub `gsettings` and
+//! `notify-send` as the only programs on PATH, so nothing reaches the desktop.
+
+mod common;
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
-const RAISED: &str = "echo '(true, false)'";
-const LOOKING_AT_IT: &str = "echo '(true, true)'";
+/// What the extension answers: `(found, already_focused)`.
+const RAISED: fn() -> (bool, bool) = || (true, false);
 /// Long enough to answer a prompt within it, even on a busy machine.
 const DELAY: Duration = Duration::from_millis(600);
 
@@ -19,7 +23,11 @@ const DELAY: Duration = Duration::from_millis(600);
 struct Session(PathBuf);
 
 impl Session {
-    fn new(name: &str, gdbus: &str, more_config: &str) -> Self {
+    fn new(
+        name: &str,
+        answer: impl Fn() -> (bool, bool) + Send + Sync + 'static,
+        more_config: &str,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("cf-early-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let s = Session(root);
@@ -30,7 +38,7 @@ impl Session {
             "alert_delay_ms = {}\n{more_config}",
             DELAY.as_millis()
         ));
-        s.stub("gdbus", gdbus);
+        common::with_extension(&s.0, answer);
         s.stub("gsettings", "echo true");
         s.stub(
             "notify-send",
@@ -64,6 +72,7 @@ impl Session {
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .env("XDG_RUNTIME_DIR", self.0.join("run"))
             .env("XDG_CURRENT_DESKTOP", "GNOME")
+            .env("DBUS_SESSION_BUS_ADDRESS", common::address(&self.0))
             .env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1")
             .env("PATH", self.0.join("bin"));
         cmd
@@ -177,13 +186,16 @@ fn turning_it_off_within_the_delay_stops_the_alert() {
 
 #[test]
 fn looking_at_the_prompt_drops_the_first_alert_but_not_the_one_after_leaving() {
-    let s = Session::new("looking", LOOKING_AT_IT, "");
+    let looking = Arc::new(AtomicBool::new(true));
+    let already_focused = looking.clone();
+    let answer = move || (true, already_focused.load(Ordering::SeqCst));
+    let s = Session::new("looking", answer, "");
     s.ask();
     wait_past_the_delay();
     assert_eq!(s.banners(), 0);
     assert!(s.listed());
 
-    s.stub("gdbus", RAISED);
+    looking.store(false, Ordering::SeqCst);
     s.notify();
     s.wait_for_banner();
 }

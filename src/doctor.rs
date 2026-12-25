@@ -3,14 +3,14 @@
 
 use crate::claude_settings::ClaudeSettings;
 use crate::config::{config_path, read_text, Config};
-use crate::dbus::{DEST, IFACE, OBJECT_PATH};
+use crate::dbus::{self, IFACE};
 use crate::dirs;
 use crate::focus::{current_desktop, is_gnome, needs_gnome, on_path};
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
 use std::fmt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 const EXTENSION: &str = "focus-by-pid@claude.local";
 
@@ -178,31 +178,22 @@ fn check_programs(config: &Config) -> Vec<Check> {
         )),
         None => {} // sound is off, so none is needed
     }
-    checks.push(Check::fail_unless(
-        on_path("gdbus"),
-        "gdbus on PATH",
-        "install libglib2.0-bin",
-    ));
     checks
 }
 
 /// The GNOME Shell extension: loaded and up to date.
 fn check_extension() -> Vec<Check> {
-    let mut checks = Vec::new();
-    // Without gdbus there's no asking it, which `check_programs` reports.
-    if on_path("gdbus") {
-        let introspection = dbus_introspect();
-        checks.push(Check::fail_unless(
-            introspection.is_some(),
-            "extension answering on D-Bus",
-            "log out/in or restart GNOME Shell to load the extension",
+    let introspection = dbus_introspect();
+    let mut checks = vec![Check::fail_unless(
+        introspection.is_some(),
+        "extension answering on D-Bus",
+        "log out/in or restart GNOME Shell to load the extension",
+    )];
+    if let Some(xml) = introspection {
+        checks.push(check_extension_version(
+            loaded_extension_version(&xml),
+            installed_extension_version(),
         ));
-        if let Some(xml) = introspection {
-            checks.push(check_extension_version(
-                loaded_extension_version(&xml),
-                installed_extension_version(),
-            ));
-        }
     }
     checks
 }
@@ -262,22 +253,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
 /// The running extension's D-Bus introspection XML, or `None` when the
 /// extension isn't loaded.
 fn dbus_introspect() -> Option<String> {
-    Command::new("gdbus")
-        .args([
-            "introspect",
-            "--session",
-            "--xml",
-            "--dest",
-            DEST,
-            "--object-path",
-            OBJECT_PATH,
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .filter(|xml| has_extension_interface(xml))
+    dbus::introspect().filter(|xml| has_extension_interface(xml))
 }
 
 /// Whether introspection XML describes the extension's object. GNOME Shell
@@ -302,39 +278,7 @@ fn loaded_extension_version(introspection: &str) -> LoadedVersion {
     if !introspection.contains("\"ExtensionVersion\"") {
         return LoadedVersion::PreSelfReporting;
     }
-    Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--timeout",
-            "1",
-            "--dest",
-            DEST,
-            "--object-path",
-            OBJECT_PATH,
-            "--method",
-            &format!("{IFACE}.ExtensionVersion"),
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_uint32_reply(&String::from_utf8_lossy(&o.stdout)))
-        .map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
-}
-
-/// Parse gdbus's reply for a single `u`, e.g. `"(uint32 5,)"`.
-fn parse_uint32_reply(stdout: &str) -> Option<u32> {
-    stdout
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .trim_end_matches(',')
-        .trim()
-        .trim_start_matches("uint32")
-        .trim()
-        .parse()
-        .ok()
+    dbus::extension_version().map_or(LoadedVersion::QueryFailed, LoadedVersion::Reported)
 }
 
 /// The integer `version` of an extension `metadata.json`.
@@ -418,14 +362,6 @@ mod tests {
             Check::Warn { label, note } => (label, note),
             other => panic!("not a warning: {other:?}"),
         }
-    }
-
-    #[test]
-    fn parses_gdbus_uint32_reply() {
-        assert_eq!(parse_uint32_reply("(uint32 5,)\n"), Some(5));
-        assert_eq!(parse_uint32_reply("(5,)"), Some(5));
-        assert_eq!(parse_uint32_reply(""), None);
-        assert_eq!(parse_uint32_reply("(true,)"), None);
     }
 
     #[test]

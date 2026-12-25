@@ -1,11 +1,13 @@
 //! The focus abstraction: a backend-agnostic way to raise the window a Claude
 //! session lives in. Phase 4 ships one real backend (the GNOME Shell extension);
 //! Phase 5 adds one for X11 desktops other than GNOME. Everything here that is
-//! pure is unit tested; the subprocess-touching backend lives in `dbus.rs`.
+//! pure is unit tested; the backend that talks to the extension lives in `dbus.rs`.
 
 use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+
+use crate::dbus::Pending;
 
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
@@ -32,16 +34,22 @@ pub enum FocusOutcome {
     /// `dispatch` also uses it when it wanted no focus or didn't wait for the result.
     Unavailable,
     /// There is no backend to ask here, so nothing was tried. Holds what is
-    /// missing, from `missing_for_focus`.
+    /// missing, from `needs_gnome`.
     NotAsked(String),
 }
 
 pub trait Focuser {
-    /// Synchronous, bounded. Returns the outcome so the caller can gate notify.
-    fn focus(&self, target: &FocusTarget) -> FocusOutcome;
-    /// Fire-and-forget: request focus without waiting for a result. Used in
-    /// focus-only mode, where the outcome is not needed, to keep the fast path.
-    fn focus_detached(&self, target: &FocusTarget);
+    /// Request focus without waiting for the result. The process has to stay
+    /// until the answer is in (`Pending::wait`, which is bounded): if it exits
+    /// earlier, the request may never go out.
+    fn start(&self, target: &FocusTarget) -> Pending<FocusOutcome>;
+
+    /// Request focus and wait for the outcome.
+    fn focus(&self, target: &FocusTarget) -> FocusOutcome {
+        self.start(target)
+            .wait()
+            .unwrap_or(FocusOutcome::Unavailable)
+    }
 }
 
 /// Derive the per-window marker from a Claude `session_id`: the first 8 chars
@@ -80,44 +88,6 @@ pub fn precise_matching_on() -> bool {
     std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").is_ok_and(|v| v.trim() == "1")
 }
 
-/// Parse gdbus's textual reply for `HighlightBySession`, e.g. `"(true, false)"`,
-/// into a `FocusOutcome`. Anything unexpected → `Unavailable` (never panics,
-/// never false-suppresses).
-pub fn parse_focus_outcome(stdout: &str) -> FocusOutcome {
-    let inner = stdout.trim().trim_start_matches('(').trim_end_matches(')');
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    match (parts.first().copied(), parts.get(1).copied()) {
-        (Some("true"), Some("true")) => FocusOutcome::AlreadyFocused,
-        (Some("true"), Some("false")) => FocusOutcome::Raised,
-        (Some("false"), Some(_)) => FocusOutcome::NotFound,
-        _ => FocusOutcome::Unavailable,
-    }
-}
-
-/// Parse gdbus's reply for the legacy `HighlightByPid`, e.g. `"(true,)"`. That
-/// method can't tell whether the window was already focused, so a match is
-/// `Raised` — it never suppresses the banner.
-pub fn parse_legacy_outcome(stdout: &str) -> FocusOutcome {
-    let inner = stdout.trim().trim_start_matches('(').trim_end_matches(')');
-    match inner.trim_end_matches(',').trim() {
-        "true" => FocusOutcome::Raised,
-        "false" => FocusOutcome::NotFound,
-        _ => FocusOutcome::Unavailable,
-    }
-}
-
-/// Whether a failed gdbus call failed because the running extension has no
-/// such method — i.e. it predates `HighlightBySession` (the Shell still runs
-/// the old extension until the user logs out). GNOME Shell gives the same error
-/// when the extension isn't loaded at all; retrying then fails too, but at once.
-/// Other failures, such as a timeout, don't qualify.
-pub fn is_unknown_method_error(stderr: &str) -> bool {
-    stderr.contains(UNKNOWN_METHOD)
-}
-
-/// The D-Bus error name gdbus prints when the called method doesn't exist.
-pub const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
-
 /// The desktop's name from `XDG_CURRENT_DESKTOP`, e.g. `ubuntu:GNOME`.
 pub fn current_desktop() -> Option<String> {
     std::env::var("XDG_CURRENT_DESKTOP").ok()
@@ -145,19 +115,6 @@ pub fn needs_gnome(current_desktop: Option<&str>) -> String {
     format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
 }
 
-/// What the GNOME Shell extension backend lacks here, or `None` when it can be
-/// used: it takes a GNOME desktop AND `gdbus`. The desktop goes first, since
-/// installing gdbus doesn't help on another one.
-pub fn missing_for_focus(current_desktop: Option<&str>, gdbus_present: bool) -> Option<String> {
-    if !is_gnome(current_desktop) {
-        Some(needs_gnome(current_desktop))
-    } else if !gdbus_present {
-        Some("it needs gdbus, which isn't on PATH (install libglib2.0-bin)".into())
-    } else {
-        None
-    }
-}
-
 /// 4.3b: suppress the banner+sound when the target window is already focused —
 /// but never when `force` (the `test` subcommand), which must always alert.
 pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
@@ -165,20 +122,17 @@ pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
 }
 
 /// Fallback backend: no compositor integration available, for the reason it
-/// holds. Still lets the caller notify; never spawns anything.
+/// holds. Still lets the caller notify; never calls anything.
 pub struct NoopFocuser(String);
 
 impl Focuser for NoopFocuser {
-    fn focus(&self, _target: &FocusTarget) -> FocusOutcome {
-        FocusOutcome::NotAsked(self.0.clone())
+    fn start(&self, _target: &FocusTarget) -> Pending<FocusOutcome> {
+        Pending::ready(FocusOutcome::NotAsked(self.0.clone()))
     }
-    fn focus_detached(&self, _target: &FocusTarget) {}
 }
 
 /// Whether `$PATH` has a file named `cmd` that we may run. A pure filesystem scan
-/// (no subprocess), so it's cheap on the notification path, and lets
-/// `detect_focuser` avoid even attempting a gdbus call when the tool isn't
-/// installed (spec 4.1).
+/// (no subprocess).
 pub fn on_path(cmd: &str) -> bool {
     on_path_in(cmd, std::env::var_os("PATH").as_deref())
 }
@@ -205,13 +159,15 @@ fn may_execute(path: &Path) -> bool {
         .is_ok_and(|p| unsafe { access(p.as_ptr(), X_OK) } == 0)
 }
 
-/// Pick a backend from the environment. GNOME desktop + gdbus → the Shell-
-/// extension backend; anything else → `NoopFocuser` (so the binary never even
-/// attempts a gdbus call into the void). X11 desktops other than GNOME are Phase 5.
+/// Pick a backend from the environment. GNOME desktop → the Shell-extension
+/// backend; anything else → `NoopFocuser` (so the binary never even attempts a
+/// D-Bus call into the void). X11 desktops other than GNOME are Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
-    match missing_for_focus(current_desktop().as_deref(), on_path("gdbus")) {
-        None => Box::new(crate::dbus::GnomeShellFocuser),
-        Some(missing) => Box::new(NoopFocuser(missing)),
+    let desktop = current_desktop();
+    if is_gnome(desktop.as_deref()) {
+        Box::new(crate::dbus::GnomeShellFocuser)
+    } else {
+        Box::new(NoopFocuser(needs_gnome(desktop.as_deref())))
     }
 }
 
@@ -261,55 +217,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_gdbus_tuple_into_outcome() {
-        assert_eq!(parse_focus_outcome("(true, false)\n"), FocusOutcome::Raised);
-        assert_eq!(
-            parse_focus_outcome("(true, true)\n"),
-            FocusOutcome::AlreadyFocused
-        );
-        assert_eq!(
-            parse_focus_outcome("(false, false)\n"),
-            FocusOutcome::NotFound
-        );
-        // The extension never returns found=false with already_focused=true, but
-        // the wildcard arm must still classify it as NotFound (not Unavailable).
-        assert_eq!(
-            parse_focus_outcome("(false, true)\n"),
-            FocusOutcome::NotFound
-        );
-    }
-
-    #[test]
-    fn malformed_gdbus_output_is_unavailable() {
-        assert_eq!(parse_focus_outcome(""), FocusOutcome::Unavailable);
-        assert_eq!(parse_focus_outcome("nonsense"), FocusOutcome::Unavailable);
-        assert_eq!(parse_focus_outcome("(true)"), FocusOutcome::Unavailable);
-    }
-
-    #[test]
-    fn parses_legacy_highlight_by_pid_reply() {
-        assert_eq!(parse_legacy_outcome("(true,)\n"), FocusOutcome::Raised);
-        assert_eq!(parse_legacy_outcome("(false,)\n"), FocusOutcome::NotFound);
-        assert_eq!(parse_legacy_outcome(""), FocusOutcome::Unavailable);
-        assert_eq!(
-            parse_legacy_outcome("(true, true)"),
-            FocusOutcome::Unavailable
-        );
-    }
-
-    #[test]
-    fn only_unknown_method_errors_trigger_the_legacy_retry() {
-        assert!(is_unknown_method_error(
-            "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such method 'HighlightBySession'\n"
-        ));
-        assert!(!is_unknown_method_error(
-            "Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name is not activatable\n"
-        ));
-        assert!(!is_unknown_method_error("Error: Timeout was reached\n"));
-        assert!(!is_unknown_method_error(""));
-    }
-
-    #[test]
     fn only_a_desktop_with_gnome_shell_is_gnome() {
         for desktop in ["GNOME", "ubuntu:GNOME", "gnome", "GNOME-Classic:GNOME"] {
             assert!(is_gnome(Some(desktop)), "{desktop}");
@@ -326,35 +233,17 @@ mod tests {
     }
 
     #[test]
-    fn gnome_desktop_with_gdbus_selects_gnome_backend() {
-        assert_eq!(missing_for_focus(Some("ubuntu:GNOME"), true), None);
-        assert_eq!(missing_for_focus(Some("GNOME"), true), None);
-    }
-
-    #[test]
-    fn no_gdbus_never_selects_gnome_backend() {
-        // Spec 4.1: with gdbus absent, do NOT attempt a gdbus call.
-        let missing = missing_for_focus(Some("ubuntu:GNOME"), false).unwrap();
-        assert!(missing.contains("gdbus"), "{missing}");
-    }
-
-    #[test]
-    fn non_gnome_or_absent_desktop_does_not() {
-        // The desktop is the reason to give, also when gdbus is missing too.
-        for gdbus in [true, false] {
-            for (desktop, found) in [
-                (Some("KDE"), "is \"KDE\""),
-                (Some("XFCE"), "is \"XFCE\""),
-                (None, "isn't set"),
-                (Some(""), "isn't set"),
-            ] {
-                assert_eq!(
-                    missing_for_focus(desktop, gdbus),
-                    Some(format!(
-                        "it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}"
-                    ))
-                );
-            }
+    fn another_desktop_is_the_reason_to_give() {
+        for (desktop, found) in [
+            (Some("KDE"), "is \"KDE\""),
+            (Some("XFCE"), "is \"XFCE\""),
+            (None, "isn't set"),
+            (Some(""), "isn't set"),
+        ] {
+            assert_eq!(
+                needs_gnome(desktop),
+                format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
+            );
         }
     }
 
@@ -398,7 +287,7 @@ mod tests {
             FocusOutcome::Raised,
             FocusOutcome::NotFound,
             FocusOutcome::Unavailable,
-            FocusOutcome::NotAsked("no gdbus".into()),
+            FocusOutcome::NotAsked("no GNOME".into()),
         ] {
             assert!(!focus_suppresses_notify(&o, false));
         }
@@ -411,8 +300,7 @@ mod tests {
             session_marker: None,
             duration_ms: 0,
         };
-        let noop = NoopFocuser("no gdbus".into());
-        assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no gdbus".into()));
-        noop.focus_detached(&t); // must not panic
+        let noop = NoopFocuser("no GNOME".into());
+        assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no GNOME".into()));
     }
 }
