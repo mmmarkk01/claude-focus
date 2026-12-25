@@ -142,7 +142,8 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
         → attempts auto-focus via GNOME Shell extension (D-Bus)
-        → sends desktop notification via notify-send
+        → at the same time, sends desktop notification via notify-send
+          (after auto-focus with precise matching on: no alert for the session you're looking at)
         → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay)
         → always exits 0 (never blocks Claude Code)
 ```

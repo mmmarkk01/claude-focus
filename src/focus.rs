@@ -7,8 +7,6 @@ use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::dbus::Pending;
-
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is the precise per-window key embedded in the title by the SessionStart hook.
@@ -30,8 +28,7 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// From a `Focuser`: the backend was asked, but the call failed/timed out.
-    /// `dispatch` also uses it when it wanted no focus or didn't wait for the result.
+    /// The backend was asked, but the call failed/timed out.
     Unavailable,
     /// There is no backend to ask here, so nothing was tried. Holds what is
     /// missing, from `needs_gnome`.
@@ -39,17 +36,8 @@ pub enum FocusOutcome {
 }
 
 pub trait Focuser {
-    /// Request focus without waiting for the result. The process has to stay
-    /// until the answer is in (`Pending::wait`, which is bounded): if it exits
-    /// earlier, the request may never go out.
-    fn start(&self, target: &FocusTarget) -> Pending<FocusOutcome>;
-
-    /// Request focus and wait for the outcome.
-    fn focus(&self, target: &FocusTarget) -> FocusOutcome {
-        self.start(target)
-            .wait()
-            .unwrap_or(FocusOutcome::Unavailable)
-    }
+    /// Request focus and wait for the outcome, for a limited time.
+    fn focus(&self, target: &FocusTarget) -> FocusOutcome;
 }
 
 /// Derive the per-window marker from a Claude `session_id`: the first 8 chars
@@ -126,8 +114,8 @@ pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
 pub struct NoopFocuser(String);
 
 impl Focuser for NoopFocuser {
-    fn start(&self, _target: &FocusTarget) -> Pending<FocusOutcome> {
-        Pending::ready(FocusOutcome::NotAsked(self.0.clone()))
+    fn focus(&self, _target: &FocusTarget) -> FocusOutcome {
+        FocusOutcome::NotAsked(self.0.clone())
     }
 }
 

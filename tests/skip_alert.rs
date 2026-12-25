@@ -177,12 +177,29 @@ fn without_a_marker_a_hung_bus_does_not_delay_the_alert() {
     let name = "hung-no-marker";
     let cmd = command(name, DND_OFF);
     let _bus = common::hung(&root_dir(name));
+    assert_alerts_at_once(name, || assert_alerts_in_time(name, cmd, false));
+}
+
+#[test]
+fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
+    let name = "tmux-hung-no-marker";
+    let hook = command(name, DND_OFF);
+    let calls = common::with_extension(&root_dir(name), RAISED);
+    let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
+    assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd));
+    // The hook stays until the window is asked for, though it has no PID.
+    assert_eq!(calls.list(), ["HighlightBySession(, 0, 5000)"]);
+}
+
+/// Check that the banner is sent well within the second that `run`, which sends
+/// the prompt, may take to wait for something that hangs.
+fn assert_alerts_at_once(name: &'static str, run: impl FnOnce()) {
     let start = Instant::now();
     let watcher = std::thread::spawn(move || {
         assert!(banner_sent(name), "the alert was lost");
         start.elapsed()
     });
-    assert_alerts_in_time(name, cmd, false);
+    run();
     let sent_after = watcher.join().unwrap();
     assert!(
         sent_after < Duration::from_millis(800),

@@ -330,52 +330,58 @@ fn dispatch(
     let should_focus = force || config.mode.focuses();
     let should_notify = force || config.mode.notifies();
 
-    // Runs alongside the focus call below, which can take a while. `test` always
-    // alerts, so it doesn't ask.
+    // Runs alongside the search for the window below, which can take a while.
+    // `test` always alerts, so it doesn't ask.
     let dnd = (should_notify && !force).then(notify::DndCheck::start);
-
-    // A focus request whose outcome doesn't matter; see the end.
-    let mut unanswered = None;
-    let outcome = if should_focus {
-        let target = focus::FocusTarget {
-            pid: process_tree::terminal_pid_from(pid),
-            session_marker: focus::notification_marker(
-                session_id,
-                std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
-                    .ok()
-                    .as_deref(),
-            ),
-            duration_ms: config.notification_timeout_ms,
-        };
-        let focuser = focus::detect_focuser();
-        if should_notify && target.session_marker.is_some() {
-            // Need the result to gate notify (4.3b): synchronous, bounded call.
-            focuser.focus(&target)
-        } else {
-            // Nothing to gate, so don't hold up the alert. Either
-            // focus-only, or no marker: then the window is only a PID guess,
-            // which must not drop the alert. Extensions before v7 can still
-            // answer "already focused" to one (#68), so ignore the outcome.
-            unanswered = Some(focuser.start(&target));
-            focus::FocusOutcome::Unavailable
+    let alert = || {
+        if should_notify {
+            notify::send_notification(notification_type, message, cwd, config, dnd);
         }
-    } else {
-        focus::FocusOutcome::Unavailable
+    };
+    if !should_focus {
+        alert();
+        return true;
+    }
+
+    let session_marker = focus::notification_marker(
+        session_id,
+        std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
+            .ok()
+            .as_deref(),
+    );
+    // Without a marker the window is only a PID guess, which must not drop the
+    // alert. Extensions before v7 can still answer "already focused" to one (#68).
+    let may_drop_alert = should_notify && session_marker.is_some();
+    let raise = || {
+        focus::detect_focuser().focus(&focus::FocusTarget {
+            // Asks tmux, which can be slow to answer.
+            pid: process_tree::terminal_pid_from(pid),
+            session_marker,
+            duration_ms: config.notification_timeout_ms,
+        })
     };
 
-    // The title can't tell which tmux window is showing, so ask tmux as well.
-    let suppress =
-        focus::focus_suppresses_notify(&outcome, force) && process_tree::tmux_pane_is_showing();
-    if should_notify && !suppress {
-        notify::send_notification(notification_type, message, cwd, config, dnd);
+    if may_drop_alert {
+        // The title can't tell which tmux window is showing, so ask tmux as well.
+        let suppress =
+            focus::focus_suppresses_notify(&raise(), force) && process_tree::tmux_pane_is_showing();
+        if !suppress {
+            alert();
+        }
+        return !suppress;
     }
 
-    // The request is made by this process, so it must be out before we exit, and
-    // an older extension needs a second one after its answer to the first.
-    if let Some(pending) = unanswered {
-        pending.wait();
-    }
-    !suppress
+    // The outcome doesn't matter, so don't let it hold up the alert.
+    std::thread::scope(|scope| {
+        let raising = std::thread::Builder::new().spawn_scoped(scope, raise);
+        alert();
+        // The request is made by this process, so it must be out before we exit,
+        // and an older extension needs a second one after its answer to the first.
+        if let Ok(raising) = raising {
+            let _ = raising.join();
+        }
+    });
+    true
 }
 
 #[cfg(test)]
