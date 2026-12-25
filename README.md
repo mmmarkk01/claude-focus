@@ -161,9 +161,9 @@ Claude Code emits notification
 
 ### Process Tree Walking (tmux-aware)
 
-To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/status` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
+To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
-If it encounters a **tmux server** in the process tree, it queries `tmux list-clients` to find the client PID and continues walking from there. A visited-PID set prevents infinite cycles.
+If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for each answer from tmux. A visited-PID set prevents infinite cycles.
 
 If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
 
@@ -520,11 +520,14 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 ```
 claude-focus/
 ├── LICENSE                     # MIT
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, zbus)
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus) and clippy lints
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
+│   ├── quiet_hours.rs          # the quiet-hours window: parsing it, and whether a time is in it
+│   ├── notification.rs         # Claude Code's notification types, and the banner for each
+│   ├── claude_settings.rs      # Claude Code's settings.json: which of our hooks are in it
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
@@ -532,11 +535,15 @@ claude-focus/
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # D-Bus calls to the GNOME Shell extension (zbus)
 │   ├── notify.rs               # notify-send + sound player fallback
-│   └── subprocess.rs           # waits for a helper program, up to a deadline
+│   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
+│   ├── output.rs               # printing that copes with a closed pipe
+│   ├── dirs.rs                 # the home, config and cache folders
+│   └── text.rs                 # makes other programs' text safe to show on one line
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh

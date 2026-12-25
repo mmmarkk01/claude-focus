@@ -8,8 +8,15 @@
 //! then `install.sh --hooks` — the exact path a manual update takes, so there
 //! is one installer.
 
+use crate::dirs;
+use crate::output::outln;
+use anyhow::{bail, ensure, Context, Result};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "mmmarkk01/claude-focus";
@@ -18,13 +25,13 @@ const REPO: &str = "mmmarkk01/claude-focus";
 /// checks far below that.
 const CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum UpdateCmd {
     Check { json: bool, refresh: bool },
     Install { json: bool, force: bool },
 }
 
-pub fn parse(args: &[String]) -> Result<UpdateCmd, String> {
+pub fn parse(args: &[String]) -> Result<UpdateCmd> {
     let mut check = false;
     let mut json = false;
     let mut refresh = false;
@@ -35,48 +42,39 @@ pub fn parse(args: &[String]) -> Result<UpdateCmd, String> {
             "--json" => json = true,
             "--refresh" => refresh = true,
             "--force" => force = true,
-            _ => return Err(usage()),
+            _ => bail!(USAGE),
         }
     }
     match (check, force, refresh) {
-        (true, true, _) => Err(usage()),
-        (false, _, true) => Err(usage()),
-        (true, _, _) => Ok(UpdateCmd::Check { json, refresh }),
-        (false, _, _) => Ok(UpdateCmd::Install { json, force }),
+        (true, true, _) | (false, _, true) => bail!(USAGE),
+        (true, false, _) => Ok(UpdateCmd::Check { json, refresh }),
+        (false, _, false) => Ok(UpdateCmd::Install { json, force }),
     }
 }
 
-pub fn usage() -> String {
-    "usage:\n  \
+const USAGE: &str = "usage:\n  \
      claude-focus update --check [--refresh] [--json]   is a newer release out?\n  \
-     claude-focus update [--force] [--json]             download and install it"
-        .to_string()
-}
+     claude-focus update [--force] [--json]             download and install it";
 
 /// "release" for binaries built by the release workflow, "source" otherwise.
 /// `update` won't silently swap a developer's source build for a release.
-pub fn channel() -> &'static str {
+fn channel() -> &'static str {
     match option_env!("CLAUDE_FOCUS_CHANNEL") {
         Some("release") => "release",
         _ => "source",
     }
 }
 
-pub fn run(cmd: UpdateCmd) -> Result<(), String> {
+pub fn run(cmd: UpdateCmd) -> Result<()> {
     match cmd {
         UpdateCmd::Check { json, refresh } => {
             let result = check(refresh);
             if json {
                 // The UI reads this; errors go in the JSON, exit 0.
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&check_json(&result)).unwrap_or_default()
-                );
-                return Ok(());
+                outln!("{:#}", check_json(&result));
+            } else {
+                outln!("{}", check_message(result?.as_ref()));
             }
-            let latest = result?;
-            println!("{}", check_message(latest.as_ref()));
-            Ok(())
         }
         UpdateCmd::Install { json, force } => {
             let result = install(force);
@@ -86,32 +84,36 @@ pub fn run(cmd: UpdateCmd) -> Result<(), String> {
                         "updated": o.updated, "from": o.from, "to": o.to,
                         "relogin_needed": o.relogin_needed, "error": null,
                     }),
-                    Err(e) => serde_json::json!({ "updated": false, "error": e }),
+                    Err(e) => {
+                        serde_json::json!({ "updated": false, "error": format!("{e:#}") })
+                    }
                 };
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
-                return result.map(|_| ());
+                outln!("{v:#}");
             }
             let o = result?;
-            if !o.updated {
-                println!("claude-focus {} is already the latest release", o.from);
-            } else if o.relogin_needed {
-                println!("Updated claude-focus {} → {}. Log out and back in to finish updating the GNOME extension.", o.from, o.to);
-            } else {
-                println!("Updated claude-focus {} → {}.", o.from, o.to);
+            if json {
+                return Ok(());
             }
-            Ok(())
+            if !o.updated {
+                outln!("claude-focus {} is already the latest release", o.from);
+            } else if o.relogin_needed {
+                outln!("Updated claude-focus {} → {}. Log out and back in to finish updating the GNOME extension.", o.from, o.to);
+            } else {
+                outln!("Updated claude-focus {} → {}.", o.from, o.to);
+            }
         }
     }
+    Ok(())
 }
 
 // ---- Checking ---------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Latest {
-    pub tag: String,
-    pub version: String,
-    pub url: String,
-    pub checked_at: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Latest {
+    tag: String,
+    version: Version,
+    url: String,
+    checked_at: u64,
 }
 
 fn api_url() -> String {
@@ -127,41 +129,33 @@ fn download_base() -> String {
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
-fn cache_path() -> PathBuf {
-    let base = match std::env::var("XDG_CACHE_HOME") {
-        Ok(x) if !x.is_empty() => PathBuf::from(x),
-        _ => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into())).join(".cache"),
-    };
-    base.join("claude-focus").join("update-check.json")
+/// The last answer from GitHub, if it's recent enough to use again.
+fn cached(path: &Path) -> Option<Latest> {
+    // The file holds `null` when no release was published yet; ask again then.
+    let latest: Option<Latest> = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    latest.filter(|l| now().saturating_sub(l.checked_at) < CACHE_TTL_SECS)
 }
 
-/// Ok(None) = no release published yet.
-pub fn check(refresh: bool) -> Result<Option<Latest>, String> {
-    let cache = cache_path();
-    if !refresh {
-        if let Some(cached) = std::fs::read_to_string(&cache)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Option<Latest>>(&s).ok())
-            .flatten()
-        {
-            if now().saturating_sub(cached.checked_at) < CACHE_TTL_SECS {
-                return Ok(Some(cached));
-            }
-        }
+/// The latest release; `None` when none is published yet. `refresh` asks GitHub
+/// even if the last answer is recent.
+fn check(refresh: bool) -> Result<Option<Latest>> {
+    let cache = dirs::cache().map(|dir| dir.join("update-check.json"));
+    if let Some(latest) = cache.as_deref().filter(|_| !refresh).and_then(cached) {
+        return Ok(Some(latest));
     }
     let latest = fetch_latest()?;
-    if let Some(parent) = cache.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(path) = &cache {
+        // Without a cache the next check asks GitHub again, which is fine.
+        let _ = path.parent().map(fs::create_dir_all);
+        let _ = fs::write(path, serde_json::to_string(&latest)?);
     }
-    let _ = std::fs::write(&cache, serde_json::to_string(&latest).unwrap_or_default());
     Ok(latest)
 }
 
-fn fetch_latest() -> Result<Option<Latest>, String> {
+fn fetch_latest() -> Result<Option<Latest>> {
     let url = api_url();
     let out = curl()
         .args([
@@ -173,170 +167,159 @@ fn fetch_latest() -> Result<Option<Latest>, String> {
         ])
         .arg(&url)
         .output()
-        .map_err(|e| format!("can't run curl: {e} (install curl)"))?;
+        .context("can't run curl (is it installed?)")?;
+    ensure!(
+        out.status.success(),
+        "couldn't reach {url}: {}",
+        stderr_of(&out)
+    );
     let body = String::from_utf8_lossy(&out.stdout);
     let (json, code) = body.rsplit_once('\n').unwrap_or((&body, ""));
-    if !out.status.success() {
-        return Err(format!(
-            "couldn't reach {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
     match code.trim() {
-        "404" => return Ok(None), // no (non-prerelease) release yet
-        "200" | "000" => {}       // 000 = file:// (tests)
-        other => return Err(format!("{url} answered HTTP {other}")),
+        "404" => Ok(None),                              // no (non-prerelease) release yet
+        "200" | "000" => parse_release(json).map(Some), // 000 = file:// (tests)
+        other => bail!("{url} answered HTTP {other}"),
     }
-    parse_release(json).map(Some)
 }
 
 /// Pure: GitHub's "latest release" JSON → Latest.
-pub fn parse_release(json: &str) -> Result<Latest, String> {
+fn parse_release(json: &str) -> Result<Latest> {
     let v: serde_json::Value =
-        serde_json::from_str(json).map_err(|e| format!("unexpected answer from GitHub: {e}"))?;
+        serde_json::from_str(json).context("unexpected answer from GitHub")?;
     let tag = v["tag_name"]
         .as_str()
-        .ok_or("unexpected answer from GitHub: no tag_name")?
-        .to_string();
-    let version = tag.trim_start_matches('v').to_string();
-    parse_semver(&version).ok_or_else(|| format!("latest release tag {tag:?} isn't a version"))?;
+        .context("unexpected answer from GitHub: no tag_name")?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
     Ok(Latest {
+        version: Version::parse(version)
+            .with_context(|| format!("latest release tag {tag:?} isn't a version"))?,
+        tag: tag.to_string(),
         url: v["html_url"].as_str().unwrap_or_default().to_string(),
-        tag,
-        version,
         checked_at: now(),
     })
 }
 
-fn check_json(result: &Result<Option<Latest>, String>) -> serde_json::Value {
-    let current = env!("CARGO_PKG_VERSION");
+fn check_json(result: &Result<Option<Latest>>) -> serde_json::Value {
     let (latest, error) = match result {
         Ok(l) => (l.as_ref(), None),
-        Err(e) => (None, Some(e.as_str())),
+        Err(e) => (None, Some(format!("{e:#}"))),
     };
     serde_json::json!({
-        "current": current,
+        "current": CURRENT,
         "channel": channel(),
         "latest": latest.map(|l| &l.version),
         "release_url": latest.map(|l| &l.url),
-        "update_available": latest.is_some_and(|l| is_newer(&l.version, current)),
+        "update_available": latest.is_some_and(|l| is_newer(&l.version, CURRENT)),
         "checked_at": latest.map(|l| l.checked_at),
         "error": error,
     })
 }
 
 fn check_message(latest: Option<&Latest>) -> String {
-    let current = env!("CARGO_PKG_VERSION");
     match latest {
-        None => format!("claude-focus {current}: no release has been published yet"),
-        Some(l) if is_newer(&l.version, current) => {
+        None => format!("claude-focus {CURRENT}: no release has been published yet"),
+        Some(l) if is_newer(&l.version, CURRENT) => {
             let how = if channel() == "release" {
-                "run: claude-focus update".to_string()
+                "run: claude-focus update"
             } else {
-                "this is a source build: git pull && make update".to_string()
+                "this is a source build: git pull && make update"
             };
             format!(
-                "Update available: {current} → {} ({how})\n{}",
+                "Update available: {CURRENT} → {} ({how})\n{}",
                 l.version, l.url
             )
         }
-        Some(_) => format!("claude-focus {current} is up to date"),
+        Some(_) => format!("claude-focus {CURRENT} is up to date"),
     }
 }
 
 // ---- Versions -----------------------------------------------------------------
 
-/// "1.2.3" or "1.2.3-rc1" → (1, 2, 3, Some("rc1")).
-pub fn parse_semver(v: &str) -> Option<(u64, u64, u64, Option<String>)> {
-    let (core, pre) = match v.split_once('-') {
-        Some((c, p)) => (c, Some(p.to_string())),
-        None => (v, None),
-    };
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    let (a, b, c) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((a, b, c, pre))
-}
+/// The version of this program.
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// Whether `candidate` is a newer version than `current`. A pre-release sorts
-/// before its release (1.0.0-rc1 < 1.0.0). Unparseable = not newer.
-pub fn is_newer(candidate: &str, current: &str) -> bool {
-    let (Some(a), Some(b)) = (parse_semver(candidate), parse_semver(current)) else {
-        return false;
-    };
-    let core = (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2));
-    match core {
-        std::cmp::Ordering::Equal => match (&a.3, &b.3) {
-            (None, Some(_)) => true,
-            (Some(x), Some(y)) => x > y,
-            _ => false,
-        },
-        o => o == std::cmp::Ordering::Greater,
-    }
+/// Whether `candidate` is a newer version than `current`, by the rules of
+/// https://semver.org: a pre-release comes before its release, and what follows
+/// a `+` doesn't count. Nothing is newer than something that isn't a version.
+fn is_newer(candidate: &Version, current: &str) -> bool {
+    Version::parse(current).is_ok_and(|current| candidate.cmp_precedence(&current).is_gt())
 }
 
 // ---- Installing ---------------------------------------------------------------
 
-pub struct Installed {
-    pub updated: bool,
-    pub from: String,
-    pub to: String,
-    pub relogin_needed: bool,
+struct Installed {
+    updated: bool,
+    from: String,
+    to: String,
+    relogin_needed: bool,
 }
 
-fn arch() -> Result<&'static str, String> {
+/// A new, private folder for the download, removed when this is dropped. The
+/// release's install.sh runs from it, so nobody else may write there.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    /// Make `path`, without what an earlier run left there. Fails if somebody
+    /// else's folder is in the way.
+    fn create(path: PathBuf) -> Result<Self> {
+        // If this fails, so does making the folder, since that must be new.
+        let _ = fs::remove_dir_all(&path);
+        // $TMPDIR may name a folder that isn't there yet.
+        path.parent()
+            .map_or(Ok(()), fs::create_dir_all)
+            .and_then(|()| fs::DirBuilder::new().mode(0o700).create(&path))
+            .with_context(|| format!("can't create {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// This CPU as the release files name it.
+fn arch() -> Result<&'static str> {
     match std::env::consts::ARCH {
-        "x86_64" => Ok("x86_64"),
-        "aarch64" => Ok("aarch64"),
-        other => Err(format!(
-            "no prebuilt release for this CPU ({other}); build from source"
-        )),
+        arch @ ("x86_64" | "aarch64") => Ok(arch),
+        other => bail!("no prebuilt release for this CPU ({other}); build from source"),
     }
 }
 
-fn install(force: bool) -> Result<Installed, String> {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    if channel() != "release" && !force {
-        return Err(
-            "this claude-focus was built from source; update it with `git pull && make update` \
-                    (or `claude-focus update --force` to switch to the prebuilt release)"
-                .into(),
-        );
-    }
+fn install(force: bool) -> Result<Installed> {
+    ensure!(
+        channel() == "release" || force,
+        "this claude-focus was built from source; update it with `git pull && make update` \
+         (or `claude-focus update --force` to switch to the prebuilt release)"
+    );
     let arch = arch()?;
     for tool in ["curl", "tar", "sha256sum"] {
-        if !runs(tool) {
-            return Err(format!("{tool} is needed to update but wasn't found"));
-        }
+        ensure!(runs(tool), "{tool} is needed to update but wasn't found");
     }
-    let latest = check(true)?.ok_or("no release has been published yet")?;
-    if !is_newer(&latest.version, &current) && !force {
+    let latest = check(true)?.context("no release has been published yet")?;
+    if !is_newer(&latest.version, CURRENT) && !force {
         return Ok(Installed {
             updated: false,
-            from: current.clone(),
-            to: current,
+            from: CURRENT.to_string(),
+            to: CURRENT.to_string(),
             relogin_needed: false,
         });
     }
 
-    let dir = std::env::temp_dir().join(format!("claude-focus-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
-    let result = download_and_install(&dir, &latest, arch);
-    let _ = std::fs::remove_dir_all(&dir);
-    let relogin_needed = result?;
+    let name = format!("claude-focus-update-{}", std::process::id());
+    let dir = WorkDir::create(std::env::temp_dir().join(name))?;
+    let relogin_needed = download_and_install(&dir.0, &latest, arch)?;
     Ok(Installed {
         updated: true,
-        from: current,
-        to: latest.version,
+        from: CURRENT.to_string(),
+        to: latest.version.to_string(),
         relogin_needed,
     })
 }
 
 /// Returns whether the installer asked for a log-out.
-fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool, String> {
+fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool> {
     let name = format!("claude-focus-{arch}-linux.tar.gz");
     let base = format!("{}/{}", download_base(), latest.tag);
     let tarball = dir.join(&name);
@@ -344,16 +327,13 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
     download(&format!("{base}/{name}"), &tarball)?;
     download(&format!("{base}/SHA256SUMS"), &sums)?;
 
-    let sums_text =
-        std::fs::read_to_string(&sums).map_err(|e| format!("can't read SHA256SUMS: {e}"))?;
-    let expected =
-        expected_sum(&sums_text, &name).ok_or(format!("SHA256SUMS has no entry for {name}"))?;
-    let actual = sha256(&tarball)?;
-    if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(format!(
-            "checksum mismatch for {name}: refusing to install (download corrupted?)"
-        ));
-    }
+    let sums = fs::read_to_string(&sums).context("can't read SHA256SUMS")?;
+    let expected = expected_sum(&sums, &name)
+        .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+    ensure!(
+        sha256(&tarball)?.eq_ignore_ascii_case(expected),
+        "checksum mismatch for {name}: refusing to install (download corrupted?)"
+    );
 
     let status = Command::new("tar")
         .arg("-xzf")
@@ -361,19 +341,16 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
         .arg("-C")
         .arg(dir)
         .status()
-        .map_err(|e| format!("can't run tar: {e}"))?;
-    if !status.success() {
-        return Err(format!("couldn't unpack {name}"));
-    }
+        .context("can't run tar")?;
+    ensure!(status.success(), "couldn't unpack {name}");
     let root = dir.join("claude-focus");
-    let shipped = std::fs::read_to_string(root.join("VERSION")).unwrap_or_default();
-    if shipped.trim() != latest.version {
-        return Err(format!(
-            "release {} contains version {:?}; refusing to install",
-            latest.tag,
-            shipped.trim()
-        ));
-    }
+    let shipped = fs::read_to_string(root.join("VERSION")).unwrap_or_default();
+    ensure!(
+        shipped.trim() == latest.version.to_string(),
+        "release {} contains version {:?}; refusing to install",
+        latest.tag,
+        shipped.trim()
+    );
 
     let installer = |flags: &[&str]| {
         Command::new("bash")
@@ -381,7 +358,7 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
             .args(flags)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("can't run the release's install.sh: {e}"))
+            .context("can't run the release's install.sh")
     };
     let out = installer(&["--bin", "--ext"])?;
     let log = format!(
@@ -389,9 +366,11 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    if !out.status.success() {
-        return Err(format!("the release's install.sh failed:\n{}", log.trim()));
-    }
+    ensure!(
+        out.status.success(),
+        "the release's install.sh failed:\n{}",
+        log.trim()
+    );
     // The new version may need more Claude Code hooks. It's installed and works
     // without them, so a failure here (say, a broken settings.json) isn't one
     // of the update; doctor, which the UI runs next, reports the broken file or
@@ -401,10 +380,10 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool,
 }
 
 /// Pure: the hash for `name` in a `sha256sum` listing.
-pub fn expected_sum(sums: &str, name: &str) -> Option<String> {
+fn expected_sum<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
     sums.lines().find_map(|l| {
         let (hash, file) = l.split_once(char::is_whitespace)?;
-        (file.trim().trim_start_matches('*') == name).then(|| hash.to_string())
+        (file.trim().trim_start_matches('*') == name).then_some(hash)
     })
 }
 
@@ -414,32 +393,35 @@ fn curl() -> Command {
     c
 }
 
-fn download(url: &str, to: &Path) -> Result<(), String> {
+fn download(url: &str, to: &Path) -> Result<()> {
     let out = curl()
         .args(["-fsS", "-o"])
         .arg(to)
         .arg(url)
         .output()
-        .map_err(|e| format!("can't run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "download failed: {url}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+        .context("can't run curl")?;
+    ensure!(
+        out.status.success(),
+        "download failed: {url}: {}",
+        stderr_of(&out)
+    );
     Ok(())
 }
 
-fn sha256(path: &Path) -> Result<String, String> {
+fn sha256(path: &Path) -> Result<String> {
     let out = Command::new("sha256sum")
         .arg(path)
         .output()
-        .map_err(|e| format!("can't run sha256sum: {e}"))?;
+        .context("can't run sha256sum")?;
     String::from_utf8_lossy(&out.stdout)
         .split_whitespace()
         .next()
         .map(str::to_string)
-        .ok_or_else(|| "sha256sum gave no output".into())
+        .context("sha256sum gave no output")
+}
+
+fn stderr_of(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).trim().to_string()
 }
 
 fn runs(tool: &str) -> bool {
@@ -448,8 +430,7 @@ fn runs(tool: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 #[cfg(test)]
@@ -457,38 +438,38 @@ mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {
-        v.iter().map(|x| x.to_string()).collect()
+        v.iter().map(ToString::to_string).collect()
     }
 
     #[test]
     fn parse_args() {
         assert_eq!(
-            parse(&s(&[])),
-            Ok(UpdateCmd::Install {
+            parse(&s(&[])).unwrap(),
+            UpdateCmd::Install {
                 json: false,
                 force: false
-            })
+            }
         );
         assert_eq!(
-            parse(&s(&["--force", "--json"])),
-            Ok(UpdateCmd::Install {
+            parse(&s(&["--force", "--json"])).unwrap(),
+            UpdateCmd::Install {
                 json: true,
                 force: true
-            })
+            }
         );
         assert_eq!(
-            parse(&s(&["--check"])),
-            Ok(UpdateCmd::Check {
+            parse(&s(&["--check"])).unwrap(),
+            UpdateCmd::Check {
                 json: false,
                 refresh: false
-            })
+            }
         );
         assert_eq!(
-            parse(&s(&["--check", "--refresh", "--json"])),
-            Ok(UpdateCmd::Check {
+            parse(&s(&["--check", "--refresh", "--json"])).unwrap(),
+            UpdateCmd::Check {
                 json: true,
                 refresh: true
-            })
+            }
         );
         assert!(parse(&s(&["--check", "--force"])).is_err());
         assert!(parse(&s(&["--refresh"])).is_err());
@@ -496,29 +477,74 @@ mod tests {
     }
 
     #[test]
-    fn semver_order() {
+    fn newer_goes_by_semver_precedence() {
+        let is_newer =
+            |candidate: &str, current| is_newer(&Version::parse(candidate).unwrap(), current);
         assert!(is_newer("0.3.0", "0.2.0"));
         assert!(is_newer("1.0.0", "0.99.99"));
         assert!(is_newer("0.2.10", "0.2.9")); // numeric, not string, compare
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.1.9", "0.2.0"));
-        assert!(is_newer("1.0.0", "1.0.0-rc1"));
-        assert!(!is_newer("1.0.0-rc1", "1.0.0"));
-        assert!(is_newer("1.0.0-rc2", "1.0.0-rc1"));
-        assert!(!is_newer("garbage", "0.1.0"));
-        assert_eq!(parse_semver("1.2"), None);
-        assert_eq!(parse_semver("1.2.3.4"), None);
+        assert!(is_newer("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer("1.0.0-rc.1", "1.0.0"));
+        assert!(is_newer("1.0.0-rc.10", "1.0.0-rc.9"));
+        assert!(!is_newer("1.0.0+build2", "1.0.0+build1"));
+        assert!(!is_newer("1.0.0", "garbage"));
+    }
+
+    #[test]
+    fn our_own_version_parses() {
+        // `is_newer` would otherwise never see an update.
+        assert!(Version::parse(CURRENT).is_ok());
     }
 
     #[test]
     fn release_json() {
         let l = parse_release(r#"{"tag_name":"v0.3.0","html_url":"https://x/r"}"#).unwrap();
         assert_eq!(
-            (l.tag.as_str(), l.version.as_str(), l.url.as_str()),
-            ("v0.3.0", "0.3.0", "https://x/r")
+            (l.tag.as_str(), &l.version, l.url.as_str()),
+            ("v0.3.0", &Version::new(0, 3, 0), "https://x/r")
         );
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
-        assert!(parse_release(r#"{"tag_name":"nightly"}"#).is_err());
+        for tag in ["nightly", "1.2", "v1.2.3.4", "vv1.2.3"] {
+            let json = format!(r#"{{"tag_name":"{tag}"}}"#);
+            assert!(parse_release(&json).is_err(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_cached_answer_keeps_its_format() {
+        // Written by an older version, or read by one after a downgrade.
+        let json = r#"{"tag":"v0.3.0","version":"0.3.0","url":"https://x/r","checked_at":7}"#;
+        let latest: Latest = serde_json::from_str(json).unwrap();
+        assert_eq!(latest.version, Version::new(0, 3, 0));
+        assert_eq!(serde_json::to_string(&latest).unwrap(), json);
+    }
+
+    #[test]
+    fn the_work_folder_is_new_private_and_temporary() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!("cf-workdir-{}", std::process::id()));
+        let path = parent.join("update");
+        // Once where not even the parent exists, once with an old one there.
+        drop(WorkDir::create(path.clone()).unwrap());
+        fs::create_dir_all(path.join("left/behind")).unwrap();
+        let dir = WorkDir::create(path.clone()).unwrap();
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(dir);
+        assert!(!path.exists());
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_removed_is_not_used() {
+        let dir = std::env::temp_dir().join(format!("cf-undeletable-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // A folder can't be removed by a path that ends in a dot, whoever we are.
+        assert!(WorkDir::create(dir.join(".")).is_err());
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -526,11 +552,11 @@ mod tests {
         let sums =
             "aaa  claude-focus-x86_64-linux.tar.gz\nbbb *claude-focus-aarch64-linux.tar.gz\n";
         assert_eq!(
-            expected_sum(sums, "claude-focus-x86_64-linux.tar.gz").as_deref(),
+            expected_sum(sums, "claude-focus-x86_64-linux.tar.gz"),
             Some("aaa")
         );
         assert_eq!(
-            expected_sum(sums, "claude-focus-aarch64-linux.tar.gz").as_deref(),
+            expected_sum(sums, "claude-focus-aarch64-linux.tar.gz"),
             Some("bbb")
         );
         assert_eq!(expected_sum(sums, "other.tar.gz"), None);
