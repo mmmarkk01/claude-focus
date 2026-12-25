@@ -10,6 +10,8 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere
 3. **Bring the terminal to the foreground** (auto-focus, requires GNOME Shell extension — see below)
 
+For a permission prompt, question or plan that happens [about a second](#how-soon-it-alerts) after it opens.
+
 All three behaviors are independently configurable, and the whole thing can be switched on and off — from the GNOME Quick Settings menu, a settings window, or the command line (see [Turning it on/off and configuring it](#turning-it-onoff-and-configuring-it)).
 
 ## Right window, every time (multiple sessions)
@@ -68,6 +70,18 @@ without that, you get every alert.
 after Claude exits. Resume that session in another tab, and its alerts can be
 dropped while you're looking at the old one.
 
+## How soon it alerts
+
+Claude Code sends its own notification about 6 seconds after a permission prompt, question or plan opens. claude-focus doesn't wait for it: if the prompt is still open after 1 second, you get the alert, and the session shows up in the [list](#which-sessions-are-waiting). Answer sooner and there is no alert. When Claude has finished and waits for your next message, the alert comes with Claude Code's notification, after about a minute.
+
+Change the delay with `alert_delay_ms`, for example `claude-focus config set alert_delay_ms 3000`. With `10000` you get the alert from Claude Code's notification, as before.
+
+- This needs `waiting_list` on and the [hooks for that list](#which-sessions-are-waiting). Without them, alerts come with Claude Code's notification.
+- With [precise matching](#enabling-precise-matching-opt-in) off, claude-focus can't tell that you're already looking at the prompt, so you also get an alert when you take longer than the delay to answer. If that happens a lot, use a longer delay.
+- Approving a tool sends nothing until the tool is done. claude-focus sees that a Bash command has started, but another tool that you approve within the delay can still cause an alert if it runs longer than that.
+- When several agents of one session ask at the same time, you can get a second alert about 5 seconds after the first.
+- With `0`, you're also alerted for requests that are settled without you, such as those `claude -p` denies.
+
 ## Which sessions are waiting
 
 While claude-focus is on, its top bar icon shows how many sessions need you. Click it for the list: permission prompts, questions and plans first, then sessions that finished about a minute ago or more. Click a session to go to its window, on any workspace, and to its tmux pane if it has one. It stays listed until you answer it.
@@ -118,10 +132,12 @@ claude-focus update                   # install it (release installs only)
 
 Claude Code supports [hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) — shell commands that run in response to lifecycle events. Claude-focus registers itself as a **Notification hook** in `~/.claude/settings.json`. Whenever Claude Code emits a notification event, it pipes a JSON payload to `claude-focus` via stdin.
 
+For permission prompts, questions and plans it uses the **PermissionRequest hook**, which comes as soon as one opens. That hook starts a small background process that waits for `alert_delay_ms`, checks that the prompt is still open, and then does the same as below. Claude doesn't wait for it.
+
 The flow:
 
 ```
-Claude Code emits notification
+Claude Code emits notification, or a prompt has been open for alert_delay_ms
     → pipes JSON to claude-focus via stdin
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
@@ -161,9 +177,9 @@ Claude Code emits notification
 
 ### Process Tree Walking (tmux-aware)
 
-To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/status` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
+To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
-If it encounters a **tmux server** in the process tree, it queries `tmux list-clients` to find the client PID and continues walking from there. A visited-PID set prevents infinite cycles.
+If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for each answer from tmux. A visited-PID set prevents infinite cycles.
 
 If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
 
@@ -414,6 +430,9 @@ notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 # Desktop notification timeout (ms)
 notification_timeout_ms = 5000
 
+# How long a permission prompt, question or plan may stay open before the alert (ms)
+alert_delay_ms = 1000
+
 # Sound alert
 play_sound = true
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
@@ -431,6 +450,7 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
+| `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
 | `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
@@ -510,7 +530,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` doesn't name GNOME, unless `mode` is `notify-only`
+- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -522,11 +542,14 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 ```
 claude-focus/
 ├── LICENSE                     # MIT
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit)
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver) and clippy lints
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
+│   ├── quiet_hours.rs          # the quiet-hours window: parsing it, and whether a time is in it
+│   ├── notification.rs         # Claude Code's notification types, and the banner for each
+│   ├── claude_settings.rs      # Claude Code's settings.json: which of our hooks are in it
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
@@ -534,11 +557,16 @@ claude-focus/
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # gdbus call to GNOME Shell extension
 │   ├── notify.rs               # notify-send + sound player fallback
-│   └── subprocess.rs           # waits for a helper program, up to a deadline
+│   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
+│   ├── output.rs               # printing that copes with a closed pipe
+│   ├── dirs.rs                 # the home, config and cache folders
+│   └── text.rs                 # makes other programs' text safe to show on one line
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── focus_cli.rs            # what `focus` says when it can't raise the window
+│   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
