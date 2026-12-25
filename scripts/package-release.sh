@@ -15,6 +15,7 @@
 #   install.sh  uninstall.sh   wrappers for scripts/*.sh
 #   bin/claude-focus           prebuilt binary (install.sh skips cargo)
 #   extension/  config/  scripts/  README.md  LICENSE (if present)  VERSION
+#   THIRD-PARTY-LICENSES*      of what is compiled into the binary (asks cargo)
 set -euo pipefail
 
 if [ $# -ne 3 ]; then
@@ -47,6 +48,7 @@ cp "$REPO/config/claude-focus.toml" "$D/config/"
 install -m 755 "$REPO/scripts/install.sh" "$REPO/scripts/uninstall.sh" "$D/scripts/"
 cp "$REPO/README.md" "$D/"
 [ -f "$REPO/LICENSE" ] && cp "$REPO/LICENSE" "$D/"
+"$REPO/scripts/third-party-licenses.py" "$ARCH" "$D"
 echo "$VERSION" > "$D/VERSION"
 
 for s in install uninstall; do

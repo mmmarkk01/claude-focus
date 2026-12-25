@@ -318,7 +318,7 @@ Releases come from `staging`, and [release-please](https://github.com/googleapis
    - checks that the tag matches `Cargo.toml`
    - runs the full CI suite
    - builds static x86_64 and aarch64 binaries
-   - packages them with `scripts/package-release.sh`
+   - packages them with `scripts/package-release.sh`, which adds the licenses of everything compiled into the binary and stops if a crate has none
    - test-installs each tarball with no Rust present
    - attaches the tarballs and `SHA256SUMS`, then publishes the release
 
@@ -572,6 +572,7 @@ claude-focus/
 │   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
 │   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
 │   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
+│   ├── third_party_licenses.rs # the licenses that go in the release tarballs
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
@@ -589,7 +590,10 @@ claude-focus/
 │   ├── install.sh              # Build + install everything
 │   ├── uninstall.sh            # Remove everything
 │   ├── package-release.sh      # Build a release tarball around a compiled binary
+│   ├── third-party-licenses.py # The licenses of what's in that binary, for the tarball
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
+├── licenses/
+│   └── musl.txt                # Of the C library in the release binaries (musl 1.2.5's COPYRIGHT)
 ├── release-please-config.json  # Version bump and changelog rules
 ├── .release-please-manifest.json  # Last released version (written by release-please)
 ├── package.json                # ESLint and the extension's tests (development only)
@@ -607,3 +611,5 @@ claude-focus/
 ## License
 
 MIT — see [LICENSE](LICENSE). Copyright (c) 2026 mmmarkk01.
+
+The release tarballs also contain the licenses of the software compiled into the binary: `THIRD-PARTY-LICENSES` for the libraries and `THIRD-PARTY-LICENSES-RUST.html` for the Rust standard library.
