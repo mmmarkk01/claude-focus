@@ -36,13 +36,16 @@ export class Highlights {
             if (timer)
                 GLib.source_remove(timer);
             this._borders.delete(win);
+            // For an X11 window without a shadow, GNOME redraws only the window
+            // itself, and the border would stay on the screen.
+            global.window_group.queue_redraw();
         });
         this._borders.set(win, border);
 
         actor.add_child(border);
-        place(border, win, actor);
-        // Maximizing and moving to a monitor with another scale resize it too.
-        win.connectObject('size-changed', () => place(border, win, actor), border);
+        const update = () => place(border, win, actor);
+        update();
+        win.connectObject('size-changed', update, 'position-changed', update, border);
     }
 
     // Remove them all, also those that are fading out.
@@ -52,22 +55,30 @@ export class Highlights {
     }
 }
 
-// Put `border` around the frame of `win`, or just inside it where there's no
-// room around it: at the edges of the screen, or against another window.
+// Put `border` around the frame of `win`. On a side without room for it, at the
+// edge of the screen or against the top bar or a dock, it goes just inside.
 function place(border, win, actor) {
-    const inside = win.maximized_horizontally || win.maximized_vertically || win.is_fullscreen();
+    if (win.get_monitor() < 0)
+        return; // no screen connected: asking for the work area would crash GNOME
+
     // St draws the border this much wider on a HiDPI screen.
     const width = WIDTH * St.ThemeContext.get_for_stage(global.stage).scale_factor;
-    const margin = inside ? 0 : width;
+    const frame = win.get_frame_rect();
+    const area = win.get_work_area_current_monitor();
+    const margin = room => room < width ? 0 : width;
+    const left = margin(frame.x - area.x);
+    const top = margin(frame.y - area.y);
+    const right = margin(area.x + area.width - frame.x - frame.width);
+    const bottom = margin(area.y + area.height - frame.y - frame.height);
+
     // The frame is where the window seems to be. Its actor starts at the buffer,
     // which has the window's shadow as well. Both are in pixels of the stage, but
     // an actor can scale its children, so undo that.
-    const frame = win.get_frame_rect();
     const buffer = win.get_buffer_rect();
     const scale = actor.get_child_transform().get_x_scale();
     border.set_scale(1 / scale, 1 / scale);
     border.set_position(
-        (frame.x - buffer.x - margin) / scale,
-        (frame.y - buffer.y - margin) / scale);
-    border.set_size(frame.width + 2 * margin, frame.height + 2 * margin);
+        (frame.x - buffer.x - left) / scale,
+        (frame.y - buffer.y - top) / scale);
+    border.set_size(frame.width + left + right, frame.height + top + bottom);
 }
