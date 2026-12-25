@@ -358,8 +358,8 @@ UH="$SB/home"; mkdir -p "$UH/.claude"
 printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-tool"}]}]}}' > "$UH/.claude/settings.json"
 OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
 assert_contains "sandbox install registered SessionStart" "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
-# Simulate: another tool's hook sharing an entry with ours, and precise
-# window matching having been accepted at install time.
+# Simulate: another tool's hook sharing an entry with ours, and Claude's own
+# title turned off by an older install.sh.
 python3 - "$UH/.claude/settings.json" "$UH/.local/bin/claude-focus" <<'PY'
 import json, sys
 p, cmd = sys.argv[1], sys.argv[2]

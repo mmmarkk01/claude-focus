@@ -7,11 +7,10 @@ use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::dbus::Pending;
-
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
-/// is the precise per-window key embedded in the title by the SessionStart hook.
+/// is what the hooks put in the title (see `title.rs`). The extension also uses it to
+/// look up the window that the session was last typed in.
 #[derive(Debug)]
 pub struct FocusTarget {
     pub pid: Option<u32>,
@@ -30,8 +29,7 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// From a `Focuser`: the backend was asked, but the call failed/timed out.
-    /// `dispatch` also uses it when it wanted no focus or didn't wait for the result.
+    /// The backend was asked, but the call failed/timed out.
     Unavailable,
     /// There is no backend to ask here, so nothing was tried. Holds what is
     /// missing, from `needs_gnome`.
@@ -39,17 +37,8 @@ pub enum FocusOutcome {
 }
 
 pub trait Focuser {
-    /// Request focus without waiting for the result. The process has to stay
-    /// until the answer is in (`Pending::wait`, which is bounded): if it exits
-    /// earlier, the request may never go out.
-    fn start(&self, target: &FocusTarget) -> Pending<FocusOutcome>;
-
-    /// Request focus and wait for the outcome.
-    fn focus(&self, target: &FocusTarget) -> FocusOutcome {
-        self.start(target)
-            .wait()
-            .unwrap_or(FocusOutcome::Unavailable)
-    }
+    /// Request focus and wait for the outcome, for a limited time.
+    fn focus(&self, target: &FocusTarget) -> FocusOutcome;
 }
 
 /// Derive the per-window marker from a Claude `session_id`: the first 8 chars
@@ -65,27 +54,6 @@ pub fn session_marker(session_id: &str) -> Option<String> {
         .take(8)
         .collect();
     (!short.is_empty()).then(|| format!("[cf:{short}]"))
-}
-
-/// The marker to match a notification's window by: only when precise matching
-/// is on, i.e. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches the hook (Claude
-/// Code passes the `env` from settings.json to hooks). Without it Claude's own
-/// title replaces the SessionStart tag, so a marker would match nothing. With
-/// no marker the extension matches by PID, which is always a guess and so never
-/// suppresses the banner.
-pub fn notification_marker(
-    session_id: Option<&str>,
-    disable_terminal_title: Option<&str>,
-) -> Option<String> {
-    if disable_terminal_title.map(str::trim) != Some("1") {
-        return None;
-    }
-    session_id.and_then(session_marker)
-}
-
-/// Whether precise matching is on for the session that runs this hook.
-pub fn precise_matching_on() -> bool {
-    std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The desktop's name from `XDG_CURRENT_DESKTOP`, e.g. `ubuntu:GNOME`.
@@ -126,8 +94,8 @@ pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
 pub struct NoopFocuser(String);
 
 impl Focuser for NoopFocuser {
-    fn start(&self, _target: &FocusTarget) -> Pending<FocusOutcome> {
-        Pending::ready(FocusOutcome::NotAsked(self.0.clone()))
+    fn focus(&self, _target: &FocusTarget) -> FocusOutcome {
+        FocusOutcome::NotAsked(self.0.clone())
     }
 }
 
@@ -201,19 +169,6 @@ mod tests {
     #[test]
     fn marker_handles_short_ids() {
         assert_eq!(session_marker("abc").as_deref(), Some("[cf:abc]"));
-    }
-
-    #[test]
-    fn notification_marker_only_with_precise_matching_on() {
-        let id = Some("50613d2b-7490");
-        assert_eq!(
-            notification_marker(id, Some("1")).as_deref(),
-            Some("[cf:50613d2b]")
-        );
-        assert_eq!(notification_marker(id, None), None);
-        assert_eq!(notification_marker(id, Some("0")), None);
-        assert_eq!(notification_marker(id, Some("")), None);
-        assert_eq!(notification_marker(None, Some("1")), None);
     }
 
     #[test]

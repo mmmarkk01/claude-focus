@@ -17,58 +17,55 @@ All three behaviors are independently configurable, and the whole thing can be s
 ## Right window, every time (multiple sessions)
 
 `gnome-terminal` runs every window under one `gnome-terminal-server` process, so
-matching by PID alone can raise the wrong window. claude-focus disambiguates by
-tagging each terminal's title with the Claude session id and matching that:
+matching by PID alone can raise the wrong window. That's why claude-focus adds a
+short mark to the terminal's title while Claude waits for you:
 
-- A **SessionStart** hook sets the title to `claude · <project> [cf:<id8>]` using
-  Claude Code's `terminalSequence` output (no shell snippet, works over SSH/tmux).
-- The **Notification** hook asks the GNOME extension to raise the window whose
-  title carries the matching `[cf:<id8>]` marker.
-- If no marker is present (you didn't opt in, older Claude Code, or a terminal
-  that already has distinct PIDs), it falls back to PID + most-recently-focused —
-  exactly the previous behavior. **Nothing regresses.**
-- The marker is only sent when precise matching is on (below). Without it,
-  Claude's own title replaces the tag anyway, so matching works exactly as before.
+| Claude is… | Title |
+|---|---|
+| working | `◐ Fix login bug` |
+| waiting for you | `✳ Fix login bug [cf:1a2b3c4d]` |
+
+- The mark is the start of the session id. The GNOME extension raises the window
+  that has it in its title.
+- When Claude goes on, it writes its own title again and the mark is gone.
+- Claude Code sets the title for claude-focus (a hook's `terminalSequence`
+  output), so there is nothing to add to your shell.
+- If no title has the mark, for example because Claude runs in a background tab,
+  claude-focus raises the window you last typed to that session in. This needs
+  [the list of waiting sessions](#which-sessions-are-waiting), which is on by default.
+- If it doesn't know that window either, for example right after you log in, it
+  raises the terminal window you used last, which can be the wrong one.
 - Right after an update, GNOME Shell keeps running the old extension until you
   log out. Focus keeps working meanwhile (against an extension too old to match
   by session, the binary falls back to its PID matching), and
   `claude-focus doctor` warns that an older extension is still loaded.
 
-### Enabling precise matching (opt-in)
+### No alert while you're looking at Claude
 
-The title tag only persists if Claude Code's own dynamic title is off. The
-installer asks; choosing yes sets this in `~/.claude/settings.json`:
+With `mode = both`, you get no banner, sound or flashing border when the window in
+front is the one that has the mark: you're already looking at the session. If you
+look away from a prompt without answering it, Claude Code's own notification,
+about 6 seconds after the prompt opened, still alerts you. `test` always alerts.
 
-```json
-{ "env": { "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1" } }
-```
+When claude-focus isn't sure, you get the alert:
 
-Trade-off: you lose Claude's task-summary spinner title and get a stable
-`claude · <project> [cf:…]` title instead (which is easier to tell apart in the
-taskbar). To revert, remove that env entry. `claude-focus doctor` reports whether
-the SessionStart hook and this env var are set.
+- Claude runs in a background tab of the window in front.
+- **In tmux**, another tmux window or pane is active. tmux only passes the mark on
+  to the terminal's title with `set -g allow-passthrough on`; without that, you
+  get every alert.
+- With `mode = notify-only`, claude-focus doesn't look at your windows at all.
 
-### Skipping redundant alerts
+**Limits**
 
-If the matched window is already focused, the extension skips the border/raise.
-With [precise matching](#enabling-precise-matching-opt-in) on, `mode = both` skips
-the banner + sound too — no flash or beep for the session you're already looking
-at. `test` always alerts.
+- claude-focus can't see whether you're at your desk. If you walk away with Claude's
+  window in front and the screen unlocked, you won't hear it.
+- In tmux, the terminal's title keeps the mark until something else sets it, even
+  after Claude exits. Resume that session in another terminal, and its alerts can
+  be dropped while you're looking at the old one.
 
-The banner is only dropped when the focused window's title carries the session's
-marker, and no other window's does. A PID match is a guess, and a guess never
-silences an alert: even your only terminal window might be showing another tab
-while Claude asks for you in a background tab. So with precise matching off, you
-also get the banner and sound for the session you're looking at.
-
-**In tmux**, the banner is only dropped if the session's pane is also the active
-one, so switching to another tmux window or pane brings the alerts back. tmux only
-passes the marker on to the terminal's title with `set -g allow-passthrough on`;
-without that, you get every alert.
-
-**Known gap:** if your shell doesn't set its own title, a tab keeps the marker
-after Claude exits. Resume that session in another tab, and its alerts can be
-dropped while you're looking at the old one.
+**Did you turn on precise window matching in an older version?** You don't need it
+any more. Remove `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` from `env` in
+`~/.claude/settings.json` to get Claude's own titles back.
 
 ## How soon it alerts
 
@@ -77,7 +74,7 @@ Claude Code sends its own notification about 6 seconds after a permission prompt
 Change the delay with `alert_delay_ms`, for example `claude-focus config set alert_delay_ms 3000`. With `10000` you get the alert from Claude Code's notification, as before.
 
 - This needs `waiting_list` on and the [hooks for that list](#which-sessions-are-waiting). Without them, alerts come with Claude Code's notification.
-- With [precise matching](#enabling-precise-matching-opt-in) off, claude-focus can't tell that you're already looking at the prompt, so you also get an alert when you take longer than the delay to answer. If that happens a lot, use a longer delay.
+- With auto-focus on, it takes at least 0.4 seconds: that's how long it takes before claude-focus can see whether you're [looking at the prompt](#no-alert-while-youre-looking-at-claude).
 - Approving a tool sends nothing until the tool is done. claude-focus sees that a Bash command has started, but another tool that you approve within the delay can still cause an alert if it runs longer than that.
 - When several agents of one session ask at the same time, you can get a second alert about 5 seconds after the first.
 - With `0`, you're also alerted for requests that are settled without you, such as those `claude -p` denies.
@@ -96,7 +93,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 
 - With Claude Code before 2.1.335, a prompt you dismiss with Esc stays listed until your next message in that session.
 - An approved tool that runs long, other than a Bash command, stays listed until it finishes.
-- Terminals like gnome-terminal run all windows in one process. Without [precise matching](#enabling-precise-matching-opt-in), claude-focus goes to the window you last typed to that session in. It can't switch to a background terminal *tab*.
+- Terminals like gnome-terminal run all windows in one process. If Claude is in a background *tab*, claude-focus goes to the window you last typed to that session in, but it can't switch to the tab.
 
 **What it stores.** One small file per session, with the pending command or question, in `$XDG_RUNTIME_DIR/claude-focus/`. Only you can read it, and it's gone when the session ends or you log out. With `waiting_details = false` the text is still kept there, but not shown. Nothing is sent anywhere.
 
@@ -126,7 +123,7 @@ claude-focus update                   # install it (release installs only)
 
 `config set` checks the value before writing, keeps the comments in your file, and writes atomically. A bad value exits non-zero and changes nothing. Changes take effect on the next notification — nothing to restart. The tile and the settings window watch the file, so a change made in one place shows up in the others.
 
-"Off" means the Notification hook returns immediately. The SessionStart title tagging keeps running, so precise window matching works as soon as you turn it back on.
+"Off" means the Notification hook returns immediately. Only the title at the start of a session is still set.
 
 ## How It Works
 
@@ -141,8 +138,9 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
     → pipes JSON to claude-focus via stdin
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
+        → adds the mark to the terminal's title
         → attempts auto-focus via GNOME Shell extension (D-Bus)
-        → sends desktop notification via notify-send
+        → sends desktop notification via notify-send, unless you're looking at that session
         → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay)
         → always exits 0 (never blocks Claude Code)
 ```
@@ -501,7 +499,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, update-check cache, and all its hooks from Claude Code settings, leaving other tools' hooks alone. If you enabled precise window matching, it also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, update-check cache, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 
@@ -558,7 +556,8 @@ claude-focus/
 │   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
 │   ├── output.rs               # printing that copes with a closed pipe
 │   ├── dirs.rs                 # the home, config and cache folders
-│   └── text.rs                 # makes other programs' text safe to show on one line
+│   ├── text.rs                 # makes other programs' text safe to show on one line
+│   └── title.rs                # the mark in the terminal's title while Claude waits
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips

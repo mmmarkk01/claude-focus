@@ -13,6 +13,7 @@ mod quiet_hours;
 mod sessions;
 mod subprocess;
 mod text;
+mod title;
 mod update;
 
 use anyhow::{anyhow, Result};
@@ -29,6 +30,7 @@ use std::time::Duration;
 pub struct HookInput {
     session_id: Option<String>,
     cwd: Option<String>,
+    transcript_path: Option<String>,
     hook_event_name: Option<String>,
     notification_type: Option<NotificationType>,
     message: Option<String>,
@@ -72,6 +74,7 @@ fn run(command: Command) -> Result<()> {
             }
         }
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
+        Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
         Command::Update(cmd) => update::run(cmd)?,
@@ -92,6 +95,10 @@ enum Command {
     AlertIfOpen {
         session: String,
         delay: Duration,
+    },
+    /// Internal too: see `alert_from_hook`.
+    AlertOnceMarked {
+        pid: Option<u32>,
     },
     Config(config_cmd::ConfigCmd),
     Enable(bool),
@@ -121,6 +128,10 @@ fn parse_args(args: &[String]) -> Result<Command> {
                 delay: Duration::from_millis(ms),
             },
             _ => Command::Help,
+        },
+        "alert-once-marked" => match rest.first().map(|pid| pid.parse()).transpose() {
+            Ok(pid) => Command::AlertOnceMarked { pid },
+            Err(_) => Command::Help,
         },
         "--version" | "-V" => Command::Version,
         "doctor" => Command::Doctor,
@@ -197,67 +208,113 @@ fn run_test(only: Option<NotificationType>) {
     }
 }
 
-/// SessionStart hook: tag the terminal title so the extension can later match
-/// this exact window. Prints the JSON Claude Code consumes.
-fn run_session_start(input: &HookInput) {
-    if let Some(json) =
-        session_start_terminal_sequence(input.session_id.as_deref(), input.cwd.as_deref())
-    {
-        output::hook_line(&json);
-    }
+/// The JSON that Claude Code sends on stdin, also as it is.
+fn read_hook_input() -> Result<(HookInput, String)> {
+    let mut json = String::new();
+    std::io::stdin().read_to_string(&mut json)?;
+    Ok((serde_json::from_str(&json)?, json))
 }
 
 fn run_hook() -> Result<()> {
-    let mut json = String::new();
-    std::io::stdin().read_to_string(&mut json)?;
-    let input: HookInput = serde_json::from_str(&json)?;
+    let (input, json) = read_hook_input()?;
+    let event = input.hook_event_name.as_deref().unwrap_or("Notification");
 
-    if input.hook_event_name.as_deref() == Some("SessionStart") {
-        run_session_start(&input);
+    if event == "SessionStart" {
+        if let Some(title) = title::at_start(&input) {
+            output::hook_line(&title::hook_output(&title));
+        }
         return Ok(());
     }
 
     let config = Config::load();
     let track = config.enabled && config.waiting_list;
     let already_alerted = sessions::record(&input, track);
-    if track && input.hook_event_name.as_deref() == Some("PermissionRequest") {
+    if track && event == "PermissionRequest" {
         if let Some(id) = &input.session_id {
-            alert_later(id, config.alert_delay_ms);
+            alert_later(id, &config);
+        }
+        if let Some(title) = title::while_waiting(&input) {
+            std::thread::sleep(title::AFTER_CLAUDE);
+            output::hook_line(&title::hook_output(&title));
         }
     }
     // The other events are only for tracking.
-    let is_notification = input
-        .hook_event_name
-        .as_deref()
-        .is_none_or(|e| e == "Notification");
-    if !config.enabled || !is_notification || already_alerted {
-        return Ok(());
-    }
-
-    let notification_type = input.notification_type.unwrap_or_else(|| "".into());
-    if config.alerts_for(&notification_type) {
-        dispatch(
-            &notification_type,
-            input.message.as_deref().unwrap_or(""),
-            input.cwd.as_deref(),
-            input.session_id.as_deref(),
-            &config,
-            false,
-            std::process::id(),
-        );
+    if config.enabled && event == "Notification" && !already_alerted {
+        alert_from_hook(&input, &json, &config);
     }
     Ok(())
 }
 
-/// Leave a process behind that runs `alert_if_open` after `delay_ms`, so that
-/// neither the hook nor Claude waits for it. If it can't be started, Claude
+/// Alert for a Notification, if its type is wanted.
+fn alert_from_hook(input: &HookInput, json: &str, config: &Config) {
+    if !config.alerts_for(&notification_type(input)) {
+        return;
+    }
+    // Whether the user is looking at the session shows in the window's title,
+    // but that is set only once this hook has exited.
+    if config.mode.focuses() {
+        if let Some(title) = title::while_waiting(input) {
+            if start_alert_once_marked(json).is_ok() {
+                output::hook_line(&title::hook_output(&title));
+                return;
+            }
+        }
+    }
+    alert_for(input, config, std::process::id());
+}
+
+/// Leave a process behind that runs `alert_once_marked` for the hook input `json`.
+fn start_alert_once_marked(json: &str) -> Result<()> {
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.arg("alert-once-marked");
+    // It is no longer below Claude when it looks for the terminal.
+    cmd.args(process_tree::claude_pid().map(|pid| pid.to_string()));
+    subprocess::start_detached_with_input(&mut cmd, json)?;
+    Ok(())
+}
+
+/// Alert for the hook input on stdin, once the hook's title is on the window.
+fn alert_once_marked(claude: Option<u32>) -> Result<()> {
+    let (input, _) = read_hook_input()?;
+    std::thread::sleep(title::VISIBLE_AFTER);
+    // Read it only now: we may have been turned off in the meantime.
+    let config = Config::load();
+    if config.enabled {
+        alert_for(&input, &config, claude.unwrap_or_else(std::process::id));
+    }
+    Ok(())
+}
+
+fn notification_type(input: &HookInput) -> NotificationType {
+    let given = input.notification_type.clone();
+    given.unwrap_or_else(|| "".into())
+}
+
+fn alert_for(input: &HookInput, config: &Config, pid: u32) {
+    dispatch(
+        &notification_type(input),
+        input.message.as_deref().unwrap_or(""),
+        input.cwd.as_deref(),
+        input.session_id.as_deref(),
+        config,
+        false,
+        pid,
+    );
+}
+
+/// Leave a process behind that runs `alert_if_open` after `alert_delay_ms`, so
+/// that neither the hook nor Claude waits for it. If it can't be started, Claude
 /// Code's Notification still brings the alert, about 6 s after the request.
-fn alert_later(session_id: &str, delay_ms: u32) {
+fn alert_later(session_id: &str, config: &Config) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let mut delay = Duration::from_millis(config.alert_delay_ms.into());
+    if config.mode.focuses() {
+        delay = delay.max(title::VISIBLE_AFTER);
+    }
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["alert-if-open", session_id, &delay_ms.to_string()]);
+    cmd.args(["alert-if-open", session_id, &delay.as_millis().to_string()]);
     let _ = subprocess::start_detached(&mut cmd);
 }
 
@@ -293,26 +350,6 @@ fn alert_if_open(session_id: &str, delay: Duration) {
     }
 }
 
-/// The window title set for a Claude session: `claude · <project> [cf:<id8>]`,
-/// or `claude [cf:<id8>]` when there is no project dir. The bracketed marker is
-/// what the extension matches.
-fn session_start_title(cwd: Option<&str>, marker: &str) -> String {
-    match cwd.and_then(text::project_name) {
-        Some(project) => format!("claude \u{00b7} {project} {marker}"),
-        None => format!("claude {marker}"),
-    }
-}
-
-/// Build the SessionStart hook's JSON stdout: a top-level `terminalSequence`
-/// carrying an OSC 2 (window title) escape, BEL-terminated. `None` when there is
-/// no session id to tag (then no title is set and matching uses the PID fallback).
-fn session_start_terminal_sequence(session_id: Option<&str>, cwd: Option<&str>) -> Option<String> {
-    let marker = session_id.and_then(focus::session_marker)?;
-    let title = session_start_title(cwd, &marker);
-    let osc = format!("\u{1b}]2;{title}\u{7}");
-    Some(serde_json::json!({ "terminalSequence": osc }).to_string())
-}
-
 /// Perform the focus and/or notify actions for a notification.
 /// Shared by the real hook path (`force = false`, honors `mode`) and the
 /// `test` subcommand (`force = true`, fires BOTH legs regardless of `mode`).
@@ -330,52 +367,54 @@ fn dispatch(
     let should_focus = force || config.mode.focuses();
     let should_notify = force || config.mode.notifies();
 
-    // Runs alongside the focus call below, which can take a while. `test` always
-    // alerts, so it doesn't ask.
+    // Runs alongside the search for the window below, which can take a while.
+    // `test` always alerts, so it doesn't ask.
     let dnd = (should_notify && !force).then(notify::DndCheck::start);
-
-    // A focus request whose outcome doesn't matter; see the end.
-    let mut unanswered = None;
-    let outcome = if should_focus {
-        let target = focus::FocusTarget {
-            pid: process_tree::terminal_pid_from(pid),
-            session_marker: focus::notification_marker(
-                session_id,
-                std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
-                    .ok()
-                    .as_deref(),
-            ),
-            duration_ms: config.notification_timeout_ms,
-        };
-        let focuser = focus::detect_focuser();
-        if should_notify && target.session_marker.is_some() {
-            // Need the result to gate notify (4.3b): synchronous, bounded call.
-            focuser.focus(&target)
-        } else {
-            // Nothing to gate, so don't hold up the alert. Either
-            // focus-only, or no marker: then the window is only a PID guess,
-            // which must not drop the alert. Extensions before v7 can still
-            // answer "already focused" to one (#68), so ignore the outcome.
-            unanswered = Some(focuser.start(&target));
-            focus::FocusOutcome::Unavailable
+    let alert = || {
+        if should_notify {
+            notify::send_notification(notification_type, message, cwd, config, dnd);
         }
-    } else {
-        focus::FocusOutcome::Unavailable
+    };
+    if !should_focus {
+        alert();
+        return true;
+    }
+
+    let session_marker = session_id.and_then(focus::session_marker);
+    // Without a marker to look for, the window is only a guess, which must not
+    // drop the alert. Extensions before v7 can still answer "already focused" to
+    // one (#68).
+    let may_drop_alert = should_notify && session_marker.is_some();
+    let raise = || {
+        focus::detect_focuser().focus(&focus::FocusTarget {
+            // Asks tmux, which can be slow to answer.
+            pid: process_tree::terminal_pid_from(pid),
+            session_marker,
+            duration_ms: config.notification_timeout_ms,
+        })
     };
 
-    // The title can't tell which tmux window is showing, so ask tmux as well.
-    let suppress =
-        focus::focus_suppresses_notify(&outcome, force) && process_tree::tmux_pane_is_showing();
-    if should_notify && !suppress {
-        notify::send_notification(notification_type, message, cwd, config, dnd);
+    if may_drop_alert {
+        // The title can't tell which tmux window is showing, so ask tmux as well.
+        let suppress =
+            focus::focus_suppresses_notify(&raise(), force) && process_tree::tmux_pane_is_showing();
+        if !suppress {
+            alert();
+        }
+        return !suppress;
     }
 
-    // The request is made by this process, so it must be out before we exit, and
-    // an older extension needs a second one after its answer to the first.
-    if let Some(pending) = unanswered {
-        pending.wait();
-    }
-    !suppress
+    // The outcome doesn't matter, so don't let it hold up the alert.
+    std::thread::scope(|scope| {
+        let raising = std::thread::Builder::new().spawn_scoped(scope, raise);
+        alert();
+        // The request is made by this process, so it must be out before we exit,
+        // and an older extension needs a second one after its answer to the first.
+        if let Ok(raising) = raising {
+            let _ = raising.join();
+        }
+    });
+    true
 }
 
 #[cfg(test)]
@@ -420,6 +459,15 @@ mod tests {
             ),
             (&["alert-if-open", "abc"], Command::Help),
             (&["alert-if-open", "abc", "x"], Command::Help),
+            (
+                &["alert-once-marked", "42"],
+                Command::AlertOnceMarked { pid: Some(42) },
+            ),
+            (
+                &["alert-once-marked"],
+                Command::AlertOnceMarked { pid: None },
+            ),
+            (&["alert-once-marked", "x"], Command::Help),
         ] {
             assert_eq!(parse(args).unwrap(), expected, "{args:?}");
         }
@@ -439,46 +487,5 @@ mod tests {
         let input: HookInput =
             serde_json::from_str(r#"{"notification_type":"brand_new","new_key":1}"#).unwrap();
         assert_eq!(input.notification_type, Some("brand_new".into()));
-    }
-
-    #[test]
-    fn session_start_title_includes_project_and_marker() {
-        assert_eq!(
-            session_start_title(Some("/home/u/git_repos/claude-focus"), "[cf:50613d2b]"),
-            "claude · claude-focus [cf:50613d2b]"
-        );
-    }
-
-    #[test]
-    fn session_start_title_without_project() {
-        assert_eq!(session_start_title(None, "[cf:abc]"), "claude [cf:abc]");
-        assert_eq!(
-            session_start_title(Some("/"), "[cf:abc]"),
-            "claude [cf:abc]"
-        );
-    }
-
-    #[test]
-    fn session_start_sequence_is_osc2_json_with_marker() {
-        let json = session_start_terminal_sequence(
-            Some("50613d2b-7490-497a-965c-6992e1bc7d45"),
-            Some("/home/u/git_repos/claude-focus"),
-        )
-        .expect("a session id yields a sequence");
-        // Parse it back and check the exact OSC 2 string.
-        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            v["terminalSequence"].as_str().unwrap(),
-            "\u{1b}]2;claude · claude-focus [cf:50613d2b]\u{7}"
-        );
-    }
-
-    #[test]
-    fn session_start_sequence_none_without_session_id() {
-        assert_eq!(session_start_terminal_sequence(None, Some("/tmp")), None);
-        assert_eq!(
-            session_start_terminal_sequence(Some(""), Some("/tmp")),
-            None
-        );
     }
 }

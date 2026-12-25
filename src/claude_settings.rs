@@ -1,5 +1,4 @@
-//! Claude Code's own `settings.json`: which hooks are registered in it, and
-//! whether it stops Claude from changing the terminal title.
+//! Claude Code's own `settings.json`: which hooks are registered in it.
 
 use crate::dirs;
 use crate::sessions::TRACKING_EVENTS;
@@ -52,11 +51,6 @@ impl ClaudeSettings {
             .into_iter()
             .filter(|event| !self.has_hook(event))
             .collect()
-    }
-
-    /// Whether `env.CLAUDE_CODE_DISABLE_TERMINAL_TITLE` is "1".
-    pub fn disables_terminal_title(&self) -> bool {
-        self.json["env"]["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] == "1"
     }
 }
 
@@ -118,18 +112,5 @@ mod tests {
         let missing = with_hook("Stop", "/home/u/.local/bin/claude-focus").missing_tracking_hooks();
         assert_eq!(missing.len(), TRACKING_EVENTS.len() - 1);
         assert!(!missing.contains(&"Stop"));
-    }
-
-    #[test]
-    fn terminal_title_is_only_disabled_by_1() {
-        let env = |value: &str| {
-            settings(&format!(
-                r#"{{"env":{{"CLAUDE_CODE_DISABLE_TERMINAL_TITLE":{value}}}}}"#
-            ))
-        };
-        assert!(env("\"1\"").disables_terminal_title());
-        assert!(!env("\"0\"").disables_terminal_title());
-        assert!(!env("1").disables_terminal_title());
-        assert!(!settings("{}").disables_terminal_title());
     }
 }
