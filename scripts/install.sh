@@ -306,7 +306,10 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
     fi
-    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}"; then
+    # Budgie and GNOME Flashback name GNOME too, but don't run GNOME Shell.
+    # Keep in step with is_gnome in src/focus.rs.
+    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
+        grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"; then
         echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then

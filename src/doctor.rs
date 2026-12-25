@@ -5,7 +5,7 @@ use crate::claude_settings::ClaudeSettings;
 use crate::config::{config_path, read_text, Config};
 use crate::dbus::{self, IFACE};
 use crate::dirs;
-use crate::focus::{current_desktop, is_gnome, on_path};
+use crate::focus::{current_desktop, is_gnome, needs_gnome, on_path};
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
 use std::fmt;
@@ -152,14 +152,10 @@ fn check_settings(config: &Config) -> Vec<Check> {
 
 /// On any other desktop than GNOME, alerts don't try to raise the window.
 fn check_desktop(current_desktop: Option<&str>) -> Check {
-    let found = match current_desktop {
-        Some(d) if !d.is_empty() => format!("is \"{d}\""),
-        _ => "isn't set".to_string(),
-    };
     Check::warn_unless(
         is_gnome(current_desktop),
         "desktop is GNOME",
-        &format!("auto-focus is off: it needs GNOME, and XDG_CURRENT_DESKTOP {found}"),
+        &format!("auto-focus is off: {}", needs_gnome(current_desktop)),
     )
 }
 
@@ -241,7 +237,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
             missing.is_empty(),
             "hooks for the list of waiting sessions registered",
             &format!(
-                "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
                 missing.join(", ")
             ),
         ));

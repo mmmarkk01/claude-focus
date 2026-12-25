@@ -50,11 +50,6 @@ fn is_tmux_server(name: &str) -> bool {
     name == "tmux: server"
 }
 
-/// The terminal that this process runs in.
-pub fn find_terminal_pid() -> Option<u32> {
-    terminal_pid_from(std::process::id())
-}
-
 /// The terminal that `pid` runs in: its nearest ancestor that is one. Inside
 /// tmux, that of a client which shows the session.
 pub fn terminal_pid_from(pid: u32) -> Option<u32> {

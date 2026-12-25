@@ -12,6 +12,11 @@ notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 # Desktop notification timeout (ms)
 notification_timeout_ms = 5000
 
+# How long a permission prompt, question or plan may stay open before the alert
+# (ms). Answer sooner and there is none. 10000 = wait for Claude Code's own
+# notification, about 6 seconds. Needs waiting_list = true.
+alert_delay_ms = 1000
+
 # Sound alert
 play_sound = false
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"

@@ -30,8 +30,12 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// No usable backend, or the call failed/timed out.
+    /// From a `Focuser`: the backend was asked, but the call failed/timed out.
+    /// `dispatch` also uses it when it wanted no focus or didn't wait for the result.
     Unavailable,
+    /// There is no backend to ask here, so nothing was tried. Holds what is
+    /// missing, from `needs_gnome`.
+    NotAsked(String),
 }
 
 pub trait Focuser {
@@ -89,12 +93,26 @@ pub fn current_desktop() -> Option<String> {
     std::env::var("XDG_CURRENT_DESKTOP").ok()
 }
 
-/// Whether `current_desktop` is GNOME, the only desktop where we can raise a
-/// window. GNOME-on-X11 works too (the extension is compositor-agnostic), so we
-/// gate on the desktop, not the session type. The preflight in scripts/install.sh
-/// has the same test, and also wants Wayland.
+/// Whether `current_desktop` runs GNOME Shell, the only desktop where we can
+/// raise a window. Budgie (`Budgie:GNOME`) and GNOME Flashback
+/// (`GNOME-Flashback:GNOME`) name GNOME too, but have a shell of their own that
+/// can't load the extension. GNOME-on-X11 works too (the extension is
+/// compositor-agnostic), so we gate on the desktop, not the session type. The
+/// preflight in scripts/install.sh has the same test, and also wants Wayland.
 pub fn is_gnome(current_desktop: Option<&str>) -> bool {
-    current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
+    current_desktop.is_some_and(|d| {
+        let d = d.to_ascii_lowercase();
+        d.contains("gnome") && !d.contains("budgie") && !d.contains("gnome-flashback")
+    })
+}
+
+/// What to tell the user when `is_gnome(current_desktop)` is false.
+pub fn needs_gnome(current_desktop: Option<&str>) -> String {
+    let found = match current_desktop {
+        Some(d) if !d.is_empty() => format!("is \"{d}\""),
+        _ => "isn't set".to_string(),
+    };
+    format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
 }
 
 /// 4.3b: suppress the banner+sound when the target window is already focused —
@@ -103,13 +121,13 @@ pub fn focus_suppresses_notify(outcome: &FocusOutcome, force: bool) -> bool {
     !force && *outcome == FocusOutcome::AlreadyFocused
 }
 
-/// Fallback backend: no compositor integration available. Still lets the caller
-/// notify; never calls anything.
-pub struct NoopFocuser;
+/// Fallback backend: no compositor integration available, for the reason it
+/// holds. Still lets the caller notify; never calls anything.
+pub struct NoopFocuser(String);
 
 impl Focuser for NoopFocuser {
     fn start(&self, _target: &FocusTarget) -> Pending<FocusOutcome> {
-        Pending::none()
+        Pending::ready(FocusOutcome::NotAsked(self.0.clone()))
     }
 }
 
@@ -145,10 +163,11 @@ fn may_execute(path: &Path) -> bool {
 /// backend; anything else → `NoopFocuser` (so the binary never even attempts a
 /// D-Bus call into the void). X11/non-GNOME is Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
-    if is_gnome(current_desktop().as_deref()) {
+    let desktop = current_desktop();
+    if is_gnome(desktop.as_deref()) {
         Box::new(crate::dbus::GnomeShellFocuser)
     } else {
-        Box::new(NoopFocuser)
+        Box::new(NoopFocuser(needs_gnome(desktop.as_deref())))
     }
 }
 
@@ -198,12 +217,33 @@ mod tests {
     }
 
     #[test]
-    fn only_a_desktop_that_names_gnome_is_gnome() {
-        for desktop in ["GNOME", "ubuntu:GNOME", "gnome"] {
+    fn only_a_desktop_with_gnome_shell_is_gnome() {
+        for desktop in ["GNOME", "ubuntu:GNOME", "gnome", "GNOME-Classic:GNOME"] {
             assert!(is_gnome(Some(desktop)), "{desktop}");
         }
-        for desktop in [Some("KDE"), Some(""), None] {
+        for desktop in [
+            Some("KDE"),
+            Some("Budgie:GNOME"),
+            Some("GNOME-Flashback:GNOME"),
+            Some(""),
+            None,
+        ] {
             assert!(!is_gnome(desktop), "{desktop:?}");
+        }
+    }
+
+    #[test]
+    fn another_desktop_is_the_reason_to_give() {
+        for (desktop, found) in [
+            (Some("KDE"), "is \"KDE\""),
+            (Some("XFCE"), "is \"XFCE\""),
+            (None, "isn't set"),
+            (Some(""), "isn't set"),
+        ] {
+            assert_eq!(
+                needs_gnome(desktop),
+                format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
+            );
         }
     }
 
@@ -247,18 +287,20 @@ mod tests {
             FocusOutcome::Raised,
             FocusOutcome::NotFound,
             FocusOutcome::Unavailable,
+            FocusOutcome::NotAsked("no GNOME".into()),
         ] {
             assert!(!focus_suppresses_notify(&o, false));
         }
     }
 
     #[test]
-    fn noop_focuser_is_always_unavailable() {
+    fn noop_focuser_says_why_it_did_not_ask() {
         let t = FocusTarget {
             pid: Some(1),
             session_marker: None,
             duration_ms: 0,
         };
-        assert_eq!(NoopFocuser.focus(&t), FocusOutcome::Unavailable);
+        let noop = NoopFocuser("no GNOME".into());
+        assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no GNOME".into()));
     }
 }

@@ -33,10 +33,12 @@ pub struct Pending<T> {
 }
 
 impl<T: Send + 'static> Pending<T> {
-    /// No answer will come.
-    pub fn none() -> Self {
+    /// An answer that is already there.
+    pub fn ready(answer: T) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(answer);
         Self {
-            answer: None,
+            answer: Some(rx),
             deadline: Instant::now(),
         }
     }
@@ -231,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn no_answer_is_not_waited_for() {
-        assert_eq!(Pending::<()>::none().wait(), None);
+    fn an_answer_that_is_already_there_is_given() {
+        assert_eq!(Pending::ready(7).wait(), Some(7));
     }
 }
