@@ -1,12 +1,12 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {Highlights} from './highlight.js';
 import {WaitingMenu} from './waitingMenu.js';
 import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
@@ -40,10 +40,6 @@ const IFACE_XML = `
     </method>
   </interface>
 </node>`;
-
-const BORDER_WIDTH = 3;
-const BORDER_COLOR = '#00ff41';
-const FADE_DURATION = 300;
 
 // The Quick Settings tile: click = on/off, chevron = mode, sound, test, settings.
 const FocusToggle = GObject.registerClass(
@@ -151,8 +147,7 @@ class FocusIndicator extends SystemIndicator {
 
 export default class FocusByPidExtension extends Extension {
     _dbusId = null;
-    _highlights = [];
-    _timeouts = [];
+    _highlights = new Highlights();
     _indicator = null;
     _waiting = null;
     // Which window each session was last used in. Kept here because GNOME
@@ -195,7 +190,7 @@ export default class FocusByPidExtension extends Extension {
 
     disable() {
         this._disableUi();
-        this._clearHighlights();
+        this._highlights.clear();
         if (this._impl) {
             this._impl.unexport();
             this._impl = null;
@@ -325,18 +320,6 @@ export default class FocusByPidExtension extends Extension {
         await this.refresh();
     }
 
-    _clearHighlights() {
-        for (const id of this._timeouts)
-            GLib.source_remove(id);
-        this._timeouts = [];
-
-        for (const borders of this._highlights) {
-            for (const b of borders)
-                b.destroy();
-        }
-        this._highlights = [];
-    }
-
     // Not called by claude-focus: for trying things out by hand with `gdbus call`.
     ActivateByPid(pid) {
         const win = this._findBestWindowByPid(pid);
@@ -372,7 +355,7 @@ export default class FocusByPidExtension extends Extension {
         // calls activateWindow unconditionally — this mirrors it.
         Main.activateWindow(win);
 
-        this._highlightWindow(win, duration_ms || 3000);
+        this._highlights.flash(win, duration_ms || 3000);
         return true;
     }
 
@@ -421,7 +404,7 @@ export default class FocusByPidExtension extends Extension {
             workspace.activate(global.get_current_time());
         }
         Main.activateWindow(win);
-        this._highlightWindow(win, duration_ms || 3000);
+        this._highlights.flash(win, duration_ms || 3000);
     }
 
     // Whether `pid` is a running terminal emulator, going by its process name.
@@ -448,49 +431,5 @@ export default class FocusByPidExtension extends Extension {
         // Sort by most recently focused first
         matches.sort((a, b) => b.get_user_time() - a.get_user_time());
         return matches[0];
-    }
-
-    _highlightWindow(win, duration_ms) {
-        const rect = win.get_frame_rect();
-        const bw = BORDER_WIDTH;
-
-        const borders = [
-            // Top
-            this._createBorder(rect.x - bw, rect.y - bw, rect.width + 2 * bw, bw),
-            // Bottom
-            this._createBorder(rect.x - bw, rect.y + rect.height, rect.width + 2 * bw, bw),
-            // Left
-            this._createBorder(rect.x - bw, rect.y, bw, rect.height),
-            // Right
-            this._createBorder(rect.x + rect.width, rect.y, bw, rect.height),
-        ];
-
-        this._highlights.push(borders);
-
-        const timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, duration_ms, () => {
-            for (const border of borders) {
-                border.ease({
-                    opacity: 0,
-                    duration: FADE_DURATION,
-                    onComplete: () => border.destroy(),
-                });
-            }
-            const idx = this._highlights.indexOf(borders);
-            if (idx >= 0) this._highlights.splice(idx, 1);
-            const tidx = this._timeouts.indexOf(timeoutId);
-            if (tidx >= 0) this._timeouts.splice(tidx, 1);
-            return GLib.SOURCE_REMOVE;
-        });
-        this._timeouts.push(timeoutId);
-    }
-
-    _createBorder(x, y, width, height) {
-        const border = new St.Bin({
-            style: `background-color: ${BORDER_COLOR};`,
-            x, y, width, height,
-            reactive: false,
-        });
-        Main.layoutManager.uiGroup.add_child(border);
-        return border;
     }
 }

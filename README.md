@@ -579,6 +579,7 @@ claude-focus/
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
 │   ├── cliOutput.js            # Reads the binary's output (settings, doctor), node-tested
+│   ├── highlight.js            # The border that flashes around a raised window
 │   ├── waitingMenu.js          # Top bar menu of the waiting sessions
 │   ├── stylesheet.css          # Its looks
 │   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
