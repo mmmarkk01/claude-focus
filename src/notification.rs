@@ -1,5 +1,6 @@
 //! The types of notification Claude Code sends.
 
+use anyhow::{anyhow, Error};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -62,6 +63,14 @@ impl NotificationType {
             Self::ElicitationResponse => "elicitation_response",
             Self::Other(name) => name,
         }
+    }
+
+    /// What to say about a name that isn't one of the types to choose from.
+    pub fn unknown_error(name: &str) -> Error {
+        anyhow!(
+            "unknown notification type {name:?}: expected any of {}",
+            Self::CONFIGURABLE.each_ref().map(Self::name).join(", ")
+        )
     }
 
     pub fn banner(&self) -> Banner {

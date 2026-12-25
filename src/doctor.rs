@@ -137,6 +137,12 @@ fn check_settings(config: &Config) -> Vec<Check> {
             None => Check::fail("sound file set", "set sound_file or play_sound=false"),
         });
     }
+    for e in config.notify_types_errors() {
+        checks.push(Check::warn(
+            "notify_types has an unknown name",
+            e.to_string(),
+        ));
+    }
     if let Some(e) = config.quiet_hours_error() {
         checks.push(Check::warn(
             "quiet_hours is ignored",
