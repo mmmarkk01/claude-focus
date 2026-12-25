@@ -1,8 +1,8 @@
 //! Integration tests for the SessionStart title-tagging path and the
 //! always-exit-0 hook contract. Runs the real built binary the way Claude Code
 //! does: pipe a JSON payload on stdin. Hermetic: HOME and XDG_CONFIG_HOME
-//! point at an empty dir, and PATH is emptied so no real focus/notify subprocess
-//! can fire.
+//! point at an empty dir, and PATH is emptied and the session bus isn't there, so
+//! no real focus or notification can happen.
 
 use std::io::Write;
 use std::path::Path;
@@ -20,6 +20,7 @@ fn run_hook(payload: &str) -> (bool, String) {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", "")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

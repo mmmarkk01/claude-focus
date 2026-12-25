@@ -1,0 +1,154 @@
+//! A session bus with only GNOME Shell on it, for tests that run the real binary.
+
+#![allow(dead_code)] // no test file uses all of it
+
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use zbus::{block_on, connection, interface, Guid};
+
+/// What the extension answers to `HighlightBySession`; runs on every call.
+type Answer = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
+
+/// The calls that came in, as `Method(arguments)`.
+#[derive(Clone, Default)]
+pub struct Calls(Arc<Mutex<Vec<String>>>);
+
+impl Calls {
+    fn add(&self, call: String) {
+        self.0.lock().unwrap().push(call);
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// The bus itself: a client says hello before anything else.
+struct Bus;
+
+#[interface(name = "org.freedesktop.DBus")]
+impl Bus {
+    fn hello(&self) -> &str {
+        ":1.1"
+    }
+}
+
+/// The current extension.
+struct Extension {
+    calls: Calls,
+    answer: Answer,
+}
+
+#[interface(name = "org.gnome.Shell.Extensions.FocusByPid")]
+impl Extension {
+    #[zbus(out_args("found", "already_focused"))]
+    fn highlight_by_session(&self, marker: &str, pid: u32, duration_ms: u32) -> (bool, bool) {
+        self.calls.add(format!(
+            "HighlightBySession({marker}, {pid}, {duration_ms})"
+        ));
+        (self.answer)()
+    }
+
+    fn highlight_by_pid(&self, pid: u32, duration_ms: u32) -> bool {
+        self.calls
+            .add(format!("HighlightByPid({pid}, {duration_ms})"));
+        true
+    }
+
+    fn extension_version(&self) -> u32 {
+        7
+    }
+}
+
+/// An extension from before `HighlightBySession`.
+struct OldExtension(Calls);
+
+#[interface(name = "org.gnome.Shell.Extensions.FocusByPid")]
+impl OldExtension {
+    fn highlight_by_pid(&self, pid: u32, duration_ms: u32) -> bool {
+        self.0.add(format!("HighlightByPid({pid}, {duration_ms})"));
+        true
+    }
+}
+
+const EXTENSION_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
+
+/// The socket of the bus for `dir`: an abstract one named after the folder, as
+/// the path of a socket file can't be longer than 107 bytes.
+fn socket_name(dir: &Path) -> &str {
+    dir.file_name().and_then(|n| n.to_str()).expect("a name")
+}
+
+fn listen(dir: &Path) -> UnixListener {
+    let address = SocketAddr::from_abstract_name(socket_name(dir)).expect("socket address");
+    UnixListener::bind_addr(&address).expect("listen on the fake bus")
+}
+
+/// The `DBUS_SESSION_BUS_ADDRESS` of the bus for `dir`.
+pub fn address(dir: &Path) -> String {
+    format!("unix:abstract={}", socket_name(dir))
+}
+
+/// Serve every client of a new bus for `dir`, for as long as the test process runs.
+fn serve(
+    dir: &Path,
+    add: impl Fn(connection::Builder<'static>) -> connection::Builder<'static> + Send + Sync + 'static,
+) {
+    let listener = listen(dir);
+    let add = Arc::new(add);
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (client, add): (UnixStream, _) = (client.expect("accept a client"), add.clone());
+            std::thread::spawn(move || {
+                block_on(async {
+                    let bus = connection::Builder::unix_stream(client)
+                        .server(Guid::generate())
+                        .p2p()
+                        .serve_at("/org/freedesktop/DBus", Bus);
+                    // A client may hang up at any point.
+                    if let Ok(bus) = add(bus).build().await {
+                        bus.closed().await;
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// A bus for `dir` whose Shell runs the current extension.
+pub fn with_extension(
+    dir: &Path,
+    answer: impl Fn() -> (bool, bool) + Send + Sync + 'static,
+) -> Calls {
+    let calls = Calls::default();
+    let (log, answer): (_, Answer) = (calls.clone(), Arc::new(answer));
+    serve(dir, move |bus| {
+        let (calls, answer) = (log.clone(), answer.clone());
+        bus.serve_at(EXTENSION_PATH, Extension { calls, answer })
+    });
+    calls
+}
+
+/// A bus for `dir` whose Shell still runs an extension without `HighlightBySession`.
+pub fn with_old_extension(dir: &Path) -> Calls {
+    let calls = Calls::default();
+    let log = calls.clone();
+    serve(dir, move |bus| {
+        bus.serve_at(EXTENSION_PATH, OldExtension(log.clone()))
+    });
+    calls
+}
+
+/// A bus for `dir` whose Shell doesn't run the extension.
+pub fn without_extension(dir: &Path) {
+    serve(dir, |bus| bus);
+}
+
+/// A bus for `dir` that takes connections and then says nothing. It lasts as long
+/// as the returned listener.
+pub fn hung(dir: &Path) -> UnixListener {
+    listen(dir)
+}

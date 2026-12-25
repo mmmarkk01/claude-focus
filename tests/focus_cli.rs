@@ -1,10 +1,16 @@
 //! What `claude-focus focus <session>` says when it can't raise the window.
-//! Runs the real binary with only stubs for `gdbus` and `tmux`, or nothing, on its PATH.
+//! Runs the real binary with a session bus of its own, and only a stub `tmux`, or
+//! nothing, on its PATH.
+
+mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// What the extension answers: `(found, already_focused)`.
+const RAISED: fn() -> (bool, bool) = || (true, false);
+const NOT_FOUND: fn() -> (bool, bool) = || (false, false);
 const NO_ANSWER: &str =
     "claude-focus: the GNOME extension didn't answer (see `claude-focus doctor`)\n";
 
@@ -25,13 +31,6 @@ impl Home {
         )
         .expect("write session");
         Self(dir)
-    }
-
-    /// Put a `gdbus` on the PATH that notes it was called, then runs `body`.
-    fn with_gdbus(self, body: &str) -> Self {
-        let asked = self.0.join("asked");
-        self.stub("gdbus", &format!(": > '{}'; {body}", asked.display()));
-        self
     }
 
     /// Put the session in pane `%3` of a tmux that has one client, and note the
@@ -68,10 +67,6 @@ impl Home {
             .expect("chmod stub");
     }
 
-    fn asked(&self) -> bool {
-        self.0.join("asked").exists()
-    }
-
     /// Run `focus abc` with this `XDG_CURRENT_DESKTOP`; return whether it
     /// succeeded, and its stderr.
     fn focus(&self, desktop: Option<&str>) -> (bool, String) {
@@ -81,6 +76,7 @@ impl Home {
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join(".config"))
             .env("XDG_RUNTIME_DIR", &self.0)
+            .env("DBUS_SESSION_BUS_ADDRESS", common::address(&self.0))
             .env("PATH", &self.0);
         if let Some(d) = desktop {
             cmd.env("XDG_CURRENT_DESKTOP", d);
@@ -101,7 +97,8 @@ impl Drop for Home {
 
 #[test]
 fn another_desktop_is_named_and_the_extension_not_asked() {
-    let home = Home::new("desktop").with_gdbus("echo '(true, false)'");
+    let home = Home::new("desktop");
+    let calls = common::with_extension(&home.0, RAISED);
     for (desktop, found) in [
         (Some("KDE"), "is \"KDE\""),
         (Some("Budgie:GNOME"), "is \"Budgie:GNOME\""),
@@ -117,37 +114,40 @@ fn another_desktop_is_named_and_the_extension_not_asked() {
         );
         assert_eq!(home.focus(desktop), (false, message));
     }
-    assert!(!home.asked());
-}
-
-#[test]
-fn a_missing_gdbus_is_named() {
-    let home = Home::new("no-gdbus");
-    let message = "claude-focus: can't raise the window: it needs gdbus, which isn't on PATH (install libglib2.0-bin)\n";
-    assert_eq!(home.focus(Some("GNOME")), (false, message.into()));
+    assert_eq!(calls.list(), [""; 0]);
 }
 
 #[test]
 fn an_extension_that_does_not_answer_is_still_blamed() {
-    let home = Home::new("no-answer").with_gdbus("exit 1");
-    assert_eq!(home.focus(Some("GNOME")), (false, NO_ANSWER.into()));
-    assert!(home.asked());
+    let no_bus = Home::new("no-bus");
+    assert_eq!(no_bus.focus(Some("GNOME")), (false, NO_ANSWER.into()));
+
+    let not_loaded = Home::new("not-loaded");
+    common::without_extension(&not_loaded.0);
+    assert_eq!(not_loaded.focus(Some("GNOME")), (false, NO_ANSWER.into()));
 }
 
 #[test]
 fn an_answer_is_reported_as_before() {
-    let raised = Home::new("raised").with_gdbus("echo '(true, false)'");
+    let raised = Home::new("raised");
+    common::with_extension(&raised.0, RAISED);
     assert_eq!(raised.focus(Some("GNOME")), (true, String::new()));
 
-    let not_found = Home::new("not-found").with_gdbus("echo '(false, false)'");
+    let not_found = Home::new("not-found");
+    common::with_extension(&not_found.0, NOT_FOUND);
     let message = "claude-focus: couldn't find that session's terminal window\n";
     assert_eq!(not_found.focus(Some("GNOME")), (false, message.into()));
 }
 
 #[test]
 fn in_tmux_it_says_that_the_pane_is_showing() {
-    let run = |name, gdbus, desktop| {
-        let home = Home::new(name).with_gdbus(gdbus).in_tmux();
+    // Without an `answer` the extension isn't loaded.
+    let run = |name, answer: Option<fn() -> (bool, bool)>, desktop| {
+        let home = Home::new(name).in_tmux();
+        match answer {
+            Some(answer) => drop(common::with_extension(&home.0, answer)),
+            None => common::without_extension(&home.0),
+        }
         let result = home.focus(Some(desktop));
         let selected = std::fs::read_to_string(home.0.join("selected")).expect("pane selected");
         assert_eq!(selected, "%3\n");
@@ -158,19 +158,19 @@ fn in_tmux_it_says_that_the_pane_is_showing() {
         (false, message)
     };
     assert_eq!(
-        run("tmux-desktop", "exit 1", "KDE"),
+        run("tmux-desktop", None, "KDE"),
         but("can't raise the window: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\"")
     );
     assert_eq!(
-        run("tmux-no-answer", "exit 1", "GNOME"),
+        run("tmux-no-answer", None, "GNOME"),
         but("the GNOME extension didn't answer (see `claude-focus doctor`)")
     );
     assert_eq!(
-        run("tmux-not-found", "echo '(false, false)'", "GNOME"),
+        run("tmux-not-found", Some(NOT_FOUND), "GNOME"),
         but("couldn't find that session's terminal window")
     );
     assert_eq!(
-        run("tmux-raised", "echo '(true, false)'", "GNOME"),
+        run("tmux-raised", Some(RAISED), "GNOME"),
         (true, String::new())
     );
 }

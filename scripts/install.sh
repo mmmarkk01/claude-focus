@@ -285,21 +285,15 @@ do_enable() {
 
 preflight() {
     echo "==> Checking dependencies..."
-    local missing_hard=0 dep pkg
+    local missing_hard=0
     if [ "$PREBUILT" -eq 0 ] && ! command -v cargo &>/dev/null; then
         echo "    [FAIL] cargo not found — install Rust: https://rustup.rs" >&2
         echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
-    for dep in notify-send gdbus; do
-        if ! command -v "$dep" &>/dev/null; then
-            case "$dep" in
-                notify-send) pkg="libnotify-bin" ;;
-                gdbus)       pkg="libglib2.0-bin" ;;
-            esac
-            echo "    [warn] $dep not found — sudo apt install $pkg"
-        fi
-    done
+    if ! command -v notify-send &>/dev/null; then
+        echo "    [warn] notify-send not found — sudo apt install libnotify-bin"
+    fi
     # Sound works with any player the hook knows (SOUND_PLAYERS in
     # src/notify.rs, same order); only warn when none is installed.
     local player found_player=""

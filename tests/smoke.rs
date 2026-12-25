@@ -5,8 +5,8 @@
 //!
 //! Hermetic by construction: HOME and XDG_CONFIG_HOME point at an empty dir (so
 //! config is deterministic defaults, not the developer's real config) and PATH
-//! is emptied so the fire-and-forget focus/notify spawns (notify-send, gdbus, gsettings,
-//! pw-play) resolve to nothing. The dispatch path is still exercised, but no
+//! is emptied so the fire-and-forget spawns (notify-send, gsettings, pw-play)
+//! resolve to nothing, and the session bus is one that isn't there. The dispatch path is still exercised, but no
 //! desktop banner or window-raise can fire during `cargo test`.
 
 use std::io::Write;
@@ -30,6 +30,7 @@ fn exits_zero(payload: &str) -> bool {
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", "")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
