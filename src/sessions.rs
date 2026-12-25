@@ -8,8 +8,10 @@
 //!
 //! What the hooks really send (recorded with Claude Code 2.1.357, see #71):
 //! - A permission prompt sends PermissionRequest at once and Notification about
-//!   6 s later, if it's still open. A session is listed from the Notification
-//!   on, so prompts answered right away never show up.
+//!   6 s later, if it's still open. We don't wait for that: the hook leaves a
+//!   process behind that looks again after `alert_delay_ms`, then lists the
+//!   session and alerts. Prompts answered right away thus never show up.
+//! - That Notification doesn't say which request it is about.
 //! - Claude's own questions are permission prompts too, for `AskUserQuestion`.
 //! - Approving sends nothing until the tool has run (see `is_running`).
 //! - A subagent's request stays open while the main session goes on, so
@@ -85,8 +87,12 @@ struct Request {
     /// When it was asked, in Unix seconds and in seconds since boot.
     since: u64,
     uptime: f64,
-    /// Whether Claude Code has sent a Notification for it.
+    /// Whether it has been open long enough to list: `alert_delay_ms` has
+    /// passed, or Claude Code has sent a Notification.
     notified: bool,
+    /// We alerted for it, and its Notification is still to come.
+    #[serde(default)]
+    alerted: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -112,6 +118,14 @@ struct Session {
 impl Session {
     fn clear_agent(&mut self, agent: Option<&str>) {
         self.requests.retain(|r| r.agent.as_deref() != agent);
+    }
+
+    /// Whether its Claude is still running, as far as we can tell.
+    fn alive(&self) -> bool {
+        match (self.pid, self.pid_start) {
+            (Some(pid), Some(start)) => process_tree::start_ticks(pid) == Some(start),
+            _ => true,
+        }
     }
 }
 
@@ -219,6 +233,7 @@ fn notify_requests(s: &mut Session, input: &HookInput, reason: Reason, now: Now)
             since: now.unix(),
             uptime: now.uptime,
             notified: true,
+            alerted: false,
         });
     }
     for r in &mut s.requests {
@@ -247,7 +262,43 @@ fn new_request(input: &HookInput, now: Now) -> Request {
         since: now.unix(),
         uptime: now.uptime,
         notified: false,
+        alerted: false,
     }
+}
+
+/// The requests in `s` that have been open for `delay` seconds are due: list
+/// them. Returns whether to alert as well; if so, marks the request it is for.
+fn claim(s: &mut Session, delay: f64, now: Now, running: impl Fn(&Request) -> bool) -> bool {
+    let open: Vec<bool> = s.requests.iter().map(|r| !running(r)).collect();
+    let mut first_due = None;
+    for (i, r) in s.requests.iter_mut().enumerate() {
+        // Both times are rounded to 10 ms.
+        if open[i] && !r.notified && now.uptime - r.uptime >= delay - 0.05 {
+            r.notified = true;
+            first_due.get_or_insert(i);
+        }
+    }
+    // Behind an older request, this one's dialog isn't on screen yet, and the
+    // user knows about the older one. Its own Notification will alert.
+    match first_due {
+        Some(i) if !open[..i].contains(&true) => {
+            s.requests[i].alerted = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the permission Notification that just came is one we already alerted
+/// for. It doesn't say what it is about, so with any other request open, say no:
+/// alerting twice beats missing one. Each alert answers for one Notification.
+fn take_alerted(s: &mut Session, running: impl Fn(&Request) -> bool) -> bool {
+    let mut open = s.requests.iter().filter(|r| !running(r)).peekable();
+    let taken = open.peek().is_some() && open.all(|r| r.alerted);
+    if taken {
+        s.requests.iter_mut().for_each(|r| r.alerted = false);
+    }
+    taken
 }
 
 fn hash_input(input: &HookInput) -> u64 {
@@ -452,21 +503,24 @@ fn lock(base: &Path) -> Option<fs::File> {
 }
 
 /// Record a hook event. `on` is whether sessions should be tracked at all.
-/// Failures are ignored: tracking must never get in Claude's way.
-pub fn record(input: &HookInput, on: bool) {
-    let Some(base) = base_dir() else { return };
+/// Failures are ignored: tracking must never get in Claude's way. Returns
+/// whether this is a Notification that we already alerted for.
+pub fn record(input: &HookInput, on: bool) -> bool {
+    let Some(base) = base_dir() else {
+        return false;
+    };
     let Some(path) = input
         .session_id
         .as_deref()
         .and_then(|id| session_file(&base, id))
     else {
-        return;
+        return false;
     };
     let event = input.hook_event_name.as_deref().unwrap_or("Notification");
     // While we're off, events go by unseen, so what we knew becomes wrong.
     if !on || event == "SessionEnd" {
         let _ = fs::remove_file(&path);
-        return;
+        return false;
     }
     // Only an event that is sent when tracking is set up may start a session's
     // file. Notification predates tracking: without the other hooks (an update
@@ -475,12 +529,12 @@ pub fn record(input: &HookInput, on: bool) {
     // Most tool calls end here: no request was open, so there's nothing to do.
     let known = read_session(&path);
     match &known {
-        None if !starts => return,
-        Some(s) if !starts && event != "Notification" && s.requests.is_empty() => return,
+        None if !starts => return false,
+        Some(s) if !starts && event != "Notification" && s.requests.is_empty() => return false,
         _ => {}
     }
     if create_private(&sessions_dir(&base)).is_err() {
-        return;
+        return false;
     }
     let _lock = lock(&base);
     let before = read_session(&path);
@@ -499,10 +553,62 @@ pub fn record(input: &HookInput, on: bool) {
     s.cwd = input.cwd.clone().or(s.cwd);
     s.tmux = TmuxPane::from_env();
     s.precise = crate::focus::precise_matching_on();
+    let already_alerted = event == "Notification"
+        && input.notification_type == Some(NotificationType::PermissionPrompt)
+        && {
+            let as_is = s.clone();
+            take_alerted(&mut s, |r| is_running(&as_is, r))
+        };
     apply(&mut s, input, Now::read());
     if before.as_ref() != Some(&s) {
         let _ = write_session(&base, &path, &s);
     }
+    already_alerted
+}
+
+/// Change the file of session `id`, if there is one, and return what `f` did.
+fn change<T>(id: &str, f: impl FnOnce(&mut Session) -> T) -> Option<T> {
+    let base = base_dir()?;
+    let path = session_file(&base, id)?;
+    let _lock = lock(&base);
+    let before = read_session(&path)?;
+    let mut s = before.clone();
+    let result = f(&mut s);
+    if s != before {
+        write_session(&base, &path, &s).ok()?;
+    }
+    Some(result)
+}
+
+/// Where a request that we should alert for came from.
+pub struct Asker {
+    pub cwd: Option<String>,
+    /// Its Claude process.
+    pub pid: Option<u32>,
+}
+
+/// List the requests of session `id` that have been open for `delay`. `Some`
+/// when that calls for an alert, which is then the caller's to send.
+pub fn claim_alert(id: &str, delay: Duration) -> Option<Asker> {
+    change(id, |s| {
+        let as_is = s.clone();
+        let alert = s.alive()
+            && claim(s, delay.as_secs_f64(), Now::read(), |r| {
+                is_running(&as_is, r)
+            });
+        alert.then(|| Asker {
+            cwd: s.cwd.clone(),
+            pid: s.pid,
+        })
+    })?
+}
+
+/// The alert from `claim_alert` wasn't sent, because the user is looking at the
+/// session. They may look away without answering, so let its Notification decide.
+pub fn unclaim_alert(id: &str) {
+    change(id, |s| {
+        s.requests.iter_mut().for_each(|r| r.alerted = false)
+    });
 }
 
 /// Every tracked session whose Claude is still running. Removes the files of
@@ -518,10 +624,7 @@ fn load_all() -> Vec<Session> {
         .flatten()
         .filter_map(|e| {
             let s = read_session(&e.path())?;
-            let alive = match (s.pid, s.pid_start) {
-                (Some(pid), Some(start)) => process_tree::start_ticks(pid) == Some(start),
-                _ => true,
-            };
+            let alive = s.alive();
             if !alive {
                 let _ = fs::remove_file(e.path());
             }
@@ -763,6 +866,60 @@ mod tests {
         }
     }
 
+    /// `claim` at `at` seconds, with a delay of one second.
+    fn claim_at(s: &mut Session, at: u64) -> bool {
+        claim(s, 1.0, now(at), |_| false)
+    }
+
+    #[test]
+    fn a_request_still_open_after_the_delay_is_listed_and_alerted_once() {
+        let mut s = replay(&[prompt("go"), bash("PermissionRequest", "ls")]); // at 101
+        assert!(!claim_at(&mut s, 101));
+        assert_eq!(shown(&s), None);
+        assert!(claim_at(&mut s, 102));
+        assert_eq!(shown(&s), NEEDS_LS);
+        assert!(!claim_at(&mut s, 103));
+        // Its Notification is no news; another one is about something else.
+        assert!(take_alerted(&mut s, |_| false));
+        assert!(!take_alerted(&mut s, |_| false));
+    }
+
+    #[test]
+    fn nothing_is_claimed_once_answered_running_or_notified() {
+        let asked = [prompt("go"), bash("PermissionRequest", "ls")];
+        let mut answered = replay(&[&asked[..], &[bash("PostToolUse", "ls")]].concat());
+        assert!(!claim_at(&mut answered, 110));
+        let mut notified = replay(&[&asked[..], &[notification("permission_prompt")]].concat());
+        assert!(!claim_at(&mut notified, 110));
+        let mut running = replay(&asked);
+        assert!(!claim(&mut running, 1.0, now(110), |_| true));
+        assert_eq!(shown(&running), None);
+    }
+
+    #[test]
+    fn a_request_behind_an_open_one_is_listed_but_left_to_its_notification() {
+        let mut s = replay(&[
+            prompt("go"),
+            bash("PermissionRequest", "ls"), // at 101
+            by_agent(bash("PermissionRequest", "pwd"), "a1"), // at 102
+        ]);
+        assert!(claim(&mut s, 1.0, now(102), |_| false));
+        assert!(!claim_at(&mut s, 103));
+        assert!(s.requests.iter().all(|r| r.notified));
+        // This may be about either, so it isn't taken for the alerted one.
+        assert!(!take_alerted(&mut s, |_| false));
+        // Unless the other one runs already.
+        assert!(take_alerted(&mut s, |r| r.agent.is_some()));
+    }
+
+    #[test]
+    fn a_notification_without_an_open_request_is_never_taken_as_alerted() {
+        let mut s = replay(&[prompt("go"), bash("PermissionRequest", "ls")]);
+        assert!(claim_at(&mut s, 102));
+        assert!(!take_alerted(&mut s, |_| true)); // approved, and now running
+        assert!(!take_alerted(&mut Session::default(), |_| false));
+    }
+
     #[test]
     fn rejecting_takes_it_off() {
         // "No"/Esc sends Interrupt, "No" with feedback sends PostToolBatch.
@@ -922,6 +1079,7 @@ mod tests {
                     since,
                     uptime: 0.0,
                     notified: true,
+                    alerted: false,
                 }]
             },
             ..Session::default()

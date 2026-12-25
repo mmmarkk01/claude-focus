@@ -33,8 +33,8 @@ class PrefsUi {
         this._state = {status: 'missing'};
         this._unwatch = null;
         this._watchedPath = null;
-        this._timeoutDebounce = 0;
-        this._pendingTimeoutMs = null;
+        // Changed numbers that aren't saved yet: key -> {timer, ms}.
+        this._pending = new Map();
         this._doctorRows = [];
 
         window.set_default_size(640, 860);
@@ -50,24 +50,37 @@ class PrefsUi {
     destroy() {
         this._unwatch?.();
         this._unwatch = null;
-        // Closing right after a timeout change must still save it.
-        this._flushTimeout(false);
+        // Closing right after changing a number must still save it.
+        for (const [key, {timer, ms}] of this._pending) {
+            GLib.source_remove(timer);
+            Cli.setValue(key, ms);
+        }
+        this._pending.clear();
     }
 
-    // Write the debounced timeout now. `reload` = whether to refresh the UI
-    // afterwards (not when the window is closing).
-    _flushTimeout(reload = true) {
-        if (this._timeoutDebounce)
-            GLib.source_remove(this._timeoutDebounce);
-        this._timeoutDebounce = 0;
-        const ms = this._pendingTimeoutMs;
-        this._pendingTimeoutMs = null;
-        if (ms === null)
-            return;
-        if (reload)
-            this._set('notification_timeout_ms', ms);
-        else
-            Cli.setValue('notification_timeout_ms', ms);
+    // A row for the setting `key`, which is in milliseconds. `range` is the
+    // lowest and highest number of seconds, and the step.
+    _secondsRow(key, range, title, subtitle) {
+        const row = Adw.SpinRow.new_with_range(...range);
+        row.title = title;
+        row.subtitle = subtitle;
+        row.connect('notify::value', () => {
+            if (this._loading)
+                return;
+            // Debounce: clicking +/- quickly shouldn't spawn a write per click.
+            // Remember the value now: a reload during the wait must not
+            // replace what the user picked.
+            if (this._pending.has(key))
+                GLib.source_remove(this._pending.get(key).timer);
+            const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
+                const {ms} = this._pending.get(key);
+                this._pending.delete(key);
+                this._set(key, ms);
+                return GLib.SOURCE_REMOVE;
+            });
+            this._pending.set(key, {timer, ms: Math.round(row.value * 1000)});
+        });
+        return row;
     }
 
     // ---- General page -------------------------------------------------------
@@ -140,24 +153,11 @@ class PrefsUi {
         this._settingsGroups.push(types);
 
         const alerts = new Adw.PreferencesGroup({title: 'Alerts'});
-        this._timeoutRow = Adw.SpinRow.new_with_range(1, 600, 1);
-        this._timeoutRow.title = 'Banner timeout';
-        this._timeoutRow.subtitle = 'Seconds the notification stays up';
-        this._timeoutRow.connect('notify::value', () => {
-            if (this._loading)
-                return;
-            // Debounce: clicking +/- quickly shouldn't spawn a write per click.
-            // Remember the value now: a reload during the wait must not
-            // replace what the user picked.
-            this._pendingTimeoutMs = Math.round(this._timeoutRow.value * 1000);
-            if (this._timeoutDebounce)
-                GLib.source_remove(this._timeoutDebounce);
-            this._timeoutDebounce = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-                this._timeoutDebounce = 0;
-                this._flushTimeout();
-                return GLib.SOURCE_REMOVE;
-            });
-        });
+        this._delayRow = this._secondsRow('alert_delay_ms', [0, 10, 0.5], 'Alert after',
+            'Seconds a prompt or question must stay open first. Needs “Show in top bar”.');
+        alerts.add(this._delayRow);
+        this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1],
+            'Banner timeout', 'Seconds the notification stays up');
         alerts.add(this._timeoutRow);
 
         this._soundRow = new Adw.SwitchRow({title: 'Play sound'});
@@ -418,9 +418,12 @@ class PrefsUi {
             for (const [id, check] of this._typeChecks)
                 check.active = c.notify_types.includes(id);
             // Don't overwrite a change that's still waiting to be saved.
-            if (this._pendingTimeoutMs === null)
+            if (!this._pending.has('notification_timeout_ms'))
                 this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
             // Older binaries don't have these keys: nothing to switch.
+            if (!this._pending.has('alert_delay_ms'))
+                this._delayRow.value = (c.alert_delay_ms ?? 0) / 1000;
+            this._delayRow.sensitive = c.alert_delay_ms !== undefined && c.waiting_list;
             this._waitingRow.sensitive = c.waiting_list !== undefined;
             this._waitingRow.active = c.waiting_list ?? false;
             this._detailsRow.sensitive = c.waiting_list ?? false;

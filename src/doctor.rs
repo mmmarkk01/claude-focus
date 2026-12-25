@@ -246,7 +246,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
             missing.is_empty(),
             "hooks for the list of waiting sessions registered",
             &format!(
-                "missing {} — run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
                 missing.join(", ")
             ),
         ));
