@@ -216,7 +216,10 @@ export class WaitingMenu {
             y_align: Clutter.ActorAlign.START,
         }));
 
-        const text = new St.BoxLayout({vertical: true, x_expand: true});
+        const text = new St.BoxLayout({x_expand: true});
+        // Set here because St.BoxLayout lost `vertical` in GNOME 51, and only
+        // has `orientation` since 48.
+        text.layout_manager.orientation = Clutter.Orientation.VERTICAL;
         const line = (string, styleClass) => {
             const l = new St.Label({text: string, style_class: styleClass, x_expand: true});
             l.clutter_text.ellipsize = Pango.EllipsizeMode.END;

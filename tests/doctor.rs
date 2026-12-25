@@ -401,13 +401,14 @@ fn notifications_only_gets_no_desktop_warning() {
 /// Doctor's rows about the running extension, with `installed` as the version in
 /// the installed metadata.json.
 fn extension_rows(home: &Path, installed: u32) -> Vec<String> {
+    extension_rows_with(home, &format!("{{\"version\": {installed}}}"))
+}
+
+/// The same with this text as the installed metadata.json.
+fn extension_rows_with(home: &Path, metadata: &str) -> Vec<String> {
     let dir = home.join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
     std::fs::create_dir_all(&dir).expect("create extension dir");
-    std::fs::write(
-        dir.join("metadata.json"),
-        format!("{{\"version\": {installed}}}"),
-    )
-    .expect("write metadata.json");
+    std::fs::write(dir.join("metadata.json"), metadata).expect("write metadata.json");
     let out = doctor(home);
     let mut found = rows(&out, "extension answering on D-Bus");
     found.extend(rows(&out, "running extension"));
@@ -448,10 +449,25 @@ fn an_extension_that_cannot_report_its_version_is_older() {
 }
 
 #[test]
-fn a_shell_without_the_extension_does_not_answer() {
+fn a_shell_without_the_extension_says_which_version_it_is() {
     let dir = TestDir::new("extension-missing");
     common::without_extension(&dir);
-    assert_eq!(extension_rows(&dir, 7), [NOT_ANSWERING]);
+    let not_loaded = format!("{NOT_ANSWERING} (GNOME Shell 49.1 is running)");
+    assert_eq!(extension_rows(&dir, 7), [not_loaded.as_str()]);
+    assert_eq!(
+        extension_rows_with(&dir, r#"{"version": 7, "shell-version": ["48", "49"]}"#),
+        [not_loaded.as_str()]
+    );
+}
+
+#[test]
+fn an_extension_not_made_for_the_running_shell_needs_an_update() {
+    let dir = TestDir::new("extension-other-shell");
+    common::without_extension(&dir);
+    assert_eq!(
+        extension_rows_with(&dir, r#"{"version": 7, "shell-version": ["47", "48"]}"#),
+        ["[FAIL] extension answering on D-Bus | fix: update claude-focus — GNOME Shell 49.1 is running, but the installed extension is only for 47, 48"]
+    );
 }
 
 #[test]

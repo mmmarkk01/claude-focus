@@ -189,19 +189,47 @@ fn check_programs(config: &Config) -> Vec<Check> {
 
 /// The GNOME Shell extension: loaded and up to date.
 fn check_extension() -> Vec<Check> {
-    let introspection = dbus_introspect();
-    let mut checks = vec![Check::fail_unless(
-        introspection.is_some(),
-        "extension answering on D-Bus",
-        "log out/in or restart GNOME Shell to load the extension",
-    )];
-    if let Some(xml) = introspection {
-        checks.push(check_extension_version(
-            loaded_extension_version(&xml),
-            installed_extension_version(),
-        ));
+    const ANSWERING: &str = "extension answering on D-Bus";
+    let metadata = installed_metadata();
+    match dbus::introspect() {
+        Some(xml) if has_extension_interface(&xml) => vec![
+            Check::pass(ANSWERING),
+            check_extension_version(
+                loaded_extension_version(&xml),
+                metadata.as_deref().and_then(metadata_version),
+            ),
+        ],
+        answer => {
+            // Only a Shell that answered can say which version it is.
+            let shell = answer.and_then(|_| dbus::shell_version());
+            let fix = how_to_load(shell.as_deref(), metadata.as_deref());
+            vec![Check::fail(ANSWERING, fix)]
+        }
     }
-    checks
+}
+
+/// How to get the installed extension running in GNOME Shell version `shell`.
+/// The Shell doesn't load an extension that isn't made for its version, and
+/// logging out doesn't change that.
+fn how_to_load(shell: Option<&str>, metadata: Option<&str>) -> String {
+    const RELOGIN: &str = "log out/in or restart GNOME Shell to load the extension";
+    let Some(shell) = shell else {
+        return RELOGIN.into();
+    };
+    match metadata.and_then(supported_shells) {
+        Some(supported) if !supports(&supported, shell) => format!(
+            "update claude-focus — GNOME Shell {shell} is running, but the installed extension is only for {}",
+            supported.join(", ")
+        ),
+        _ => format!("{RELOGIN} (GNOME Shell {shell} is running)"),
+    }
+}
+
+/// Whether GNOME Shell version `shell` loads an extension made for `supported`.
+/// Same rule as `_isOutOfDate` in the Shell's extensionSystem.js.
+fn supports(supported: &[String], shell: &str) -> bool {
+    let major = shell.split('.').next().unwrap_or(shell);
+    supported.iter().any(|version| version.starts_with(major))
 }
 
 fn check_extension_enabled() -> Check {
@@ -251,12 +279,6 @@ fn check_hooks(config: &Config) -> Vec<Check> {
     checks
 }
 
-/// The running extension's D-Bus introspection XML, or `None` when the
-/// extension isn't loaded.
-fn dbus_introspect() -> Option<String> {
-    dbus::introspect().filter(|xml| has_extension_interface(xml))
-}
-
 /// Whether introspection XML describes the extension's object. GNOME Shell
 /// answers for a path that doesn't exist too, with an empty `<node>`.
 fn has_extension_interface(xml: &str) -> bool {
@@ -291,12 +313,17 @@ fn metadata_version(metadata_json: &str) -> Option<u32> {
         .and_then(|v| u32::try_from(v).ok())
 }
 
-/// The version of the extension's files, which the Shell loads at the next
-/// log-in.
-fn installed_extension_version() -> Option<u32> {
+/// The GNOME Shell versions in an extension `metadata.json`.
+fn supported_shells(metadata_json: &str) -> Option<Vec<String>> {
+    let mut metadata: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    serde_json::from_value(metadata.get_mut("shell-version")?.take()).ok()
+}
+
+/// The `metadata.json` of the extension's files, which the Shell loads at the
+/// next log-in.
+fn installed_metadata() -> Option<String> {
     let dir = dirs::home()?.join(".local/share/gnome-shell/extensions");
-    let metadata = read_text(&dir.join(EXTENSION).join("metadata.json"));
-    metadata_version(&metadata.ok()??)
+    read_text(&dir.join(EXTENSION).join("metadata.json")).ok()?
 }
 
 /// The first extension version that reports itself over D-Bus.
@@ -370,6 +397,40 @@ mod tests {
         assert_eq!(metadata_version(r#"{"uuid":"x","version":5}"#), Some(5));
         assert_eq!(metadata_version(r#"{"version":"5"}"#), None);
         assert_eq!(metadata_version("not json"), None);
+    }
+
+    #[test]
+    fn an_extension_for_other_shells_needs_an_update_not_a_relogin() {
+        let metadata = Some(r#"{"version":12,"shell-version":["45","46"]}"#);
+        assert_eq!(
+            how_to_load(Some("49.1"), metadata),
+            "update claude-focus — GNOME Shell 49.1 is running, but the installed extension is only for 45, 46"
+        );
+        // One that fits isn't loaded yet. Pre-releases are called "46.rc".
+        for shell in ["46", "46.10", "46.rc"] {
+            assert_eq!(
+                how_to_load(Some(shell), metadata),
+                format!("log out/in or restart GNOME Shell to load the extension (GNOME Shell {shell} is running)")
+            );
+        }
+    }
+
+    #[test]
+    fn a_relogin_is_the_advice_while_the_versions_are_unknown() {
+        const RELOGIN: &str = "log out/in or restart GNOME Shell to load the extension";
+        let metadata = Some(r#"{"shell-version":["45"]}"#);
+        assert_eq!(how_to_load(None, metadata), RELOGIN);
+        for unknown in [
+            None,
+            Some("not json"),
+            Some("{}"),
+            Some(r#"{"shell-version":45}"#),
+        ] {
+            assert_eq!(
+                how_to_load(Some("49.1"), unknown),
+                format!("{RELOGIN} (GNOME Shell 49.1 is running)")
+            );
+        }
     }
 
     #[test]

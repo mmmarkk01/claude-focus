@@ -36,6 +36,22 @@ impl Bus {
     }
 }
 
+/// GNOME Shell's own object.
+struct Shell;
+
+#[interface(name = "org.gnome.Shell")]
+impl Shell {
+    #[zbus(property)]
+    fn shell_version(&self) -> &str {
+        "49.1"
+    }
+}
+
+struct Below;
+
+#[interface(name = "test.Below")]
+impl Below {}
+
 /// The current extension.
 struct Extension {
     calls: Calls,
@@ -142,9 +158,14 @@ pub fn with_old_extension(dir: &Path) -> Calls {
     calls
 }
 
-/// A bus for `dir` whose Shell doesn't run the extension.
+/// A bus for `dir` whose Shell, version 49.1, doesn't run the extension.
 pub fn without_extension(dir: &Path) {
-    serve(dir, |bus| bus);
+    serve(dir, |bus| {
+        bus.serve_at("/org/gnome/Shell", Shell)
+            // The real Shell describes any path, also one without an object. Here
+            // that takes an object below it.
+            .serve_at(format!("{EXTENSION_PATH}/below"), Below)
+    });
 }
 
 /// A bus for `dir` that takes connections and then says nothing. It lasts as long
