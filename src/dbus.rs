@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use zbus::{connection, Connection, Type};
+use zbus::{connection, Connection, OwnedVariant, Type};
 
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 
@@ -16,6 +16,8 @@ use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 /// screen lock, and whoever takes it could then answer "already focused" and
 /// so silence our alerts.
 const DEST: &str = "org.gnome.Shell";
+/// The Shell's own object, which is there without the extension too.
+const SHELL_PATH: &str = "/org/gnome/Shell";
 const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
@@ -162,6 +164,22 @@ pub(crate) fn introspect() -> Option<String> {
         let bus = session_bus().await?;
         let interface = "org.freedesktop.DBus.Introspectable";
         call(&bus, interface, "Introspect", &()).await
+    })
+    .wait()?
+    .ok()
+}
+
+/// The version of the running GNOME Shell, such as `49.1`.
+pub(crate) fn shell_version() -> Option<String> {
+    Pending::start(DOCTOR_LIMIT, async {
+        let bus = session_bus().await?;
+        let properties = "org.freedesktop.DBus.Properties";
+        let property = ("org.gnome.Shell", "ShellVersion");
+        let reply = bus
+            .call_method(Some(DEST), SHELL_PATH, Some(properties), "Get", &property)
+            .await?;
+        let version: OwnedVariant = reply.body().deserialize()?;
+        String::try_from(version)
     })
     .wait()?
     .ok()
