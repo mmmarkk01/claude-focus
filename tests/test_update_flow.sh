@@ -400,7 +400,7 @@ TARBALL="$RB/dist/claude-focus-x86_64-linux.tar.gz"
 assert_eq      "package-release exits 0"        "$RC" "0"
 assert_present "tarball has the stable name"    "$TARBALL"
 LIST="$(tar tzf "$TARBALL")"
-for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION LICENSE; do
+for f in install.sh uninstall.sh bin/claude-focus scripts/install.sh extension/prefs.js extension/cli.js config/claude-focus.toml VERSION LICENSE THIRD-PARTY-LICENSES THIRD-PARTY-LICENSES-RUST.html; do
   assert_contains "tarball contains $f" "$LIST" "claude-focus/$f"
 done
 mkdir -p "$RB/x" && tar -C "$RB/x" -xzf "$TARBALL"
@@ -408,6 +408,21 @@ CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO/Cargo.toml" | head -
 assert_eq "VERSION matches Cargo.toml" "$(cat "$RB/x/claude-focus/VERSION")" "$CARGO_VERSION"
 OUT="$(bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" sparc "$RB/dist" 2>&1)"; RC=$?
 assert_eq "unknown arch rejected" "$RC" "1"
+
+# A crate without a license text stops the release. This cargo knows one, "bare".
+mkdir -p "$RB/fakecargo" "$RB/bare"
+cat > "$RB/fakecargo/cargo" <<CARGO
+#!/usr/bin/env bash
+if [ "\$1" = tree ]; then echo "bare v1.0.0"; else
+  echo '{"workspace_members": [], "packages": [{"name": "bare", "version": "1.0.0", "id": "bare",
+         "license": "MIT", "license_file": null, "manifest_path": "$RB/bare/Cargo.toml"}]}'
+fi
+CARGO
+chmod +x "$RB/fakecargo/cargo"
+OUT="$(PATH="$RB/fakecargo:$PATH" bash "$REPO/scripts/package-release.sh" "$RB/fake-bin" x86_64 "$RB/bare-dist" 2>&1)"; RC=$?
+assert_eq       "crate without a license text: fails"      "$RC" "1"
+assert_contains "crate without a license text: is named"   "$OUT" "bare 1.0.0 has no license text"
+assert_absent   "crate without a license text: no tarball" "$RB/bare-dist"
 
 # Install from the unpacked tarball with no cargo anywhere on PATH.
 RCLEAN="$RB/cleanbin"; mkdir -p "$RCLEAN"
@@ -453,6 +468,9 @@ sound_install() {
 }
 sound_install
 assert_contains     "no player at all: warns"              "$OUT" "no sound player found"
+assert_contains     "no player at all: says what it means" "$OUT" "won't play until you install one"
+# The config this install creates already has sound off (#103).
+assert_not_contains "no player at all: no advice to turn sound off" "$OUT" "play_sound=false"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$SCLEAN/paplay"; chmod +x "$SCLEAN/paplay"
 sound_install
 assert_eq           "paplay only: install exits 0"         "$RC" "0"

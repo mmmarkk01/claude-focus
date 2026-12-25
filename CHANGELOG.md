@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/mmmarkk01/claude-focus/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* show the license and ship those of the bundled libraries ([#124](https://github.com/mmmarkk01/claude-focus/issues/124)) ([30e9ee7](https://github.com/mmmarkk01/claude-focus/commit/30e9ee774dd45bac134d52ea19e1d5d3a01611d5))
+
+
+### Bug Fixes
+
+* **doctor:** warn about unknown names in notify_types ([#123](https://github.com/mmmarkk01/claude-focus/issues/123)) ([4cbf1e3](https://github.com/mmmarkk01/claude-focus/commit/4cbf1e3fa56fbdb86484d29f5662ad0d1a0863b1)), refs [#101](https://github.com/mmmarkk01/claude-focus/issues/101)
+* **install:** say what a missing sound player means ([#121](https://github.com/mmmarkk01/claude-focus/issues/121)) ([bca2fdc](https://github.com/mmmarkk01/claude-focus/commit/bca2fdc73e8ebc82e66182867e0c42102b21b362)), refs [#103](https://github.com/mmmarkk01/claude-focus/issues/103)
+
 ## [0.3.0](https://github.com/mmmarkk01/claude-focus/compare/v0.2.2...v0.3.0) (2026-12-25)
 
 

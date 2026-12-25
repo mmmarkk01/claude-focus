@@ -291,6 +291,7 @@ class PrefsUi {
         const about = new Adw.PreferencesGroup();
         this._versionRow = new Adw.ActionRow({title: 'Version', subtitle_selectable: true});
         about.add(this._versionRow);
+        about.add(new Adw.ActionRow({title: 'License', subtitle: 'MIT', subtitle_selectable: true}));
         page.add(about);
 
         return page;

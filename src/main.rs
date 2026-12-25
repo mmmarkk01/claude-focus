@@ -149,8 +149,10 @@ fn print_help() {
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
          claude-focus update     Install the latest release (`update --check` to just look)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
-         claude-focus --version  Print version",
-        env!("CARGO_PKG_VERSION")
+         claude-focus --version  Print version\n\n\
+         License: {}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CARGO_PKG_LICENSE")
     );
 }
 

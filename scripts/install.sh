@@ -304,7 +304,7 @@ preflight() {
         fi
     done
     if [ -z "$found_player" ]; then
-        echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
+        echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sound alerts (off by default) won't play until you install one: sudo apt install pipewire-bin"
     fi
     # Same test as is_gnome in src/focus.rs: Wayland and X11 both work. Budgie and
     # GNOME Flashback name GNOME too, but don't run GNOME Shell.
