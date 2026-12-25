@@ -453,6 +453,9 @@ sound_install() {
 }
 sound_install
 assert_contains     "no player at all: warns"              "$OUT" "no sound player found"
+assert_contains     "no player at all: says what it means" "$OUT" "won't play until you install one"
+# The config this install creates already has sound off (#103).
+assert_not_contains "no player at all: no advice to turn sound off" "$OUT" "play_sound=false"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$SCLEAN/paplay"; chmod +x "$SCLEAN/paplay"
 sound_install
 assert_eq           "paplay only: install exits 0"         "$RC" "0"
