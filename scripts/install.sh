@@ -41,18 +41,34 @@ do_bin() {
     mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
 
-# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland.
-SHELL_FILES=(metadata.json extension.js cli.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
+# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland, except
+# a new version in metadata.json that only comes with a settings window change.
+SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
+
+# Whether two metadata.json files are the same apart from the version number.
+# A layout this doesn't recognise, or a file it can't read, counts as a
+# difference, which asks for a log-out.
+same_but_version() {
+    local version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*$'
+    local new old
+    new="$(grep -vE "$version_line" "$1")" && old="$(grep -vE "$version_line" "$2")" && [ "$new" = "$old" ]
+}
 
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local shell_changed=0 prefs_changed=0 f
+    local shell_changed=0 prefs_changed=0 version_changed=0 f
     for f in "${SHELL_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+        if [ ! -f "$EXT_DIR/$f" ]; then
             shell_changed=1
+        elif ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            if [ "$f" = metadata.json ] && same_but_version "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+                version_changed=1
+            else
+                shell_changed=1
+            fi
         fi
     done
     for f in "${PREFS_FILES[@]}"; do
@@ -63,6 +79,11 @@ do_ext() {
     for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
         cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
     done
+    # Every extension change raises the version, so next to a settings window
+    # change a new version number alone is no reason to log out.
+    if [ "$version_changed" -eq 1 ] && [ "$prefs_changed" -eq 0 ]; then
+        shell_changed=1
+    fi
     if [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
     elif [ "$prefs_changed" -eq 1 ]; then
@@ -264,21 +285,15 @@ do_enable() {
 
 preflight() {
     echo "==> Checking dependencies..."
-    local missing_hard=0 dep pkg
+    local missing_hard=0
     if [ "$PREBUILT" -eq 0 ] && ! command -v cargo &>/dev/null; then
         echo "    [FAIL] cargo not found — install Rust: https://rustup.rs" >&2
         echo "           (or install a prebuilt release instead: see README 'Installation')" >&2
         missing_hard=1
     fi
-    for dep in notify-send gdbus; do
-        if ! command -v "$dep" &>/dev/null; then
-            case "$dep" in
-                notify-send) pkg="libnotify-bin" ;;
-                gdbus)       pkg="libglib2.0-bin" ;;
-            esac
-            echo "    [warn] $dep not found — sudo apt install $pkg"
-        fi
-    done
+    if ! command -v notify-send &>/dev/null; then
+        echo "    [warn] notify-send not found — sudo apt install libnotify-bin"
+    fi
     # Sound works with any player the hook knows (SOUND_PLAYERS in
     # src/notify.rs, same order); only warn when none is installed.
     local player found_player=""
@@ -291,8 +306,11 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
     fi
-    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! printf '%s' "${XDG_CURRENT_DESKTOP:-}" | grep -qi gnome; then
-        echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
+    # Same test as is_gnome in src/focus.rs: Wayland and X11 both work. Budgie and
+    # GNOME Flashback name GNOME too, but don't run GNOME Shell.
+    if ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
+        grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"; then
+        echo "    [warn] auto-focus needs GNOME; desktop notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
         echo "    Aborting: install the hard requirement(s) above and re-run." >&2
@@ -319,7 +337,7 @@ Usage: install.sh [--bin] [--ext] [--hooks]
   (no flags)   Full install: build + binary + extension + config + hook + enable
   --bin        Rebuild and reinstall the binary only (live immediately)
                (from a release tarball: installs its prebuilt binary, no build)
-  --ext        Reinstall the GNOME extension only (relogin notice if it changed)
+  --ext        Reinstall the GNOME extension only (log-out notice only if GNOME Shell needs it)
   --hooks      Add missing Claude Code hooks only (needed once after updating from
                a version without the list of waiting sessions)
   -h, --help   Show this help

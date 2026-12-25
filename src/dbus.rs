@@ -1,25 +1,151 @@
-use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+//! Calls to the GNOME Shell extension over the session bus.
+
+use std::future::Future;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use crate::focus::{
-    is_unknown_method_error, parse_focus_outcome, parse_legacy_outcome, FocusOutcome, FocusTarget,
-    Focuser, UNKNOWN_METHOD,
-};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use zbus::{connection, Connection, Type};
+
+use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 
 /// The bus name we call. The extension runs inside GNOME Shell and shares its
 /// connection, so its object answers under the Shell's own name. It also owns
 /// `org.gnome.Shell.Extensions.FocusByPid`, but releases that name on every
 /// screen lock, and whoever takes it could then answer "already focused" and
 /// so silence our alerts.
-pub(crate) const DEST: &str = "org.gnome.Shell";
-pub(crate) const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
+const DEST: &str = "org.gnome.Shell";
+const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
-/// How long `run_gdbus` lets one gdbus call take before killing it.
+/// How long the extension gets to answer, connecting to the bus included.
 const CALL_LIMIT: Duration = Duration::from_secs(1);
 
-/// Focus backend that drives the GNOME Shell extension over D-Bus (`gdbus`).
+/// The same for `doctor`, which nobody's alert is waiting for: a Shell that is
+/// only slow shouldn't be reported as not answering.
+const DOCTOR_LIMIT: Duration = Duration::from_secs(3);
+
+/// An answer that is still on its way.
+pub struct Pending<T> {
+    answer: Option<Receiver<T>>,
+    deadline: Instant,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    /// An answer that is already there.
+    pub fn ready(answer: T) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let _ = tx.send(answer);
+        Self {
+            answer: Some(rx),
+            deadline: Instant::now(),
+        }
+    }
+
+    /// Run `work` on a thread of its own, giving it until `limit` from now.
+    /// zbus can limit only the wait for a reply, but a hung bus can also hold up
+    /// connecting. A thread that is out of time is left behind; it ends with the
+    /// process.
+    fn start(limit: Duration, work: impl Future<Output = T> + Send + 'static) -> Self {
+        let deadline = Instant::now() + limit;
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new().spawn(move || {
+            let _ = tx.send(zbus::block_on(work));
+        });
+        Self {
+            answer: thread.is_ok().then_some(rx),
+            deadline,
+        }
+    }
+
+    /// Wait for the answer. `None` when it isn't there by the deadline. One that
+    /// has already come counts even after that.
+    pub fn wait(self) -> Option<T> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        self.answer?.recv_timeout(left).ok()
+    }
+}
+
+/// Connect to the session bus. `DBUS_SESSION_BUS_ADDRESS` may list several
+/// addresses, to be tried in order, but zbus takes the whole list for one.
+async fn session_bus() -> zbus::Result<Connection> {
+    let Ok(addresses) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
+        return Connection::session().await;
+    };
+    let mut failure = zbus::Error::Address(addresses.clone());
+    for address in addresses.split(';').filter(|a| !a.is_empty()) {
+        match connection::Builder::address(address).build().await {
+            Ok(bus) => return Ok(bus),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
+/// Call `interface.method(args)` on the extension's object.
+async fn call<R: DeserializeOwned + Type>(
+    bus: &Connection,
+    interface: &str,
+    method: &str,
+    args: &(impl Serialize + Type),
+) -> zbus::Result<R> {
+    bus.call_method(Some(DEST), OBJECT_PATH, Some(interface), method, args)
+        .await?
+        .body()
+        .deserialize()
+}
+
+/// Whether a call failed because the running extension has no such method, i.e.
+/// it predates `HighlightBySession`. GNOME Shell gives the same error when the
+/// extension isn't loaded at all; retrying then fails too, but at once. Other
+/// failures, such as a timeout, don't qualify: the Shell may still run the first
+/// call late, and both would act.
+fn is_unknown_method(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::UnknownMethod(_)))
+}
+
+/// What the reply of `HighlightBySession` says.
+fn session_outcome((found, already_focused): (bool, bool)) -> FocusOutcome {
+    match (found, already_focused) {
+        (true, true) => FocusOutcome::AlreadyFocused,
+        (true, false) => FocusOutcome::Raised,
+        (false, _) => FocusOutcome::NotFound,
+    }
+}
+
+/// What the reply of `HighlightByPid` says. That method can't tell whether the
+/// window was already focused, so a match never suppresses the banner.
+fn legacy_outcome(found: bool) -> FocusOutcome {
+    if found {
+        FocusOutcome::Raised
+    } else {
+        FocusOutcome::NotFound
+    }
+}
+
+/// Ask the extension to raise a window: `HighlightBySession(marker, pid,
+/// duration_ms)`, or `HighlightByPid(pid, duration_ms)` if it is too old for that.
+async fn highlight(
+    marker: String,
+    pid: Option<u32>,
+    duration_ms: u32,
+) -> zbus::Result<FocusOutcome> {
+    let bus = session_bus().await?;
+    let args = (marker, pid.unwrap_or(0), duration_ms);
+    match (call(&bus, IFACE, "HighlightBySession", &args).await, pid) {
+        (Ok(reply), _) => Ok(session_outcome(reply)),
+        // Without a PID there is nothing to ask the old method.
+        (Err(e), Some(pid)) if is_unknown_method(&e) => {
+            call(&bus, IFACE, "HighlightByPid", &(pid, duration_ms))
+                .await
+                .map(legacy_outcome)
+        }
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// Focus backend that drives the GNOME Shell extension over D-Bus.
 /// Works on GNOME under both Wayland and X11.
 ///
 /// It calls `HighlightBySession`, and falls back to the older `HighlightByPid`
@@ -28,259 +154,86 @@ const CALL_LIMIT: Duration = Duration::from_secs(1);
 /// keeps running the old extension until the user logs out and back in.
 pub struct GnomeShellFocuser;
 
-impl GnomeShellFocuser {
-    /// gdbus argv for `<method>(<args…>)` on the extension's object.
-    /// `--timeout 1` (whole seconds) bounds only the method call itself. gdbus
-    /// introspects the object first, which can take 3 s more when the Shell
-    /// hangs; `run_gdbus` has its own limit for that.
-    fn call_args(method: &str, args: impl IntoIterator<Item = String>) -> Vec<String> {
-        let mut argv: Vec<String> = [
-            "call",
-            "--session",
-            "--timeout",
-            "1",
-            "--dest",
-            DEST,
-            "--object-path",
-            OBJECT_PATH,
-            "--method",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        argv.push(format!("{IFACE}.{method}"));
-        argv.extend(args);
-        argv
-    }
-
-    /// `HighlightBySession(marker, pid, duration_ms)`.
-    fn session_args(target: &FocusTarget) -> Vec<String> {
-        Self::call_args(
-            "HighlightBySession",
-            [
-                target.session_marker.clone().unwrap_or_default(),
-                target.pid.unwrap_or(0).to_string(),
-                target.duration_ms.to_string(),
-            ],
-        )
-    }
-
-    /// `HighlightByPid(pid, duration_ms)`, for an extension older than
-    /// `HighlightBySession`. `None` without a PID: that method can only match
-    /// by PID, so there is nothing to ask it.
-    fn legacy_args(target: &FocusTarget) -> Option<Vec<String>> {
-        let pid = target.pid?;
-        Some(Self::call_args(
-            "HighlightByPid",
-            [pid.to_string(), target.duration_ms.to_string()],
-        ))
-    }
-}
-
-/// Run gdbus; `Ok(stdout)` on success, `Err(stderr)` otherwise. The `Err` is
-/// empty when gdbus couldn't be started, or was killed at `CALL_LIMIT`.
-fn run_gdbus(args: &[String]) -> Result<String, String> {
-    let mut child = Command::new("gdbus")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| String::new())?;
-    let deadline = Instant::now() + CALL_LIMIT;
-    // Its few lines of output fit in the pipes, so it can exit before we read.
-    while !matches!(child.try_wait(), Ok(Some(_))) {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(String::new());
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    match child.wait_with_output() {
-        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
-        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).into_owned()),
-        Err(_) => Err(String::new()),
-    }
-}
-
-/// Shell-quote one word for `sh -c` (single quotes; `'` becomes `'\''`).
-fn sh_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
-}
-
-/// One `sh -c` line that runs the session call and, only if that fails with
-/// UnknownMethod, the legacy one, matching `focus()`'s rule. Focus-only mode
-/// thus keeps its fire-and-forget spawn and still works against an extension
-/// that hasn't been reloaded, without a second call after, say, a timeout
-/// (the Shell may still run the first call late, and both would act).
-fn detached_script(session: &[String], legacy: Option<&[String]>) -> String {
-    let cmd = |argv: &[String]| {
-        let words: Vec<String> = argv.iter().map(|w| sh_quote(w)).collect();
-        format!("gdbus {}", words.join(" "))
-    };
-    match legacy {
-        Some(legacy) => format!(
-            "err=$({} 2>&1 >/dev/null) || case \"$err\" in *{UNKNOWN_METHOD}*) {};; esac",
-            cmd(session),
-            cmd(legacy)
-        ),
-        None => cmd(session),
-    }
-}
-
 impl Focuser for GnomeShellFocuser {
-    fn focus(&self, target: &FocusTarget) -> FocusOutcome {
-        // Synchronous, bounded: `run_gdbus` waits at most `CALL_LIMIT` per call.
-        match run_gdbus(&Self::session_args(target)) {
-            Ok(stdout) => parse_focus_outcome(&stdout),
-            // Retry only when the method is missing; after a timeout, a retry
-            // would just double the wait. A Shell without the extension also
-            // says UnknownMethod; the retry then fails at once, harmlessly.
-            Err(stderr) if is_unknown_method_error(&stderr) => {
-                match Self::legacy_args(target).map(|a| run_gdbus(&a)) {
-                    Some(Ok(stdout)) => parse_legacy_outcome(&stdout),
-                    _ => FocusOutcome::Unavailable,
-                }
-            }
-            Err(_) => FocusOutcome::Unavailable,
-        }
+    fn start(&self, target: &FocusTarget) -> Pending<FocusOutcome> {
+        let marker = target.session_marker.clone().unwrap_or_default();
+        let (pid, duration_ms) = (target.pid, target.duration_ms);
+        Pending::start(CALL_LIMIT, async move {
+            highlight(marker, pid, duration_ms)
+                .await
+                .unwrap_or(FocusOutcome::Unavailable)
+        })
     }
+}
 
-    fn focus_detached(&self, target: &FocusTarget) {
-        let script = detached_script(
-            &Self::session_args(target),
-            Self::legacy_args(target).as_deref(),
-        );
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
+/// The introspection XML of the extension's object, whether or not the extension
+/// is loaded: GNOME Shell answers for a path that doesn't exist too.
+pub(crate) fn introspect() -> Option<String> {
+    Pending::start(DOCTOR_LIMIT, async {
+        let bus = session_bus().await?;
+        let interface = "org.freedesktop.DBus.Introspectable";
+        call(&bus, interface, "Introspect", &()).await
+    })
+    .wait()?
+    .ok()
+}
+
+/// The `metadata.json` version of the running extension.
+pub(crate) fn extension_version() -> Option<u32> {
+    Pending::start(DOCTOR_LIMIT, async {
+        let bus = session_bus().await?;
+        call(&bus, IFACE, "ExtensionVersion", &()).await
+    })
+    .wait()?
+    .ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn target(marker: Option<&str>, pid: Option<u32>) -> FocusTarget {
-        FocusTarget {
-            pid,
-            session_marker: marker.map(String::from),
-            duration_ms: 3000,
-        }
+    #[test]
+    fn session_reply_becomes_an_outcome() {
+        assert_eq!(session_outcome((true, false)), FocusOutcome::Raised);
+        assert_eq!(session_outcome((true, true)), FocusOutcome::AlreadyFocused);
+        assert_eq!(session_outcome((false, false)), FocusOutcome::NotFound);
+        // The extension never says this, but it must not suppress an alert.
+        assert_eq!(session_outcome((false, true)), FocusOutcome::NotFound);
     }
 
     #[test]
-    fn session_call_passes_marker_pid_and_duration() {
-        let a = GnomeShellFocuser::session_args(&target(Some("[cf:abc]"), Some(42)));
-        let i = a.iter().position(|w| w == "--method").unwrap();
-        assert_eq!(
-            &a[i + 1..],
-            [
-                "org.gnome.Shell.Extensions.FocusByPid.HighlightBySession",
-                "[cf:abc]",
-                "42",
-                "3000"
-            ]
-        );
-        assert!(a.windows(2).any(|w| w == ["--timeout", "1"]));
+    fn legacy_reply_never_says_already_focused() {
+        assert_eq!(legacy_outcome(true), FocusOutcome::Raised);
+        assert_eq!(legacy_outcome(false), FocusOutcome::NotFound);
     }
 
     #[test]
-    fn session_call_without_marker_or_pid_sends_empty_and_zero() {
-        let a = GnomeShellFocuser::session_args(&target(None, None));
-        assert_eq!(&a[a.len() - 3..], ["", "0", "3000"]);
+    fn only_unknown_method_errors_trigger_the_legacy_retry() {
+        use zbus::fdo::Error;
+        let error = |e: Error| zbus::Error::FDO(Box::new(e));
+        assert!(is_unknown_method(&error(Error::UnknownMethod("".into()))));
+        assert!(!is_unknown_method(&error(Error::ServiceUnknown("".into()))));
+        assert!(!is_unknown_method(&error(Error::NoReply("".into()))));
+        assert!(!is_unknown_method(&zbus::Error::InvalidReply));
     }
 
     #[test]
-    fn legacy_call_is_highlight_by_pid() {
-        let a = GnomeShellFocuser::legacy_args(&target(Some("[cf:abc]"), Some(42))).unwrap();
-        let i = a.iter().position(|w| w == "--method").unwrap();
-        assert_eq!(
-            &a[i + 1..],
-            [
-                "org.gnome.Shell.Extensions.FocusByPid.HighlightByPid",
-                "42",
-                "3000"
-            ]
-        );
+    fn a_pending_answer_is_given_up_on_at_its_deadline() {
+        let start = Instant::now();
+        let never = Pending::start(Duration::from_millis(50), std::future::pending::<()>());
+        assert_eq!(never.wait(), None);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
-    fn no_legacy_call_without_a_pid() {
-        assert!(GnomeShellFocuser::legacy_args(&target(Some("[cf:abc]"), None)).is_none());
+    fn an_answer_that_came_in_time_counts_after_the_deadline() {
+        let pending = Pending::start(Duration::from_millis(100), async { 7 });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(pending.wait(), Some(7));
     }
 
     #[test]
-    fn sh_quote_survives_single_quotes() {
-        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
-        assert_eq!(sh_quote(""), "''");
-    }
-
-    /// Run `detached_script` with a fake `gdbus` whose first call fails with
-    /// `first_err` (or succeeds when empty); returns the calls it got. The fake
-    /// is a shell function: a script on PATH that another test's fork still
-    /// holds open can't be run, and `sh` then moves on to the real gdbus.
-    fn run_detached_with_fake_gdbus(first_err: &str) -> String {
-        let fake = r#"
-            gdbus() {
-                echo "$*" >&3
-                if [ "$1" = first ] && [ -n "$FIRST_ERR" ]; then echo "$FIRST_ERR" >&2; return 1; fi
-            }
-        "#;
-        let script = detached_script(&["first".into()], Some(&["legacy".into()]));
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!("exec 3>&1\n{fake}\n{script}"))
-            .env("FIRST_ERR", first_err)
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    }
-
-    #[test]
-    fn detached_falls_back_on_unknown_method() {
-        let calls = run_detached_with_fake_gdbus(
-            "Error: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such method",
-        );
-        assert_eq!(calls, "first\nlegacy\n");
-    }
-
-    #[test]
-    fn detached_does_not_fall_back_on_other_failures() {
-        assert_eq!(
-            run_detached_with_fake_gdbus("Error: Timeout was reached"),
-            "first\n"
-        );
-    }
-
-    #[test]
-    fn detached_does_not_fall_back_on_success() {
-        assert_eq!(run_detached_with_fake_gdbus(""), "first\n");
-    }
-
-    #[test]
-    fn detached_script_without_legacy_is_one_call() {
-        assert_eq!(detached_script(&["x".into()], None), "gdbus 'x'");
-    }
-
-    #[test]
-    fn detached_script_round_trips_through_sh() {
-        // The quoted words must reach the program unchanged, whatever they hold.
-        let words: Vec<String> = ["[cf:a'b]", "$HOME", "`id`", "a b"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let script = detached_script(&words, None).replacen("gdbus", "printf '%s\\n'", 1);
-        let out = Command::new("sh").arg("-c").arg(script).output().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "[cf:a'b]\n$HOME\n`id`\na b\n"
-        );
+    fn an_answer_that_is_already_there_is_given() {
+        assert_eq!(Pending::ready(7).wait(), Some(7));
     }
 }

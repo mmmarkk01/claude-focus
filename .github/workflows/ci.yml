@@ -57,8 +57,9 @@ jobs:
       - name: Smoke test — release binary exits 0 on a payload
         run: |
           payload='{"notification_type":"permission_prompt","message":"ci smoke"}'
-          # Empty PATH so the fire-and-forget focus/notify spawns are no-ops;
-          # the binary is invoked by relative path, so it still execs.
+          # Empty PATH so the fire-and-forget notify spawns are no-ops; the
+          # binary is invoked by relative path, so it still execs. It doesn't try
+          # to focus a window, as the runner has no GNOME desktop.
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 
@@ -68,15 +69,20 @@ jobs:
             node --input-type=module --check < "$f" || { echo "syntax error in $f"; exit 1; }
           done
 
-      # Node 22+: extension/*.js are ES modules with no package.json, which
-      # older Node won't load as ESM.
+      # package.json says which Node versions the lint tools support.
       - name: Install Node 22
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Unit-test the extension's pure window matching
-        run: node --test tests/extension/windowMatch.test.mjs
+      - name: Install ESLint
+        run: npm ci --ignore-scripts
+
+      - name: Lint the extension's JavaScript
+        run: npm run lint
+
+      - name: Unit-test the parts of the extension that run outside GNOME
+        run: npm test
 
       - name: Install shellcheck
         run: |

@@ -1,7 +1,13 @@
+use crate::dirs;
+use crate::notification::NotificationType;
+use crate::output::errln;
+use crate::quiet_hours::QuietHours;
+use anyhow::{anyhow, Context, Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     #[default]
@@ -10,83 +16,60 @@ pub enum Mode {
     NotifyOnly,
 }
 
+impl Mode {
+    /// Whether an alert raises the window.
+    pub fn focuses(self) -> bool {
+        matches!(self, Self::Both | Self::FocusOnly)
+    }
+
+    /// Whether an alert shows a banner (and plays the sound).
+    pub fn notifies(self) -> bool {
+        matches!(self, Self::Both | Self::NotifyOnly)
+    }
+}
+
+/// The settings. A key that the file leaves out has its value from `default`,
+/// so a config from before the key existed keeps working.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Config {
     /// Master switch. When false the Notification hook does nothing (the hook
-    /// stays registered; SessionStart title tagging still runs). Missing key =
-    /// on, so configs written before this field existed keep working.
-    #[serde(default = "default_true")]
+    /// stays registered; SessionStart title tagging still runs).
     pub enabled: bool,
-
-    #[serde(default)]
     pub mode: Mode,
-
-    #[serde(default = "default_notify_types")]
-    pub notify_types: Vec<String>,
-
-    #[serde(default = "default_timeout")]
+    pub notify_types: Vec<NotificationType>,
     pub notification_timeout_ms: u32,
-
-    #[serde(default)]
+    /// How long a permission prompt, question or plan may stay open before we
+    /// alert. Claude Code's own Notification comes about 6 s after it opened;
+    /// with a longer delay than that, we alert on the Notification.
+    pub alert_delay_ms: u32,
     pub play_sound: bool,
-
-    #[serde(default = "default_sound_file")]
     pub sound_file: Option<String>,
-
-    #[serde(default)]
+    /// As the user wrote it. `quiet_window` is what it means.
     pub quiet_hours: Option<String>,
-
     /// Track which sessions are waiting and list them in the GNOME top bar.
-    #[serde(default = "default_true")]
     pub waiting_list: bool,
-
     /// Show what each waiting session asked (the command, the question).
-    #[serde(default = "default_true")]
     pub waiting_details: bool,
-
     /// Let the GNOME tile check GitHub for a newer release (about every 6
     /// hours). Manual checks (`claude-focus update --check`) work either way.
-    #[serde(default = "default_true")]
     pub check_for_updates: bool,
-}
-
-/// Every notification type Claude Code emits that claude-focus understands.
-pub const ALL_TYPES: [&str; 4] = [
-    "permission_prompt",
-    "idle_prompt",
-    "elicitation_dialog",
-    "auth_success",
-];
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_notify_types() -> Vec<String> {
-    vec![
-        "permission_prompt".into(),
-        "idle_prompt".into(),
-        "elicitation_dialog".into(),
-    ]
-}
-
-fn default_timeout() -> u32 {
-    5000
-}
-
-fn default_sound_file() -> Option<String> {
-    Some("/usr/share/sounds/freedesktop/stereo/bell.oga".into())
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config {
+        Self {
             enabled: true,
             mode: Mode::default(),
-            notify_types: default_notify_types(),
-            notification_timeout_ms: default_timeout(),
+            notify_types: vec![
+                NotificationType::PermissionPrompt,
+                NotificationType::IdlePrompt,
+                NotificationType::ElicitationDialog,
+            ],
+            notification_timeout_ms: 5000,
+            alert_delay_ms: 1000,
             play_sound: false,
-            sound_file: default_sound_file(),
+            sound_file: Some("/usr/share/sounds/freedesktop/stereo/bell.oga".into()),
             quiet_hours: None,
             waiting_list: true,
             waiting_details: true,
@@ -95,115 +78,186 @@ impl Default for Config {
     }
 }
 
-/// Parse config from a TOML string. On a parse error, print the error (which
-/// carries line/column) to stderr and fall back to defaults — never panic,
-/// never silently discard config without a signal.
-pub fn parse_config_or_default(contents: &str) -> Config {
-    match toml::from_str(contents) {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!(
-                "claude-focus: invalid config at {}, using defaults: {e}",
-                config_path().display()
-            );
-            Config::default()
+impl Config {
+    /// Whether to alert for this type of notification. An empty type (Claude
+    /// Code sent none) only counts when it's listed, like any other.
+    pub fn alerts_for(&self, notification_type: &NotificationType) -> bool {
+        self.notify_types.contains(notification_type)
+    }
+
+    /// Why `quiet_hours` is ignored, if it is.
+    pub fn quiet_hours_error(&self) -> Option<Error> {
+        self.quiet_hours.as_deref()?.parse::<QuietHours>().err()
+    }
+
+    /// The quiet hours. `None` when unset, and for a malformed value: a typo
+    /// must not silence alerts.
+    pub fn quiet_window(&self) -> Option<QuietHours> {
+        self.quiet_hours.as_deref()?.parse().ok()
+    }
+
+    /// Parse a config file's contents.
+    pub fn parse(contents: &str) -> Result<Self> {
+        toml::from_str(contents)
+            .map_err(|e| anyhow!(describe_toml_error(e.message(), &e.to_string())))
+    }
+
+    /// The user's settings, or the defaults when there are none. Also the
+    /// defaults when the file can't be used, but that is said on stderr: alerts
+    /// may then do what the user turned off.
+    pub fn load() -> Self {
+        Self::load_file().unwrap_or_else(|e| {
+            errln!("claude-focus: using the default settings: {e:#}");
+            Self::default()
+        })
+    }
+
+    fn load_file() -> Result<Self> {
+        let path = config_path()?;
+        match read_text(&path)? {
+            Some(contents) => Self::parse(&contents)
+                .with_context(|| format!("invalid config at {}", path.display())),
+            None => Ok(Self::default()),
         }
     }
 }
 
-pub fn load_config() -> Config {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
-        Ok(contents) => parse_config_or_default(&contents),
-        Err(_) => Config::default(),
+/// A TOML error with its reason right after the position, then the quoted line
+/// from the file. toml prints the reason last, on lines of its own that aren't
+/// indented, and the settings window drops those.
+pub fn describe_toml_error(message: &str, full: &str) -> String {
+    let reason = match message.trim() {
+        // toml gives none for e.g. `mode =` at the very end of the file.
+        "" => "unexpected character or end of file".to_string(),
+        message => message.lines().collect::<Vec<_>>().join(", "),
+    };
+    let before_reason = full
+        .trim_end()
+        .strip_suffix(message.trim_end())
+        .unwrap_or_default();
+    match before_reason.trim_end().split_once('\n') {
+        Some((position, excerpt)) => format!("{position}: {reason}\n{excerpt}"),
+        None => reason,
     }
 }
 
-fn config_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
-    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
-    config_path_from(&home, xdg.as_deref())
+/// Read a file: `None` only when it doesn't exist. Any other failure
+/// (permissions, a directory, invalid UTF-8) is an error the user must see, not
+/// "not created yet".
+pub fn read_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("can't read {}", path.display())),
+    }
 }
 
-/// Resolve the config path. XDG_CONFIG_HOME wins only when set AND non-empty
-/// (the XDG spec treats empty as unset; Rust's env::var returns Ok("") for an
-/// empty var, so we must guard explicitly). Otherwise fall back to $HOME/.config.
-fn config_path_from(home: &str, xdg: Option<&str>) -> PathBuf {
-    let base = match xdg {
-        Some(x) if !x.is_empty() => PathBuf::from(x),
-        _ => PathBuf::from(home).join(".config"),
-    };
-    base.join("claude-focus").join("config.toml")
-}
-
-/// Public accessor for the resolved config path (used by `doctor`).
-pub fn public_config_path() -> PathBuf {
-    config_path()
+/// Where the config file is, whether or not it exists.
+pub fn config_path() -> Result<PathBuf> {
+    dirs::config()
+        .map(|dir| dir.join("config.toml"))
+        .context("can't find the config file: neither XDG_CONFIG_HOME nor HOME is set")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn parse(contents: &str) -> Config {
+        Config::parse(contents).unwrap()
+    }
+
     #[test]
     fn valid_config_parses() {
-        let cfg = parse_config_or_default("mode = \"notify-only\"\n");
-        assert_eq!(cfg.mode, Mode::NotifyOnly);
+        assert_eq!(parse("mode = \"notify-only\"\n").mode, Mode::NotifyOnly);
     }
 
     #[test]
-    fn invalid_config_falls_back_to_defaults() {
-        // A broken table header must yield defaults, never a panic.
-        let cfg = parse_config_or_default("mode = \"notify-only\"\n[ broken");
-        assert_eq!(cfg.mode, Mode::default()); // Mode::Both
-    }
-
-    #[test]
-    fn xdg_set_nonempty_wins() {
-        assert_eq!(
-            config_path_from("/home/u", Some("/cfg")),
-            std::path::PathBuf::from("/cfg/claude-focus/config.toml")
-        );
-    }
-
-    #[test]
-    fn xdg_empty_falls_back_to_home() {
-        // Per the XDG spec, an empty value means "unset".
-        assert_eq!(
-            config_path_from("/home/u", Some("")),
-            std::path::PathBuf::from("/home/u/.config/claude-focus/config.toml")
-        );
-    }
-
-    #[test]
-    fn xdg_unset_falls_back_to_home() {
-        assert_eq!(
-            config_path_from("/home/u", None),
-            std::path::PathBuf::from("/home/u/.config/claude-focus/config.toml")
-        );
-    }
-
-    #[test]
-    fn enabled_defaults_to_true_when_missing() {
+    fn a_missing_key_has_its_default() {
         // Configs written before the master switch existed must stay on.
-        assert!(parse_config_or_default("mode = \"both\"\n").enabled);
-        assert!(Config::default().enabled);
+        let cfg = parse("mode = \"focus-only\"\n");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.notification_timeout_ms, 5000);
+        assert!(cfg.sound_file.is_some());
+        assert_eq!(cfg.quiet_hours, None);
     }
 
     #[test]
     fn enabled_false_parses() {
-        assert!(!parse_config_or_default("enabled = false\n").enabled);
+        assert!(!parse("enabled = false\n").enabled);
     }
 
     #[test]
-    fn quiet_hours_parses_when_present() {
-        let cfg = parse_config_or_default("quiet_hours = \"22:00-08:00\"\n");
-        assert_eq!(cfg.quiet_hours.as_deref(), Some("22:00-08:00"));
+    fn the_modes_say_what_an_alert_does() {
+        let does = |mode: Mode| (mode.focuses(), mode.notifies());
+        assert_eq!(does(Mode::Both), (true, true));
+        assert_eq!(does(Mode::FocusOnly), (true, false));
+        assert_eq!(does(Mode::NotifyOnly), (false, true));
     }
 
     #[test]
-    fn quiet_hours_defaults_to_none() {
-        let cfg = parse_config_or_default("");
-        assert_eq!(cfg.quiet_hours, None);
+    fn alerts_only_for_the_listed_types() {
+        let cfg = parse("notify_types = [\"idle_prompt\"]\n");
+        assert!(cfg.alerts_for(&NotificationType::IdlePrompt));
+        assert!(!cfg.alerts_for(&NotificationType::AuthSuccess));
+        // Claude Code sent no type.
+        assert!(!cfg.alerts_for(&"".into()));
+        assert!(parse("notify_types = [\"\"]\n").alerts_for(&"".into()));
+    }
+
+    #[test]
+    fn an_unknown_type_leaves_the_config_usable() {
+        let cfg = parse("notify_types = [\"brand_new\", \"idle_prompt\"]\nenabled = false\n");
+        assert!(!cfg.enabled);
+        assert!(cfg.alerts_for(&NotificationType::IdlePrompt));
+        assert!(cfg.alerts_for(&"brand_new".into()));
+    }
+
+    #[test]
+    fn malformed_quiet_hours_are_never_quiet() {
+        assert!(parse("quiet_hours = \"22:00-08:00\"\n")
+            .quiet_window()
+            .is_some());
+        let cfg = parse("quiet_hours = \"late\"\n");
+        assert_eq!(cfg.quiet_window(), None);
+        assert_eq!(cfg.quiet_hours.as_deref(), Some("late"));
+    }
+
+    #[test]
+    fn a_toml_reason_over_several_lines_stays_next_to_the_position() {
+        let e = toml::from_str::<Config>("[ broken\n").unwrap_err();
+        assert!(e.message().contains('\n'), "{e:?}");
+        let text = describe_toml_error(e.message(), &e.to_string());
+        let first = text.lines().next().unwrap_or_default();
+        assert!(
+            first.starts_with("TOML parse error at line 1, column "),
+            "{text}"
+        );
+        assert!(
+            first.ends_with(&format!(": {}", e.message().replace('\n', ", "))),
+            "{text}"
+        );
+        assert!(text.contains("1 | [ broken"), "{text}");
+    }
+
+    #[test]
+    fn a_toml_error_without_a_reason_still_says_something() {
+        let e = toml::from_str::<Config>("mode =").unwrap_err();
+        assert_eq!(e.message(), "");
+        let text = describe_toml_error(e.message(), &e.to_string());
+        assert_eq!(
+            text.lines().next(),
+            Some("TOML parse error at line 1, column 7: unexpected character or end of file")
+        );
+        assert!(text.contains("1 | mode ="), "{text}");
+    }
+
+    #[test]
+    fn a_toml_error_without_a_position_is_its_reason() {
+        let e = <toml::de::Error as serde::de::Error>::custom("no position");
+        assert_eq!(
+            describe_toml_error(e.message(), &e.to_string()),
+            "no position"
+        );
     }
 }

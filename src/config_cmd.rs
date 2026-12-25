@@ -8,8 +8,15 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
-use crate::config::{self, Config, ALL_TYPES};
-use std::path::Path;
+use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
+use crate::notification::NotificationType;
+use crate::output::outln;
+use crate::quiet_hours::QuietHours;
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, Value};
 
 /// Bumped whenever the JSON shape of `config get --json` or the meaning of a
@@ -22,11 +29,12 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 10] = [
+pub const KEYS: [&str; 11] = [
     "enabled",
     "mode",
     "notify_types",
     "notification_timeout_ms",
+    "alert_delay_ms",
     "play_sound",
     "sound_file",
     "quiet_hours",
@@ -35,10 +43,10 @@ pub const KEYS: [&str; 10] = [
     "check_for_updates",
 ];
 
-const MODES: [&str; 3] = ["both", "focus-only", "notify-only"];
 const MAX_TIMEOUT_MS: u32 = 600_000;
+const MAX_ALERT_DELAY_MS: u32 = 60_000;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ConfigCmd {
     Get { json: bool },
     Set { key: String, value: String },
@@ -47,8 +55,8 @@ pub enum ConfigCmd {
 }
 
 /// Parse the words after `config`. Err carries a usage message.
-pub fn parse(args: &[String]) -> Result<ConfigCmd, String> {
-    let rest: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+pub fn parse(args: &[String]) -> Result<ConfigCmd> {
+    let rest: Vec<&str> = args.iter().map(String::as_str).collect();
     match rest.as_slice() {
         [] | ["get"] => Ok(ConfigCmd::Get { json: false }),
         ["get", "--json"] | ["--json"] => Ok(ConfigCmd::Get { json: true }),
@@ -60,11 +68,11 @@ pub fn parse(args: &[String]) -> Result<ConfigCmd, String> {
             key: key.to_string(),
         }),
         ["path"] => Ok(ConfigCmd::Path),
-        _ => Err(usage()),
+        _ => bail!(usage()),
     }
 }
 
-pub fn usage() -> String {
+fn usage() -> String {
     format!(
         "usage:\n  \
          claude-focus config [get] [--json]\n  \
@@ -77,143 +85,143 @@ pub fn usage() -> String {
 }
 
 /// Run a config command against the real config path.
-pub fn run(cmd: ConfigCmd) -> Result<(), String> {
-    let path = config::public_config_path();
+pub fn run(cmd: ConfigCmd) -> Result<()> {
+    let path = config_path()?;
     match cmd {
         ConfigCmd::Get { json } => {
             let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
-            let v = get_json(&path, &target, &read_config(&target));
+            let report = Report::new(&path, &target, read_text(&target));
             if json {
-                println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                // By way of a `Value`, which sorts the keys.
+                outln!("{:#}", serde_json::to_value(&report)?);
             } else {
-                print_human(&v);
+                outln!("{report}");
             }
-            Ok(())
         }
-        ConfigCmd::Path => {
-            println!("{}", path.display());
-            Ok(())
-        }
+        ConfigCmd::Path => outln!("{}", path.display()),
         ConfigCmd::Set { key, value } => {
             update(&path, |c| apply_set(c, &key, &value))?;
-            println!("{key} updated");
-            Ok(())
+            outln!("{key} updated");
         }
         ConfigCmd::Unset { key } => {
             update(&path, |c| apply_unset(c, &key))?;
-            println!("{key} reset to default");
-            Ok(())
+            outln!("{key} reset to default");
         }
     }
-}
-
-/// `on` / `off`.
-pub fn set_enabled(on: bool) -> Result<(), String> {
-    let path = config::public_config_path();
-    update(&path, |c| {
-        apply_set(c, "enabled", if on { "true" } else { "false" })
-    })?;
-    println!("claude-focus is {}", if on { "on" } else { "off" });
     Ok(())
 }
 
-/// Read the config: Ok(None) only when it doesn't exist. Any other failure
-/// (permissions, a directory, invalid UTF-8) is an error the UI must show,
-/// not "not created yet".
-pub fn read_config(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(c) => Ok(Some(c)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("can't read {}: {e}", path.display())),
+/// `on` / `off`.
+pub fn set_enabled(on: bool) -> Result<()> {
+    update(&config_path()?, |c| {
+        apply_set(c, "enabled", if on { "true" } else { "false" })
+    })?;
+    outln!("claude-focus is {}", if on { "on" } else { "off" });
+    Ok(())
+}
+
+/// What `config get` tells. As JSON it is what the UI reads.
+#[derive(Debug, Serialize)]
+struct Report {
+    api: u32,
+    version: &'static str,
+    path: String,
+    /// The files to watch for changes: the link and its target, if symlinked.
+    watch_paths: Vec<String>,
+    exists: bool,
+    /// Why `config` may be showing defaults. Writes will fail until it's fixed
+    /// by hand.
+    error: Option<String>,
+    /// Values the hook ignores but that a `set` can fix.
+    warnings: Vec<String>,
+    /// Always there (defaults when the file is missing or broken), so the UI
+    /// can render.
+    config: Config,
+}
+
+impl Report {
+    /// The report on `path`, whose `target` holds `contents` (`None` when it
+    /// doesn't exist).
+    fn new(path: &Path, target: &Path, contents: Result<Option<String>>) -> Self {
+        let exists = !matches!(contents, Ok(None));
+        let parsed = contents.and_then(|c| {
+            c.as_deref()
+                .map_or_else(|| Ok(Config::default()), Config::parse)
+        });
+        let (mut config, error) = match parsed {
+            Ok(config) => (config, None),
+            Err(e) => (Config::default(), Some(format!("{e:#}"))),
+        };
+        // The hook treats a malformed window as "never quiet"; report what it
+        // actually does rather than echoing the bad string back.
+        let mut warnings = Vec::new();
+        if let Some(e) = config.quiet_hours_error() {
+            warnings.push(format!("quiet_hours {e}, so it is ignored"));
+            config.quiet_hours = None;
+        }
+        let mut watch_paths = vec![path.display().to_string()];
+        if target != path {
+            watch_paths.push(target.display().to_string());
+        }
+        Self {
+            api: API_VERSION,
+            version: env!("CARGO_PKG_VERSION"),
+            path: path.display().to_string(),
+            watch_paths,
+            exists,
+            error,
+            warnings,
+            config,
+        }
     }
 }
 
-/// The JSON the UI reads. `config` is always present (defaults when the file
-/// is missing or broken) so the UI can render; `error` says why it may be
-/// showing defaults (writes will fail until it's fixed by hand); `warnings`
-/// lists values the hook ignores but that a `set` can fix. `watch_paths` are
-/// the files to watch for changes (the link and its target, if symlinked).
-pub fn get_json(
-    path: &Path,
-    target: &Path,
-    read: &Result<Option<String>, String>,
-) -> serde_json::Value {
-    let mut warnings: Vec<String> = Vec::new();
-    let (mut cfg, error): (Config, Option<String>) = match read {
-        Ok(None) => (Config::default(), None),
-        Err(e) => (Config::default(), Some(e.clone())),
-        Ok(Some(c)) => match toml::from_str(c) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => (Config::default(), Some(e.to_string())),
-        },
-    };
-    // The hook treats a malformed window as "never quiet"; report what it
-    // actually does rather than echoing the bad string back.
-    if let Some(q) = cfg.quiet_hours.as_deref() {
-        if !crate::notify::valid_quiet_hours(q) {
-            warnings.push(format!(
-                "quiet_hours {q:?} isn't \"HH:MM-HH:MM\", so it is ignored"
-            ));
-            cfg.quiet_hours = None;
+/// The report as text, for `claude-focus config`.
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "# {}", self.path)?;
+        if !self.exists {
+            write!(f, "\n# (file not created yet — showing defaults)")?;
         }
-    }
-    let mut watch = vec![path.display().to_string()];
-    if target != path {
-        watch.push(target.display().to_string());
-    }
-    serde_json::json!({
-        "api": API_VERSION,
-        "version": env!("CARGO_PKG_VERSION"),
-        "path": path.display().to_string(),
-        "watch_paths": watch,
-        "exists": !matches!(read, Ok(None)),
-        "error": error,
-        "warnings": warnings,
-        "config": cfg,
-    })
-}
-
-fn print_human(v: &serde_json::Value) {
-    println!("# {}", v["path"].as_str().unwrap_or_default());
-    if !v["exists"].as_bool().unwrap_or(false) {
-        println!("# (file not created yet — showing defaults)");
-    }
-    if let Some(e) = v["error"].as_str() {
-        println!("# invalid config, showing defaults: {e}");
-    }
-    for w in v["warnings"].as_array().into_iter().flatten() {
-        println!("# warning: {}", w.as_str().unwrap_or_default());
-    }
-    for key in KEYS {
-        match &v["config"][key] {
-            serde_json::Value::Null => println!("{key} = (unset)"),
-            other => println!("{key} = {other}"),
+        if let Some(e) = &self.error {
+            write!(f, "\n# invalid config, showing defaults: {e}")?;
         }
+        for w in &self.warnings {
+            write!(f, "\n# warning: {w}")?;
+        }
+        // Serialized, so a new setting shows up here by being in `KEYS`.
+        let config = serde_json::to_value(&self.config).map_err(|_| fmt::Error)?;
+        for key in KEYS {
+            match &config[key] {
+                serde_json::Value::Null => write!(f, "\n{key} = (unset)")?,
+                value => write!(f, "\n{key} = {value}")?,
+            }
+        }
+        Ok(())
     }
 }
 
 /// Read → transform → validate → atomic write. A missing file starts from the
 /// commented template.
-fn update(path: &Path, f: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
+fn update(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
     // A symlinked config (dotfile managers) must stay a symlink: write to the
     // file it points at, not over the link — even if that file doesn't exist yet.
     let target = resolve_symlinks(path)?;
-    let path = target.as_path();
-    let current = read_config(path)?.unwrap_or_else(|| TEMPLATE.to_string());
+    let current = read_text(&target)?.unwrap_or_else(|| TEMPLATE.to_string());
     let next = f(&current)?;
-    write_atomic(path, &next).map_err(|e| format!("can't write {}: {e}", path.display()))
+    write_atomic(&target, &next).with_context(|| format!("can't write {}", target.display()))
 }
 
 /// Follow a chain of symlinks without requiring the final target to exist
 /// (unlike `canonicalize`), so a dangling dotfiles link gets its target
 /// created instead of being replaced by a regular file.
-pub fn resolve_symlinks(path: &Path) -> Result<std::path::PathBuf, String> {
+fn resolve_symlinks(path: &Path) -> Result<PathBuf> {
     let mut p = path.to_path_buf();
     for _ in 0..40 {
         match std::fs::symlink_metadata(&p) {
             Ok(m) if m.file_type().is_symlink() => {
                 let t = std::fs::read_link(&p)
-                    .map_err(|e| format!("can't read symlink {}: {e}", p.display()))?;
+                    .with_context(|| format!("can't read symlink {}", p.display()))?;
                 p = if t.is_absolute() {
                     t
                 } else {
@@ -223,35 +231,33 @@ pub fn resolve_symlinks(path: &Path) -> Result<std::path::PathBuf, String> {
             _ => return Ok(p),
         }
     }
-    Err(format!("too many levels of symlinks at {}", path.display()))
+    bail!("too many levels of symlinks at {}", path.display())
 }
 
 /// Pure: return `contents` with `key` set from the user-supplied `value`.
-pub fn apply_set(contents: &str, key: &str, value: &str) -> Result<String, String> {
+fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
     let mut doc = parse_doc(contents)?;
     let new: Value = match key {
         "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates" => {
             parse_bool(value)?.into()
         }
         "mode" => {
-            if !MODES.contains(&value) {
-                return Err(format!(
-                    "invalid mode {value:?}: expected one of {}",
-                    MODES.join(", ")
-                ));
-            }
+            Mode::deserialize(value.into_deserializer())
+                .map_err(|e: serde::de::value::Error| anyhow!("invalid mode: {e}"))?;
             value.into()
         }
         "notify_types" => {
             let mut arr = toml_edit::Array::new();
             let mut seen: Vec<&str> = Vec::new();
             for t in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                if !ALL_TYPES.contains(&t) {
-                    return Err(format!(
-                        "unknown notification type {t:?}: expected any of {}",
-                        ALL_TYPES.join(", ")
-                    ));
-                }
+                ensure!(
+                    NotificationType::CONFIGURABLE.contains(&t.into()),
+                    "unknown notification type {t:?}: expected any of {}",
+                    NotificationType::CONFIGURABLE
+                        .each_ref()
+                        .map(NotificationType::name)
+                        .join(", ")
+                );
                 if !seen.contains(&t) {
                     seen.push(t);
                     arr.push(t);
@@ -259,51 +265,46 @@ pub fn apply_set(contents: &str, key: &str, value: &str) -> Result<String, Strin
             }
             Value::Array(arr)
         }
-        "notification_timeout_ms" => {
-            let n: u32 = value
-                .trim()
-                .parse()
-                .map_err(|_| format!("invalid timeout {value:?}: expected milliseconds"))?;
-            if n > MAX_TIMEOUT_MS {
-                return Err(format!("timeout {n} ms is too long (max {MAX_TIMEOUT_MS})"));
-            }
-            i64::from(n).into()
-        }
+        "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
+        "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
         "sound_file" => {
-            if value.trim().is_empty() {
-                return Err(
-                    "sound_file can't be empty (use `config unset sound_file` for the default)"
-                        .into(),
-                );
-            }
+            ensure!(
+                !value.trim().is_empty(),
+                "sound_file can't be empty (use `config unset sound_file` for the default)"
+            );
             value.into()
         }
         "quiet_hours" => {
             let v = value.trim();
-            if !crate::notify::valid_quiet_hours(v) {
-                return Err(format!(
-                    "invalid quiet_hours {value:?}: expected \"HH:MM-HH:MM\", e.g. \"22:00-08:00\""
-                ));
-            }
+            v.parse::<QuietHours>()
+                .map_err(|e| anyhow!("invalid quiet_hours: {e}, e.g. \"22:00-08:00\""))?;
             v.into()
         }
-        _ => return Err(unknown_key(key)),
+        _ => bail!(unknown_key(key)),
     };
     set_preserving_decor(&mut doc, key, new);
-    finish(doc)
+    finish(&doc)
+}
+
+/// A number of milliseconds from 0 to `max`; `what` names it in the error.
+fn parse_ms(what: &str, value: &str, max: u32) -> Result<i64> {
+    let n: u32 = value
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid {what} {value:?}: expected milliseconds"))?;
+    ensure!(n <= max, "{what} {n} ms is too long (max {max})");
+    Ok(n.into())
 }
 
 /// Pure: return `contents` with `key` removed (so its default applies).
-pub fn apply_unset(contents: &str, key: &str) -> Result<String, String> {
-    if !KEYS.contains(&key) {
-        return Err(unknown_key(key));
-    }
+fn apply_unset(contents: &str, key: &str) -> Result<String> {
+    ensure!(KEYS.contains(&key), unknown_key(key));
     let mut doc = parse_doc(contents)?;
     // Comments above a key live in that key's decor and would vanish with it;
     // hand them to the next key (or the end of the file) instead.
     let keys: Vec<String> = doc.as_table().iter().map(|(k, _)| k.to_string()).collect();
     let Some(pos) = keys.iter().position(|k| k == key) else {
-        return finish(doc); // already unset
+        return finish(&doc); // already unset
     };
     let prefix = doc
         .as_table()
@@ -332,23 +333,24 @@ pub fn apply_unset(contents: &str, key: &str) -> Result<String, String> {
             }
         }
     }
-    finish(doc)
+    finish(&doc)
 }
 
-fn parse_doc(contents: &str) -> Result<DocumentMut, String> {
+fn parse_doc(contents: &str) -> Result<DocumentMut> {
     contents.parse::<DocumentMut>().map_err(|e| {
-        format!(
-            "the config file has a syntax error; fix it by hand first (nothing was changed):\n{e}"
+        anyhow!(
+            "the config file has a syntax error; fix it by hand first (nothing was changed):\n{}",
+            describe_toml_error(e.message(), &e.to_string())
         )
     })
 }
 
 /// Validate the edited document against the real `Config` before it is
 /// written, so `set` can never produce a file the hook would reject.
-fn finish(doc: DocumentMut) -> Result<String, String> {
+fn finish(doc: &DocumentMut) -> Result<String> {
     let out = doc.to_string();
-    toml::from_str::<Config>(&out).map_err(|e| {
-        format!("the config file has another invalid value; fix it by hand first (nothing was changed):\n{e}")
+    Config::parse(&out).map_err(|e| {
+        anyhow!("the config file has another invalid value; fix it by hand first (nothing was changed):\n{e}")
     })?;
     Ok(out)
 }
@@ -363,11 +365,11 @@ fn set_preserving_decor(doc: &mut DocumentMut, key: &str, mut new: Value) {
     doc[key] = Item::Value(new);
 }
 
-fn parse_bool(v: &str) -> Result<bool, String> {
+fn parse_bool(v: &str) -> Result<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),
-        _ => Err(format!("invalid value {v:?}: expected true or false")),
+        _ => bail!("invalid value {v:?}: expected true or false"),
     }
 }
 
@@ -402,7 +404,7 @@ mod tests {
     use super::*;
 
     fn s(v: &[&str]) -> Vec<String> {
-        v.iter().map(|x| x.to_string()).collect()
+        v.iter().map(ToString::to_string).collect()
     }
 
     fn cfg(contents: &str) -> Config {
@@ -410,26 +412,41 @@ mod tests {
     }
 
     #[test]
+    fn a_syntax_error_in_the_file_says_why() {
+        for result in [
+            apply_set("mode =", "enabled", "true"),
+            apply_unset("mode =", "enabled"),
+        ] {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("nothing was changed"), "{e}");
+            assert!(
+                e.contains("column 7: unexpected character or end of file"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_subcommands() {
-        assert_eq!(parse(&s(&[])), Ok(ConfigCmd::Get { json: false }));
+        assert_eq!(parse(&s(&[])).unwrap(), ConfigCmd::Get { json: false });
         assert_eq!(
-            parse(&s(&["get", "--json"])),
-            Ok(ConfigCmd::Get { json: true })
+            parse(&s(&["get", "--json"])).unwrap(),
+            ConfigCmd::Get { json: true }
         );
         assert_eq!(
-            parse(&s(&["set", "mode", "both"])),
-            Ok(ConfigCmd::Set {
+            parse(&s(&["set", "mode", "both"])).unwrap(),
+            ConfigCmd::Set {
                 key: "mode".into(),
                 value: "both".into()
-            })
+            }
         );
         assert_eq!(
-            parse(&s(&["unset", "quiet_hours"])),
-            Ok(ConfigCmd::Unset {
+            parse(&s(&["unset", "quiet_hours"])).unwrap(),
+            ConfigCmd::Unset {
                 key: "quiet_hours".into()
-            })
+            }
         );
-        assert_eq!(parse(&s(&["path"])), Ok(ConfigCmd::Path));
+        assert_eq!(parse(&s(&["path"])).unwrap(), ConfigCmd::Path);
         assert!(parse(&s(&["set", "mode"])).is_err());
         assert!(parse(&s(&["frobnicate"])).is_err());
     }
@@ -439,7 +456,7 @@ mod tests {
         let out = apply_set(TEMPLATE, "mode", "notify-only").unwrap();
         assert!(out.contains("# Mode: \"both\", \"focus-only\", \"notify-only\""));
         assert!(out.contains("# quiet_hours = \"22:00-08:00\""));
-        assert_eq!(cfg(&out).mode, crate::config::Mode::NotifyOnly);
+        assert_eq!(cfg(&out).mode, Mode::NotifyOnly);
         assert_eq!(cfg(&out).notification_timeout_ms, 5000);
     }
 
@@ -465,7 +482,17 @@ mod tests {
 
     #[test]
     fn mode_rejects_unknown() {
-        assert!(apply_set("", "mode", "loud").is_err());
+        for bad in ["loud", "Both", ""] {
+            let e = apply_set("", "mode", bad).unwrap_err().to_string();
+            assert!(
+                e.starts_with(&format!("invalid mode: unknown variant `{bad}`")),
+                "{e}"
+            );
+            assert!(e.contains("`focus-only`"), "{e}"); // says what is valid
+        }
+        for mode in ["both", "focus-only", "notify-only"] {
+            assert!(apply_set("", "mode", mode).is_ok(), "{mode}");
+        }
     }
 
     #[test]
@@ -478,9 +505,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             cfg(&out).notify_types,
-            vec!["idle_prompt", "permission_prompt"]
+            [
+                NotificationType::IdlePrompt,
+                NotificationType::PermissionPrompt
+            ]
         );
-        assert!(apply_set("", "notify_types", "idle_prompt,typo").is_err());
+        // The second is a type we know, but not one to choose.
+        for bad in ["typo", "elicitation_complete"] {
+            let e = apply_set("", "notify_types", &format!("idle_prompt,{bad}")).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                format!("unknown notification type {bad:?}: expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success")
+            );
+        }
         // Empty list is allowed: "alert for nothing".
         assert!(cfg(&apply_set("", "notify_types", "").unwrap())
             .notify_types
@@ -498,10 +535,23 @@ mod tests {
     }
 
     #[test]
+    fn alert_delay_bounds() {
+        let delay = |v| apply_set("", "alert_delay_ms", v).map(|c| cfg(&c).alert_delay_ms);
+        assert_eq!(delay("0").unwrap(), 0);
+        assert_eq!(delay("2500").unwrap(), 2500);
+        assert!(delay("1.5").is_err());
+        assert!(delay("60001").is_err());
+        // Configs written before this key existed get the default.
+        assert_eq!(cfg("mode = \"both\"\n").alert_delay_ms, 1000);
+    }
+
+    #[test]
     fn quiet_hours_validated_and_unsettable() {
         let out = apply_set("", "quiet_hours", "22:00-08:00").unwrap();
         assert_eq!(cfg(&out).quiet_hours.as_deref(), Some("22:00-08:00"));
-        assert!(apply_set("", "quiet_hours", "late").is_err());
+        for bad in ["late", "+9:5-+1:1"] {
+            assert!(apply_set("", "quiet_hours", bad).is_err(), "{bad}");
+        }
         let cleared = apply_unset(&out, "quiet_hours").unwrap();
         assert_eq!(cfg(&cleared).quiet_hours, None);
     }
@@ -534,7 +584,7 @@ mod tests {
     #[test]
     fn syntax_error_refuses_to_write() {
         let err = apply_set("mode = \"both\"\n[ broken", "enabled", "false").unwrap_err();
-        assert!(err.contains("nothing was changed"));
+        assert!(err.to_string().contains("nothing was changed"));
     }
 
     #[test]
@@ -547,12 +597,11 @@ mod tests {
     #[test]
     fn json_shape() {
         let p = Path::new("/x/config.toml");
+        let get_json = |path, target, contents| {
+            serde_json::to_value(Report::new(path, target, contents)).unwrap()
+        };
         let ok = |c: &str| Ok(Some(c.to_string()));
-        let v = get_json(
-            p,
-            p,
-            &ok("enabled = false\nquiet_hours = \"22:00-08:00\"\n"),
-        );
+        let v = get_json(p, p, ok("enabled = false\nquiet_hours = \"22:00-08:00\"\n"));
         assert_eq!(v["api"], API_VERSION);
         assert_eq!(v["exists"], true);
         assert!(v["error"].is_null());
@@ -563,26 +612,33 @@ mod tests {
         assert_eq!(v["watch_paths"], serde_json::json!(["/x/config.toml"]));
         assert_eq!(v["warnings"], serde_json::json!([]));
 
-        let missing = get_json(p, p, &Ok(None));
+        let missing = get_json(p, p, Ok(None));
         assert_eq!(missing["exists"], false);
         assert_eq!(missing["config"]["enabled"], true);
         assert!(missing["config"]["quiet_hours"].is_null());
 
-        let broken = get_json(p, p, &ok("[ nope"));
+        let broken = get_json(p, p, ok("[ nope"));
         assert!(broken["error"].is_string());
+        // toml gives no reason of its own here; the UI shows ours, like doctor.
+        let no_reason = get_json(p, p, ok("mode ="));
+        let error = no_reason["error"].as_str().unwrap();
+        assert!(
+            error.contains("unexpected character or end of file"),
+            "{error}"
+        );
 
         // Unreadable is an error, not "not created yet".
-        let unreadable = get_json(p, p, &Err("can't read: invalid UTF-8".into()));
+        let unreadable = get_json(p, p, Err(anyhow!("can't read: invalid UTF-8")));
         assert_eq!(unreadable["exists"], true);
         assert!(unreadable["error"].is_string());
 
         // A malformed window is reported as ignored, matching the hook.
-        let bad_quiet = get_json(p, p, &ok("quiet_hours = \"22:00–08:00\"\n"));
+        let bad_quiet = get_json(p, p, ok("quiet_hours = \"22:00–08:00\"\n"));
         assert!(bad_quiet["config"]["quiet_hours"].is_null());
         assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
         assert!(bad_quiet["error"].is_null());
 
-        let linked = get_json(p, Path::new("/dots/cf.toml"), &Ok(None));
+        let linked = get_json(p, Path::new("/dots/cf.toml"), Ok(None));
         assert_eq!(
             linked["watch_paths"],
             serde_json::json!(["/x/config.toml", "/dots/cf.toml"])

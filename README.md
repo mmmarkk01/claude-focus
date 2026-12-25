@@ -10,6 +10,8 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere
 3. **Bring the terminal to the foreground** (auto-focus, requires GNOME Shell extension — see below)
 
+For a permission prompt, question or plan that happens [about a second](#how-soon-it-alerts) after it opens.
+
 All three behaviors are independently configurable, and the whole thing can be switched on and off — from the GNOME Quick Settings menu, a settings window, or the command line (see [Turning it on/off and configuring it](#turning-it-onoff-and-configuring-it)).
 
 ## Right window, every time (multiple sessions)
@@ -68,6 +70,18 @@ without that, you get every alert.
 after Claude exits. Resume that session in another tab, and its alerts can be
 dropped while you're looking at the old one.
 
+## How soon it alerts
+
+Claude Code sends its own notification about 6 seconds after a permission prompt, question or plan opens. claude-focus doesn't wait for it: if the prompt is still open after 1 second, you get the alert, and the session shows up in the [list](#which-sessions-are-waiting). Answer sooner and there is no alert. When Claude has finished and waits for your next message, the alert comes with Claude Code's notification, after about a minute.
+
+Change the delay with `alert_delay_ms`, for example `claude-focus config set alert_delay_ms 3000`. With `10000` you get the alert from Claude Code's notification, as before.
+
+- This needs `waiting_list` on and the [hooks for that list](#which-sessions-are-waiting). Without them, alerts come with Claude Code's notification.
+- With [precise matching](#enabling-precise-matching-opt-in) off, claude-focus can't tell that you're already looking at the prompt, so you also get an alert when you take longer than the delay to answer. If that happens a lot, use a longer delay.
+- Approving a tool sends nothing until the tool is done. claude-focus sees that a Bash command has started, but another tool that you approve within the delay can still cause an alert if it runs longer than that.
+- When several agents of one session ask at the same time, you can get a second alert about 5 seconds after the first.
+- With `0`, you're also alerted for requests that are settled without you, such as those `claude -p` denies.
+
 ## Which sessions are waiting
 
 While claude-focus is on, its top bar icon shows how many sessions need you. Click it for the list: permission prompts, questions and plans first, then sessions that finished about a minute ago or more. Click a session to go to its window, on any workspace, and to its tmux pane if it has one. It stays listed until you answer it.
@@ -118,10 +132,12 @@ claude-focus update                   # install it (release installs only)
 
 Claude Code supports [hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) — shell commands that run in response to lifecycle events. Claude-focus registers itself as a **Notification hook** in `~/.claude/settings.json`. Whenever Claude Code emits a notification event, it pipes a JSON payload to `claude-focus` via stdin.
 
+For permission prompts, questions and plans it uses the **PermissionRequest hook**, which comes as soon as one opens. That hook starts a small background process that waits for `alert_delay_ms`, checks that the prompt is still open, and then does the same as below. Claude doesn't wait for it.
+
 The flow:
 
 ```
-Claude Code emits notification
+Claude Code emits notification, or a prompt has been open for alert_delay_ms
     → pipes JSON to claude-focus via stdin
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
@@ -145,7 +161,7 @@ Claude Code emits notification
                           ┌──────────────┘   │   └──────────────┐
                           ▼                  ▼                  ▼
                     ┌───────────┐    ┌──────────────┐    ┌─────────────┐
-                    │  gdbus →  │    │ notify-send  │    │  pw-play    │
+                    │  D-Bus →  │    │ notify-send  │    │  pw-play    │
                     │  GNOME    │    │ (desktop     │    │  (sound)    │
                     │  Shell    │    │  notification│    │             │
                     │  Extension│    │  )           │    │             │
@@ -156,14 +172,14 @@ Claude Code emits notification
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on Wayland (direct window activation is not possible from outside the compositor).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus, on Wayland and X11 alike (on Wayland, a program outside the compositor can't raise another program's window).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
 ### Process Tree Walking (tmux-aware)
 
-To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/status` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
+To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
-If it encounters a **tmux server** in the process tree, it queries `tmux list-clients` to find the client PID and continues walking from there. A visited-PID set prevents infinite cycles.
+If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for each answer from tmux. A visited-PID set prevents infinite cycles.
 
 If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
 
@@ -173,7 +189,7 @@ The extension listens on your **session bus**, and claude-focus assumes a single
 
 What the extension does limit is what a call can do:
 
-- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`.
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`.
 - **By session marker** (`HighlightBySession`), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
 
 These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
@@ -184,8 +200,8 @@ If you give untrusted software access to your session bus (for example a Flatpak
 
 ## Requirements
 
-- **Linux** with GNOME desktop (tested on GNOME Shell 46, Ubuntu 24.04)
-- **Rust toolchain**, only when installing from source (release tarballs are prebuilt)
+- **Linux** with GNOME desktop, on Wayland or X11 (tested on GNOME Shell 46, Ubuntu 24.04)
+- **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt)
 - **notify-send** (usually pre-installed on GNOME)
 - A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
@@ -205,13 +221,13 @@ tar xzf claude-focus-$ARCH-linux.tar.gz
 ./claude-focus/install.sh
 ```
 
-The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `gdbus`, `pw-play`) still come from your system.
+The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `pw-play`) still come from your system.
 
 **Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
 2. runs that release's `install.sh --bin --ext`, then `install.sh --hooks`
 
-Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if the GNOME extension changed. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
+Your config is left as it is. In your Claude Code settings it only adds claude-focus hooks that are missing. You're only asked to log out if a part of the extension that GNOME Shell loads changed; a new settings window only needs closing and reopening. Doing it by hand works too: download the new tarball as above and run `./claude-focus/install.sh --bin --ext --hooks`.
 
 **Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
 
@@ -248,10 +264,8 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 ```bash
 gnome-extensions info focus-by-pid@claude.local
 
-# Test the D-Bus interface
-gdbus introspect --session \
-    --dest org.gnome.Shell \
-    --object-path /org/gnome/Shell/Extensions/FocusByPid
+# Test the D-Bus interface: look for "extension answering on D-Bus"
+claude-focus doctor
 ```
 
 ## Updating & Development
@@ -259,8 +273,8 @@ gdbus introspect --session \
 Already installed and just want your local changes live? The two artifacts update very differently:
 
 - **The binary** (`src/*.rs`) hot-swaps instantly — the Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the very next notification. No restart.
-- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed.
-- **The settings window** (`prefs.js`) runs in its own process: just close and reopen it. `make ext` says so instead of asking for a log-out when only `prefs.js` changed.
+- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed. A new version number in `metadata.json` doesn't count when it comes with a settings window change and nothing else.
+- **The settings window** (`prefs.js`) runs in its own process: just close it, wait a few seconds and reopen it. If the Extensions app is open, close that too, or you get the old window again. `make ext` says so instead of asking for a log-out when only `prefs.js` and the version number changed. Until your next log-in, the window's Version row keeps showing the old number and `claude-focus doctor` still warns that the running extension is older than the installed one: `doctor` compares version numbers and can't see which files changed.
 
 A `Makefile` wraps `scripts/install.sh` with granular targets:
 
@@ -287,11 +301,11 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (`extension.js`, `prefs.js`, `cli.js`, `windowMatch.js`, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
+**Bump rule:** whenever you change anything under `extension/` (any `.js` file, the stylesheet, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
 
-CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/` changed without the `metadata.json` integer being bumped.
+CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/`, `metadata.json` included, changed without the `metadata.json` integer being bumped.
 
-The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cli.js`) when that JSON shape or a key's meaning changes incompatibly.
+The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cliOutput.js`) when that JSON shape or a key's meaning changes incompatibly.
 
 ## Releasing
 
@@ -414,6 +428,9 @@ notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 # Desktop notification timeout (ms)
 notification_timeout_ms = 5000
 
+# How long a permission prompt, question or plan may stay open before the alert (ms)
+alert_delay_ms = 1000
+
 # Sound alert
 play_sound = true
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
@@ -431,6 +448,7 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
+| `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
 | `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
@@ -510,7 +528,7 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Auto-focus only works on GNOME with Wayland
+- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -522,32 +540,45 @@ This removes the binary, GNOME extension, update-check cache, and all its hooks 
 ```
 claude-focus/
 ├── LICENSE                     # MIT
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit)
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus) and clippy lints
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
 │   ├── config_cmd.rs           # `config get/set/unset`, `on`/`off` (what the UI calls)
+│   ├── quiet_hours.rs          # the quiet-hours window: parsing it, and whether a time is in it
+│   ├── notification.rs         # Claude Code's notification types, and the banner for each
+│   ├── claude_settings.rs      # Claude Code's settings.json: which of our hooks are in it
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
-│   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, hook)
+│   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
-│   ├── dbus.rs                 # gdbus call to GNOME Shell extension
-│   └── notify.rs               # notify-send + sound player fallback
+│   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
+│   ├── dbus.rs                 # D-Bus calls to the GNOME Shell extension (zbus)
+│   ├── notify.rs               # notify-send + sound player fallback
+│   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
+│   ├── output.rs               # printing that copes with a closed pipe
+│   ├── dirs.rs                 # the home, config and cache folders
+│   └── text.rs                 # makes other programs' text safe to show on one line
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
+│   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── focus_cli.rs            # what `focus` says when it can't raise the window
+│   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
-│   ├── skip_alert.rs           # when an "already focused" answer drops the alert
-│   ├── extension/windowMatch.test.mjs  # `node --test` for extension/windowMatch.js
+│   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
+│   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
+│   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
 │   └── version_truth.rs        # version-scheme invariants
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
+│   ├── cliOutput.js            # Reads the binary's output (settings, doctor), node-tested
 │   ├── waitingMenu.js          # Top bar menu of the waiting sessions
 │   ├── stylesheet.css          # Its looks
 │   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested
@@ -561,11 +592,13 @@ claude-focus/
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
 ├── release-please-config.json  # Version bump and changelog rules
 ├── .release-please-manifest.json  # Last released version (written by release-please)
+├── package.json                # ESLint and the extension's tests (development only)
+├── eslint.config.js            # ESLint rules
 ├── CONTRIBUTING.md             # Pull request titles and checks
 └── .github/
     ├── pull_request_template.md
     └── workflows/
-        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax · shellcheck
+        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax, lint and tests · shellcheck
         ├── pr-title.yml        # PR titles into staging follow Conventional Commits
         ├── release-please.yml  # on a push to staging: release PR; once merged, tag + draft release
         └── release.yml         # for a tag: CI, static builds, tarballs, publish the draft

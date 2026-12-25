@@ -4,6 +4,11 @@
 # a tempdir, and fake cargo/gnome-extensions on PATH avoid real builds / real GNOME state.
 set -uo pipefail   # deliberately NOT -e: run all tests, tally failures
 
+# The output is captured, so a question from install.sh would wait unseen: no keyboard.
+exec </dev/null
+# install.sh may ask $SHELL for claude's version. Never start the user's own shell.
+export SHELL=false
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO/scripts/install.sh"
 PASS=0; FAIL=0
@@ -63,6 +68,7 @@ assert_present  "full install creates extension.js"  "$EXT_DIR/extension.js"
 assert_present  "full install creates metadata.json" "$EXT_DIR/metadata.json"
 assert_present  "full install creates prefs.js"      "$EXT_DIR/prefs.js"
 assert_present  "full install creates cli.js"        "$EXT_DIR/cli.js"
+assert_present  "full install creates cliOutput.js"  "$EXT_DIR/cliOutput.js"
 assert_present  "full install creates windowMatch.js" "$EXT_DIR/windowMatch.js"
 assert_present  "full install creates icon"         "$EXT_DIR/claude-focus-symbolic.svg"
 assert_contains "config template has master switch" "$(cat "$CONFIG_DIR/config.toml")" "enabled = true"
@@ -131,6 +137,39 @@ assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
 echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
 run_install --ext                                   # cli.js is loaded by the Shell too
 assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
+# Every extension change raises the version, so metadata.json changes along.
+META="$PROJECT_DIR/extension/metadata.json"
+set_version() { sed -i -E "s/\"version\": [0-9]+/\"version\": $1/" "$META"; }
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 901
+run_install --ext
+assert_contains     "prefs + version says reopen"       "$OUT" "reopen it"
+assert_not_contains "prefs + version skips relogin"     "$OUT" "Log out/in"
+assert_contains     "prefs + version installs the new version" "$(cat "$EXT_DIR/metadata.json")" '"version": 901'
+set_version 902
+run_install --ext
+assert_contains "version alone says relogin"            "$OUT" "Log out/in to load"
+echo "// ext" >> "$PROJECT_DIR/extension/extension.js"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 903
+run_install --ext
+assert_contains "extension.js + prefs + version says relogin" "$OUT" "Log out/in to load"
+sed -i 's/"shell-version": \[/"shell-version": ["98", /' "$META"
+run_install --ext
+assert_contains "shell-version alone says relogin"      "$OUT" "Log out/in to load"
+sed -i 's/"shell-version": \[/"shell-version": ["99", /' "$META"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 904
+run_install --ext
+assert_contains "shell-version + prefs + version says relogin" "$OUT" "Log out/in to load"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; rm "$EXT_DIR/metadata.json"
+run_install --ext
+assert_contains "metadata.json not installed says relogin" "$OUT" "Log out/in to load"
+# Without grep the version can't be set aside when comparing, so it must not promise "no log-out".
+NOGREP="$SB/nogrep"; mkdir -p "$NOGREP"
+for t in bash env dirname cp mkdir chmod cmp cat; do ln -sf "$(type -P "$t")" "$NOGREP/$t"; done
+sed -i 's/"shell-version": \[/"shell-version": ["100", /' "$META"
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 905
+OUT="$(PATH="$NOGREP" PROJECT_DIR="$PROJECT_DIR" EXT_DIR="$EXT_DIR" bash "$INSTALL" --ext </dev/null 2>&1)"; RC=$?
+assert_eq       "no grep: --ext exits 0"                "$RC" "0"
+assert_contains "no grep: says relogin"                 "$OUT" "Log out/in to load"
 rm -rf "$SB"
 
 echo "== check-extension-version.sh: any extension/ file counts =="
@@ -149,6 +188,16 @@ assert_contains "failure names the rule"             "$VOUT" "did not increase"
 sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
 VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
 assert_eq       "prefs.js change with bump passes"   "$VRC" "0"
+# metadata.json is an extension file too.
+git -C "$VB" checkout -q -- extension
+sed -i 's/"shell-version": \[/"shell-version": ["99", /' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "metadata.json change without bump fails" "$VRC" "1"
+assert_contains "metadata.json failure names the rule"    "$VOUT" "did not increase"
+sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "metadata.json change with bump passes"   "$VRC" "0"
+assert_contains "metadata.json bump was checked"          "$VOUT" "version bumped"
 rm -rf "$VB"
 
 echo "== install.sh: malformed settings.json fails loudly, leaves file intact =="
@@ -409,6 +458,37 @@ sound_install
 assert_eq           "paplay only: install exits 0"         "$RC" "0"
 assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
 assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
+rm -rf "$SB"
+
+echo "== install.sh: GNOME warning depends on the desktop, not the session type =="
+make_sandbox
+gnome_install() { XDG_SESSION_TYPE="$1" XDG_CURRENT_DESKTOP="$2" run_install; }
+GNOME_WARN="auto-focus needs GNOME"
+gnome_install wayland "ubuntu:GNOME"
+assert_eq           "ubuntu:GNOME on Wayland: install exits 0"   "$RC" "0"
+assert_not_contains "ubuntu:GNOME on Wayland: no warning"        "$OUT" "$GNOME_WARN"
+gnome_install wayland "gnome-classic:GNOME"
+assert_not_contains "gnome-classic:GNOME on Wayland: no warning" "$OUT" "$GNOME_WARN"
+gnome_install wayland "KDE"
+assert_contains     "KDE on Wayland: warns"                      "$OUT" "$GNOME_WARN"
+gnome_install wayland "Budgie:GNOME"
+assert_contains     "Budgie on Wayland: warns"                   "$OUT" "$GNOME_WARN"
+gnome_install wayland "GNOME-Flashback:GNOME"
+assert_contains     "GNOME Flashback on Wayland: warns"          "$OUT" "$GNOME_WARN"
+gnome_install wayland ""
+assert_contains     "empty desktop name: warns"                  "$OUT" "$GNOME_WARN"
+gnome_install x11 "ubuntu:GNOME"
+assert_eq           "GNOME on X11: install exits 0"              "$RC" "0"
+assert_not_contains "GNOME on X11: no warning"                   "$OUT" "$GNOME_WARN"
+gnome_install x11 "KDE"
+assert_contains     "KDE on X11: warns"                          "$OUT" "$GNOME_WARN"
+gnome_install "" "ubuntu:GNOME"
+assert_not_contains "GNOME, session type unset: no warning"      "$OUT" "$GNOME_WARN"
+# Longer than a pipe holds (64 KB): with `printf | grep -q` under pipefail, grep
+# exits at the match, printf is cut off, and the check wrongly reports no GNOME.
+gnome_install wayland "GNOME"$'\n'"$(printf '%*s' 120000 '')"
+assert_eq           "very long GNOME value: install exits 0"     "$RC" "0"
+assert_not_contains "very long GNOME value: no warning"          "$OUT" "$GNOME_WARN"
 rm -rf "$SB"
 
 echo "== Makefile: targets map to the right commands =="

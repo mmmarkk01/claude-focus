@@ -14,7 +14,7 @@ update: ## Deploy local changes (binary live now; extension after relogin)
 bin: ## Rebuild + reinstall the binary only (live instantly)
 	./scripts/install.sh --bin
 
-ext: ## Reinstall the GNOME extension only (relogin notice if changed)
+ext: ## Reinstall the GNOME extension only (log-out notice only if GNOME Shell needs it)
 	./scripts/install.sh --ext
 
 hooks: ## Add missing Claude Code hooks (once, after updating to a version that needs more)

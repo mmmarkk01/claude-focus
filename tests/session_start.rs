@@ -1,22 +1,26 @@
 //! Integration tests for the SessionStart title-tagging path and the
 //! always-exit-0 hook contract. Runs the real built binary the way Claude Code
-//! does: pipe a JSON payload on stdin. Hermetic: HOME/XDG point at a throwaway
-//! dir and PATH is emptied so no real focus/notify subprocess can fire.
+//! does: pipe a JSON payload on stdin. Hermetic: HOME and XDG_CONFIG_HOME
+//! point at an empty dir, and PATH is emptied and the session bus isn't there, so
+//! no real focus or notification can happen.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
 
 /// Run the binary in hook mode with `payload` on stdin; return (exit_ok, stdout).
 fn run_hook(payload: &str) -> (bool, String) {
-    let home = std::env::temp_dir().join(format!("cf-ss-home-{}", std::process::id()));
-    std::fs::create_dir_all(&home).expect("create temp HOME");
+    // Only ever read, so shared; see `exits_zero` in smoke.rs.
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("session-start-home");
+    std::fs::create_dir_all(&home).expect("create test HOME");
 
     let mut child = Command::new(BIN)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("PATH", "")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -46,6 +50,18 @@ fn session_start_emits_terminal_sequence_and_exits_zero() {
     assert_eq!(
         v["terminalSequence"].as_str().unwrap(),
         "\u{1b}]2;claude · claude-focus [cf:50613d2b]\u{7}"
+    );
+}
+
+#[test]
+fn a_folder_name_cannot_add_escape_sequences() {
+    let payload = r#"{"session_id":"50613d2b","cwd":"/tmp/a\u0007\u001b]52;c;aGk=\u0007b","hook_event_name":"SessionStart"}"#;
+    let (ok, stdout) = run_hook(payload);
+    assert!(ok);
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect("stdout is JSON");
+    assert_eq!(
+        v["terminalSequence"].as_str().unwrap(),
+        "\u{1b}]2;claude · a]52;c;aGk=b [cf:50613d2b]\u{7}"
     );
 }
 

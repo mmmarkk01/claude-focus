@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0](https://github.com/mmmarkk01/claude-focus/compare/v0.2.2...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* alert about a second after a prompt opens ([#108](https://github.com/mmmarkk01/claude-focus/issues/108)) ([6918532](https://github.com/mmmarkk01/claude-focus/commit/6918532c64ceb4f866d0c2bb9e64890070558734))
+
+
+### Bug Fixes
+
+* **doctor:** correct misleading answers in five cases ([#98](https://github.com/mmmarkk01/claude-focus/issues/98)) ([357894c](https://github.com/mmmarkk01/claude-focus/commit/357894c3ea56dc8cefb2e393140c0390aaaa14b3))
+* don't let a hung tmux, a closed pipe or an unreadable file break claude-focus ([#119](https://github.com/mmmarkk01/claude-focus/issues/119)) ([f49a366](https://github.com/mmmarkk01/claude-focus/commit/f49a366e852e52b6807466a2b6a1c01449dd4a9e))
+* **focus:** say why the window can't be raised ([#107](https://github.com/mmmarkk01/claude-focus/issues/107)) ([a048e90](https://github.com/mmmarkk01/claude-focus/commit/a048e90001685d7da15c97b936271c95ecd98559))
+* **install:** check for GNOME without a pipe ([#93](https://github.com/mmmarkk01/claude-focus/issues/93)) ([1805cf6](https://github.com/mmmarkk01/claude-focus/commit/1805cf68b1852b836c456628acf28b790f74e971))
+* **install:** no auto-focus warning on GNOME with X11 ([#106](https://github.com/mmmarkk01/claude-focus/issues/106)) ([0499a2f](https://github.com/mmmarkk01/claude-focus/commit/0499a2fb360012d091f6ff6aa4ce987e1c36aadf))
+* **install:** no log-out for settings-window-only updates ([#95](https://github.com/mmmarkk01/claude-focus/issues/95)) ([9108f61](https://github.com/mmmarkk01/claude-focus/commit/9108f6151d752af7e6137d5b25361b2eb93304c8))
+
+
+### Performance
+
+* faster alerts and test notifications ([#97](https://github.com/mmmarkk01/claude-focus/issues/97)) ([362fc9c](https://github.com/mmmarkk01/claude-focus/commit/362fc9ce0013aa01a087de1bf71a790173d3d849))
+
 ## [0.2.2](https://github.com/mmmarkk01/claude-focus/compare/v0.2.1...v0.2.2) (2026-12-23)
 
 

@@ -142,6 +142,29 @@ fn force_update_installs_the_release() {
 }
 
 #[test]
+fn settings_window_only_update_needs_no_relogin() {
+    let f = Fake::new("prefs", "v9.9.9", "9.9.9");
+    f.json(&["update", "--force", "--json"]);
+    // Make the installed copy an older one that differs only in the settings
+    // window and the version number.
+    let ext = f
+        .home()
+        .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
+    std::fs::write(ext.join("prefs.js"), "// older\n").unwrap();
+    let meta = ext.join("metadata.json");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    let version = serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].to_string();
+    let older = text.replace(&format!("\"version\": {version}"), "\"version\": 1");
+    assert_ne!(older, text);
+    std::fs::write(&meta, older).unwrap();
+
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["relogin_needed"], false, "{v}");
+    assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+}
+
+#[test]
 fn update_adds_missing_hooks_but_does_not_depend_on_them() {
     let f = Fake::new("hooks", "v9.9.9", "9.9.9");
     let claude = f.home().join(".local/bin/claude");
@@ -202,4 +225,20 @@ fn unreachable_api_is_an_error_in_json_not_a_crash() {
     let v = f.json(&["update", "--check", "--refresh", "--json"]);
     assert!(v["error"].is_string());
     assert_eq!(v["update_available"], false);
+}
+
+#[test]
+fn an_error_in_json_says_what_caused_it() {
+    let f = Fake::new("bad-answer", "v9.9.9", "9.9.9");
+    std::fs::write(f.root.join("api.json"), "<html>").unwrap();
+    for args in [
+        &["update", "--check", "--refresh", "--json"][..],
+        &["update", "--force", "--json"],
+    ] {
+        let v = f.json(args);
+        assert_eq!(
+            v["error"], "unexpected answer from GitHub: expected value at line 1 column 1",
+            "{args:?}"
+        );
+    }
 }
