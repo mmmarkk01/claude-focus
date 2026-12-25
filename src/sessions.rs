@@ -104,8 +104,6 @@ struct Session {
     pid: Option<u32>,
     pid_start: Option<u64>,
     tmux: Option<TmuxPane>,
-    /// Whether the terminal title carries our marker (precise matching is on).
-    precise: bool,
     /// When the user last sent a prompt (Unix milliseconds).
     prompted_at: Option<u64>,
     requests: Vec<Request>,
@@ -552,7 +550,6 @@ pub fn record(input: &HookInput, on: bool) -> bool {
     s.id = input.session_id.clone().unwrap_or_default();
     s.cwd = input.cwd.clone().or(s.cwd);
     s.tmux = TmuxPane::from_env();
-    s.precise = crate::focus::precise_matching_on();
     let already_alerted = event == "Notification"
         && input.notification_type == Some(NotificationType::PermissionPrompt)
         && {
@@ -767,7 +764,7 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     };
     let target = FocusTarget {
         pid,
-        session_marker: s.precise.then(|| session_marker(&s.id)).flatten(),
+        session_marker: session_marker(&s.id),
         duration_ms: Config::load().notification_timeout_ms,
     };
     if cmd.target_only {

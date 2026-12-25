@@ -343,15 +343,11 @@ fn dispatch(
         return true;
     }
 
-    let session_marker = focus::notification_marker(
-        session_id,
-        std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
-            .ok()
-            .as_deref(),
-    );
-    // Without a marker the window is only a PID guess, which must not drop the
-    // alert. Extensions before v7 can still answer "already focused" to one (#68).
-    let may_drop_alert = should_notify && session_marker.is_some();
+    let session_marker = session_id.and_then(focus::session_marker);
+    // Without the marker in its title the window is only a guess, which must not
+    // drop the alert. Extensions before v7 can still answer "already focused" to
+    // one (#68).
+    let may_drop_alert = should_notify && session_marker.is_some() && focus::precise_matching_on();
     let raise = || {
         focus::detect_focuser().focus(&focus::FocusTarget {
             // Asks tmux, which can be slow to answer.

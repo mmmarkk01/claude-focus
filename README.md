@@ -24,11 +24,12 @@ tagging each terminal's title with the Claude session id and matching that:
   Claude Code's `terminalSequence` output (no shell snippet, works over SSH/tmux).
 - The **Notification** hook asks the GNOME extension to raise the window whose
   title carries the matching `[cf:<id8>]` marker.
-- If no marker is present (you didn't opt in, older Claude Code, or a terminal
-  that already has distinct PIDs), it falls back to PID + most-recently-focused —
-  exactly the previous behavior. **Nothing regresses.**
-- The marker is only sent when precise matching is on (below). Without it,
-  Claude's own title replaces the tag anyway, so matching works exactly as before.
+- If no title carries the marker, it raises the window you last typed to that
+  session in. That's the default, because Claude's own title replaces the tag
+  unless you turn on precise matching (below). It needs
+  [the list of waiting sessions](#which-sessions-are-waiting), which is on by default.
+- If it doesn't know that window either, for example right after you log in, it
+  raises the terminal window you used last, which can be the wrong one.
 - Right after an update, GNOME Shell keeps running the old extension until you
   log out. Focus keeps working meanwhile (against an extension too old to match
   by session, the binary falls back to its PID matching), and

@@ -162,14 +162,14 @@ do_hook() {
         echo "    session id and matches it. It needs Claude's own dynamic title OFF"
         echo "    (CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1); your title becomes e.g."
         echo "    'claude · myproject [cf:1a2b3c4d]'. Without it, claude-focus still works"
-        echo "    but falls back to best-effort PID matching for gnome-terminal windows, and"
-        echo "    in any terminal also alerts you for the session you're looking at."
+        echo "    but raises the window you last typed to the session in, and also alerts"
+        echo "    you for the session you're looking at."
         # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
         # `set -e` would abort the install half-done — treat it as "default N".
         read -r -p "    Enable precise window matching? [y/N] " ans || true
         case "$ans" in [Yy]*) disable_title=1 ;; esac
     else
-        echo "    (non-interactive: leaving Claude's title untouched; PID fallback in use)"
+        echo "    (non-interactive: leaving Claude's title untouched; precise window matching stays off)"
     fi
 
     local tracking=0

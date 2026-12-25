@@ -2,7 +2,7 @@
 // it runs under plain node for the tests in tests/extension/ (the Shell-bound
 // code in extension.js can't be imported outside GNOME Shell).
 //
-// `windows` are Meta.Window-like objects: get_title(), get_pid(),
+// `windows` are Meta.Window-like objects: get_id(), get_title(), get_pid(),
 // get_user_time().
 
 // Terminal emulators we agree to raise by PID. Must list the same names as
@@ -47,7 +47,17 @@ export function isSessionMarker(marker) {
 
 const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 
-// Pick the window a notification belongs to.
+// The get_id() of the window that the session with this `marker` was last typed
+// in, or undefined. `sessionWindows` is the map that WaitingMenu keeps.
+export function rememberedWindow(sessionWindows, marker) {
+    for (const [id, {windowId}] of sessionWindows) {
+        if (marker === `[cf:${id.slice(0, 8)}]`)
+            return windowId;
+    }
+    return undefined;
+}
+
+// Pick the window a session belongs to.
 //
 // Returns {win, certain}:
 //   win      the chosen window, or null when nothing matches.
@@ -61,12 +71,13 @@ const byMostRecentlyFocused = (a, b) => b.get_user_time() - a.get_user_time();
 //    when a window kept the title of a session that ended there and the
 //    session was resumed in another window; then we pick the most recently
 //    focused, which is a guess.
-// 2. Otherwise fall back to the windows with this PID, most recently focused
-//    first. That's always a guess. The window may be a different session's
-//    (gnome-terminal runs every window in one server process), and even when
-//    it's the only one, it may be showing another tab or tmux window: nothing
-//    but the title says which one is visible.
-export function resolveWindow(windows, marker, pid) {
+// 2. Otherwise only windows with this PID count, and the pick is always a guess:
+//    nothing but the title says which tab or tmux window is visible.
+//    gnome-terminal runs every window in one server process, so first try the
+//    window with `rememberedId`, where the user last sent the session a prompt.
+// 3. If that's unknown or gone, take the most recently focused one. It may be a
+//    different session's.
+export function resolveWindow(windows, marker, pid, rememberedId) {
     if (isSessionMarker(marker)) {
         const tagged = windows.filter(win => {
             const title = win.get_title();
@@ -82,20 +93,6 @@ export function resolveWindow(windows, marker, pid) {
     if (byPid.length === 0)
         return {win: null, certain: false};
     byPid.sort(byMostRecentlyFocused);
-    return {win: byPid[0], certain: false};
-}
-
-// Pick the window to raise when the user clicks a waiting session, or null.
-//
-// Unlike above, `rememberedId` can help: the get_id() of the window that had
-// the focus when the user last sent that session a prompt. That beats "most
-// recently focused" among the windows of one gnome-terminal process. It says
-// nothing about which tab is showing, so it must not feed into `certain`.
-export function resolveClick(windows, marker, pid, rememberedId) {
-    const tagged = resolveWindow(windows, marker, 0).win;
-    if (tagged)
-        return tagged;
-    const remembered = pid && windows.find(
-        win => win.get_id() === rememberedId && win.get_pid() === pid);
-    return remembered || resolveWindow(windows, '', pid).win;
+    const remembered = byPid.find(win => win.get_id() === rememberedId);
+    return {win: remembered ?? byPid[0], certain: false};
 }
