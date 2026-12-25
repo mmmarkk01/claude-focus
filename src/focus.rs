@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
-/// is the precise per-window key embedded in the title by the SessionStart hook.
+/// is what the SessionStart hook puts in the title. The extension also uses it to
+/// look up the window that the session was last typed in.
 #[derive(Debug)]
 pub struct FocusTarget {
     pub pid: Option<u32>,
@@ -55,23 +56,10 @@ pub fn session_marker(session_id: &str) -> Option<String> {
     (!short.is_empty()).then(|| format!("[cf:{short}]"))
 }
 
-/// The marker to match a notification's window by: only when precise matching
-/// is on, i.e. `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches the hook (Claude
-/// Code passes the `env` from settings.json to hooks). Without it Claude's own
-/// title replaces the SessionStart tag, so a marker would match nothing. With
-/// no marker the extension matches by PID, which is always a guess and so never
-/// suppresses the banner.
-pub fn notification_marker(
-    session_id: Option<&str>,
-    disable_terminal_title: Option<&str>,
-) -> Option<String> {
-    if disable_terminal_title.map(str::trim) != Some("1") {
-        return None;
-    }
-    session_id.and_then(session_marker)
-}
-
-/// Whether precise matching is on for the session that runs this hook.
+/// Whether precise matching is on for the session that runs this hook: whether
+/// `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches it (Claude Code passes the
+/// `env` from settings.json to hooks). Without that, Claude's own title replaces
+/// the SessionStart tag, so no title can say which session a window shows.
 pub fn precise_matching_on() -> bool {
     std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").is_ok_and(|v| v.trim() == "1")
 }
@@ -189,19 +177,6 @@ mod tests {
     #[test]
     fn marker_handles_short_ids() {
         assert_eq!(session_marker("abc").as_deref(), Some("[cf:abc]"));
-    }
-
-    #[test]
-    fn notification_marker_only_with_precise_matching_on() {
-        let id = Some("50613d2b-7490");
-        assert_eq!(
-            notification_marker(id, Some("1")).as_deref(),
-            Some("[cf:50613d2b]")
-        );
-        assert_eq!(notification_marker(id, None), None);
-        assert_eq!(notification_marker(id, Some("0")), None);
-        assert_eq!(notification_marker(id, Some("")), None);
-        assert_eq!(notification_marker(None, Some("1")), None);
     }
 
     #[test]

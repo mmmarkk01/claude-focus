@@ -383,14 +383,16 @@ export default class FocusByPidExtension extends Extension {
     }
 
     HighlightBySession(marker, pid, duration_ms) {
-        // PID 0 means "unknown" to resolveWindow, which then matches by marker only.
+        // PID 0 means "unknown" to resolveWindow, which then matches by title only.
         const {win, certain} = resolveWindow(
-            this.windows(), marker, this.terminalPid(pid));
+            this.windows(), marker, this.terminalPid(pid),
+            // Without the menu nothing is remembered, and what was may be old.
+            this._waiting?.windowIdOf(marker));
         if (!win) return [false, false];
 
         // 4.3a: if it's already the focused window, do nothing (no flash).
         // Only report it as focused when the match is certain: the binary
-        // drops the banner on that answer (4.3b), and with a PID guess the
+        // drops the banner on that answer (4.3b), and with a guess the
         // session may live in another window, or in a background tab of this
         // one.
         if (global.display.get_focus_window() === win)

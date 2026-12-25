@@ -1,7 +1,7 @@
 // Tests for extension/windowMatch.js (pure; runs under `node --test`).
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {isKnownTerminal, isSessionMarker, resolveClick, resolveWindow} from '../../extension/windowMatch.js';
+import {isKnownTerminal, isSessionMarker, rememberedWindow, resolveWindow} from '../../extension/windowMatch.js';
 
 const win = (name, {title = '', pid = 100, time = 0, id = 0} = {}) => ({
     name,
@@ -101,14 +101,17 @@ test('isKnownTerminal: exact names and 15-char truncated ones only', () => {
         assert.ok(!isKnownTerminal(other), other);
 });
 
-test('a click goes to the marker, then the remembered window, then the PID', () => {
+test('the title comes first, then the remembered window, then the most recent one', () => {
+    // gnome-terminal: one PID for all windows, and the user moved on to another.
     const recent = win('recent', {id: 1, time: 9});
     const mine = win('mine', {id: 2, time: 1});
     const tagged = win('tagged', {id: 3, title: `x ${MARKER}`});
-    assert.equal(resolveClick([recent, mine, tagged], MARKER, 100, 2), tagged);
-    assert.equal(resolveClick([recent, mine], MARKER, 100, 2), mine);
-    assert.equal(resolveClick([recent, mine], '', 100, undefined), recent);
-    assert.equal(resolveClick([], '', 100, 2), null);
+    const pick = (windows, pid, id) => resolveWindow(windows, MARKER, pid, id);
+    assert.deepEqual(pick([recent, mine, tagged], 100, 2), {win: tagged, certain: true});
+    // Never certain: the window may be showing another tab.
+    assert.deepEqual(pick([recent, mine], 100, 2), {win: mine, certain: false});
+    assert.deepEqual(pick([recent, mine], 100, undefined), {win: recent, certain: false});
+    assert.deepEqual(pick([], 100, 2), {win: null, certain: false});
 });
 
 test('a remembered window counts only if it belongs to the terminal', () => {
@@ -116,6 +119,18 @@ test('a remembered window counts only if it belongs to the terminal', () => {
     // from elsewhere while that app had the focus.
     const other = win('other', {id: 2, pid: 200});
     const mine = win('mine', {id: 1});
-    assert.equal(resolveClick([other, mine], '', 100, 2), mine);
-    assert.equal(resolveClick([other], '', 0, 2), null);
+    assert.equal(resolveWindow([other, mine], '', 100, 2).win, mine);
+    assert.equal(resolveWindow([other], '', 0, 2).win, null);
+});
+
+test('a session is remembered by the marker that the binary sends', () => {
+    const sessions = new Map([
+        ['deadbeef-7490', {windowId: 1}],
+        ['50613d2b-7490', {windowId: 2}],
+        ['abc', {windowId: 3}],
+    ]);
+    assert.equal(rememberedWindow(sessions, MARKER), 2);
+    assert.equal(rememberedWindow(sessions, '[cf:abc]'), 3);
+    for (const unknown of ['', '[cf:]', '[cf:12345678]'])
+        assert.equal(rememberedWindow(sessions, unknown), undefined, unknown);
 });

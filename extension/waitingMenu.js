@@ -13,7 +13,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Cli from './cli.js';
-import {resolveClick} from './windowMatch.js';
+import {rememberedWindow, resolveWindow} from './windowMatch.js';
 
 // While something is waiting, look again this often: starting an approved
 // command or killing Claude changes no file. Also keeps the times current.
@@ -146,6 +146,11 @@ export class WaitingMenu {
         }
     }
 
+    // The id of the window that the session with this marker was last typed in.
+    windowIdOf(marker) {
+        return rememberedWindow(this._sessionWindows, marker);
+    }
+
     _show({sessions, hooks_ok: hooksOk}) {
         const n = sessions.length;
         this._badge.text = `${n}`;
@@ -240,8 +245,8 @@ export class WaitingMenu {
             this.refresh();
             return;
         }
-        const win = resolveClick(this._ext.windows(), target.marker,
-            this._ext.terminalPid(target.pid), this._sessionWindows.get(id)?.windowId);
+        const win = resolveWindow(this._ext.windows(), target.marker,
+            this._ext.terminalPid(target.pid), this._sessionWindows.get(id)?.windowId).win;
         if (win)
             this._ext.raise(win, target.duration_ms);
         else

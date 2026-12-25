@@ -60,9 +60,8 @@ fn alerts(name: &str, precise: bool, tmux: Option<Tmux>) -> bool {
 /// Send a permission prompt to `cmd`, from `command(name, …)`, with precise
 /// matching on or off and maybe in tmux; return whether the banner was sent.
 fn send_prompt(name: &str, mut cmd: Command, precise: bool, tmux: Option<Tmux>) -> bool {
-    if precise {
-        cmd.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
-    }
+    let value = if precise { "1" } else { "0" };
+    cmd.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", value);
     if let Some(t) = &tmux {
         let body = match t.shown {
             Some(panes) => format!("printf '%s\\n' {panes}"),
@@ -188,7 +187,7 @@ fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
     let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
     assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd));
     // The hook stays until the window is asked for, though it has no PID.
-    assert_eq!(calls.list(), ["HighlightBySession(, 0, 5000)"]);
+    assert_eq!(calls.list(), ["HighlightBySession([cf:50613d2b], 0, 5000)"]);
 }
 
 /// Check that the banner is sent well within the second that `run`, which sends
@@ -280,9 +279,11 @@ fn an_extension_that_answers_is_asked_once() {
         assert_alerts_in_time(&name, in_a_terminal(&name, &cmd), precise);
         let calls = calls.list();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        let marker = if precise { "[cf:50613d2b]" } else { "" };
-        let expected = format!("HighlightBySession({marker}, ");
-        assert!(calls[0].starts_with(&expected), "{calls:?}");
+        // The extension remembers windows by the marker, so it always needs it.
+        assert!(
+            calls[0].starts_with("HighlightBySession([cf:50613d2b], "),
+            "{calls:?}"
+        );
     }
 }
 
