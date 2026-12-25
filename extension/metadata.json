@@ -3,5 +3,5 @@
   "name": "Claude Focus",
   "description": "Auto-focus and alert when Claude Code needs you. Quick Settings toggle to turn it on/off; settings window to configure it.",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 13
+  "version": 14
 }
