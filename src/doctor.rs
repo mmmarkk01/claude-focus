@@ -250,8 +250,8 @@ fn check_hooks(config: &Config) -> Vec<Check> {
     }
     checks.push(Check::warn_unless(
         settings.disables_terminal_title(),
-        "CLAUDE_CODE_DISABLE_TERMINAL_TITLE set",
-        "optional: run `claude-focus precise on` for precise window matching (without it: the window you last typed to the session in, and alerts even for the session you're looking at)",
+        "skips alerts while you're looking at Claude",
+        "optional: turn on with `claude-focus precise on` (replaces Claude's own window titles)",
     ));
     checks
 }

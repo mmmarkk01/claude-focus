@@ -115,10 +115,11 @@ class PrefsUi {
         this._modeRow.connect('notify::selected', () =>
             this._set('mode', Cli.MODES[this._modeRow.selected][0]));
         behaviour.add(this._modeRow);
-        // Not in the config file: it's a setting of Claude Code itself.
+        // Precise window matching. Not in the config file: it's a setting of
+        // Claude Code itself.
         this._preciseRow = new Adw.SwitchRow({
-            title: 'Precise window matching',
-            subtitle: 'No alerts for the session you\'re looking at. Replaces Claude\'s own window titles, and applies to sessions you start from now on.',
+            title: 'Skip alerts while I\'m looking at Claude',
+            subtitle: 'No banner or sound when Claude\'s window is already in front. The window then keeps a fixed title, like “claude · myproject [cf:1a2b3c4d]”, instead of showing what Claude is working on. For new Claude sessions.',
         });
         this._preciseRow.connect('notify::active', () =>
             this._write(() => Cli.setPrecise(this._preciseRow.active)));

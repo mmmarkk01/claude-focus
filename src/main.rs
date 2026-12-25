@@ -150,7 +150,7 @@ fn print_help() {
          claude-focus list       Show the sessions that are waiting for you (`--json` for scripts)\n  \
          claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
-         claude-focus precise    Precise window matching: `precise on`, `precise off`\n  \
+         claude-focus precise    Skip alerts while you're looking at Claude: `precise on` (or `off`)\n  \
          claude-focus update     Install the latest release (`update --check` to just look)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version\n\n\

@@ -158,15 +158,13 @@ do_hook() {
         :
     elif [ -t 0 ]; then
         echo ""
-        echo "    Precise multi-window matching tags each terminal's title with the Claude"
-        echo "    session id and matches it. It needs Claude's own dynamic title OFF"
-        echo "    (CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1); your title becomes e.g."
-        echo "    'claude · myproject [cf:1a2b3c4d]'. Without it, claude-focus still works"
-        echo "    but raises the window you last typed to the session in, and also alerts"
-        echo "    you for the session you're looking at."
+        echo "    claude-focus can skip the banner and sound while you're looking at Claude."
+        echo "    To recognise Claude's window, it keeps a fixed title on it, for example"
+        echo "    'claude · myproject [cf:1a2b3c4d]', instead of showing what Claude is"
+        echo "    working on. You can change this later in the settings window."
         # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
         # `set -e` would abort the install half-done — treat it as "default N".
-        read -r -p "    Enable precise window matching? [y/N] " ans || true
+        read -r -p "    Skip alerts while you're looking at Claude? [y/N] " ans || true
         case "$ans" in [Yy]*) disable_title=1 ;; esac
     else
         echo "    (non-interactive: leaving Claude's title untouched; precise window matching stays off)"

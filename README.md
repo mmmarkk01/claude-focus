@@ -37,10 +37,14 @@ tagging each terminal's title with the Claude session id and matching that:
 
 ### Enabling precise matching (opt-in)
 
-The title tag only persists if Claude Code's own dynamic title is off. Turn on
-*Precise window matching* in the [settings window](#turning-it-onoff-and-configuring-it),
-or run `claude-focus precise on`. The installer asks too. It applies to Claude
-sessions you start after that, and sets this in `~/.claude/settings.json`:
+With precise matching on, you get no banner or sound while you're looking at
+Claude. Turn on *Skip alerts while I'm looking at Claude* in the
+[settings window](#turning-it-onoff-and-configuring-it), or run
+`claude-focus precise on`. The installer asks too. It applies to Claude sessions
+you start after that.
+
+The title tag only persists if Claude Code's own dynamic title is off, so this sets
+in `~/.claude/settings.json`:
 
 ```json
 { "env": { "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1" } }
@@ -49,7 +53,7 @@ sessions you start after that, and sets this in `~/.claude/settings.json`:
 Trade-off: you lose Claude's task-summary spinner title and get a stable
 `claude · <project> [cf:…]` title instead (which is easier to tell apart in the
 taskbar). To revert, use the same switch or `claude-focus precise off`.
-`claude-focus doctor` reports whether the SessionStart hook and this env var are set.
+`claude-focus doctor` reports whether this is on and the SessionStart hook is set up.
 
 ### Skipping redundant alerts
 
@@ -117,7 +121,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 ```bash
 claude-focus off                      # stop alerting (the hook stays installed)
 claude-focus on
-claude-focus precise on               # precise window matching (off by default)
+claude-focus precise on               # skip alerts while you're looking at Claude
 claude-focus config                   # show the effective settings
 claude-focus config set mode notify-only
 claude-focus config set notify_types permission_prompt,idle_prompt

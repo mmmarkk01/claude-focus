@@ -304,8 +304,8 @@ fn registered_hooks_are_found() {
         ]
     );
     assert_eq!(
-        rows(&out, "TERMINAL_TITLE"),
-        ["[PASS] CLAUDE_CODE_DISABLE_TERMINAL_TITLE set"]
+        rows(&out, "looking at Claude"),
+        ["[PASS] skips alerts while you're looking at Claude"]
     );
     assert!(list_says_hooks_are_ok(&dir));
 }
