@@ -10,18 +10,19 @@ use std::ffi::OsStr;
 use std::fmt::Arguments;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::Config;
+use crate::config_cmd::parse_bool;
 use crate::dirs;
 
-/// How big the log may be, in bytes, before a new one is started. Someone may
-/// leave it on for good.
-const MAX_SIZE: u64 = 5 << 20;
+/// How big the log may be, in bytes, before a new one is started. The one before
+/// it is kept, so together they can be twice as big.
+const MAX_SIZE: u64 = 1 << 20;
 
 /// `println!` for the log. Does nothing while that is off.
 macro_rules! debug {
@@ -67,10 +68,11 @@ fn file() -> Option<&'static File> {
 }
 
 /// Whether the log is on. `CLAUDE_FOCUS_DEBUG`, here `variable`, goes before the
-/// setting: it also works while the config file is broken.
+/// setting: it also works while the config file is broken. It takes the same words
+/// as the setting, and anything else means on.
 fn is_on(variable: Option<&OsStr>, setting: impl FnOnce() -> bool) -> bool {
     match variable {
-        Some(v) if !v.is_empty() => v != "0",
+        Some(v) if !v.is_empty() => parse_bool(&v.to_string_lossy()).unwrap_or(true),
         _ => setting(),
     }
 }
@@ -90,22 +92,32 @@ fn open() -> Result<File> {
     let path = path().context("neither XDG_STATE_HOME nor HOME is set")?;
     path.parent()
         .map_or(Ok(()), dirs::create_private)
-        .and_then(|()| {
-            make_room(&path, MAX_SIZE);
-            OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(&path)
-        })
+        .and_then(|()| open_at(&path, MAX_SIZE))
         .with_context(|| format!("can't open {}", path.display()))
 }
 
-/// Put the log aside as `debug.log.old` once it is bigger than `max`.
-fn make_room(path: &Path, max: u64) {
-    if fs::metadata(path).is_ok_and(|m| m.len() > max) {
+/// Open the log at `path`. One that is bigger than `max` is first put aside as
+/// `debug.log.old`, which the settings window knows by that name too.
+fn open_at(path: &Path, max: u64) -> io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+    };
+    let log = open()?;
+    let opened = log.metadata()?;
+    if opened.len() <= max {
+        return Ok(log);
+    }
+    // Other processes may be at this too. Only the first may rename: for the next
+    // one, `path` is the new log already.
+    let still_there = || fs::metadata(path).is_ok_and(|now| now.ino() == opened.ino());
+    if log.try_lock().is_ok() && still_there() {
         let _ = fs::rename(path, path.with_extension("log.old"));
     }
+    open()
 }
 
 /// What the log says for `line` of process `pid`. Further lines are indented, so
@@ -185,7 +197,9 @@ mod tests {
             let on = |variable: Option<&str>| is_on(variable.map(OsStr::new), || setting);
             assert!(on(Some("1")));
             assert!(on(Some("true")));
+            assert!(on(Some("verbose")));
             assert!(!on(Some("0")));
+            assert!(!on(Some("false")));
             assert_eq!(on(Some("")), setting);
             assert_eq!(on(None), setting);
         }
@@ -197,13 +211,20 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let (log, old) = (dir.join("debug.log"), dir.join("debug.log.old"));
         fs::write(&log, "12345").unwrap();
-        make_room(&log, 5);
-        let kept = log.exists() && !old.exists();
-        make_room(&log, 4);
-        let moved = !log.exists() && old.exists();
-        make_room(&log, 4); // there is none
+        open_at(&log, 5).unwrap();
+        let kept = !old.exists();
+        // All at once, as hooks can be. None may put the new log aside too.
+        let lost = (0..100).find(|_| {
+            fs::write(&log, "12345").unwrap();
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| open_at(&log, 4).unwrap());
+                }
+            });
+            fs::read(&old).unwrap() != b"12345" || fs::read(&log).unwrap() != b""
+        });
         fs::remove_dir_all(&dir).unwrap();
         assert!(kept);
-        assert!(moved);
+        assert_eq!(lost, None);
     }
 }

@@ -573,7 +573,10 @@ fn change<T>(id: &str, f: impl FnOnce(&mut Session) -> T) -> Option<T> {
     let base = base_dir()?;
     let path = session_file(&base, id)?;
     let _lock = lock(&base);
-    let before = read_session(&path)?;
+    let Some(before) = read_session(&path) else {
+        debug!("session {id:?} isn't tracked");
+        return None;
+    };
     let mut s = before.clone();
     let result = f(&mut s);
     if s != before {
@@ -590,15 +593,21 @@ pub struct Asker {
 }
 
 /// List the requests of session `id` that have been open for `delay`. `Some`
-/// when that calls for an alert, which is then the caller's to send.
+/// when that calls for an alert, which is then the caller's to send. The debug log
+/// has the reason when it doesn't.
 pub fn claim_alert(id: &str, delay: Duration) -> Option<Asker> {
     change(id, |s| {
+        if !s.alive() {
+            debug!("no alert: the session's Claude has ended");
+            return None;
+        }
         let as_is = s.clone();
-        let alert = s.alive()
-            && claim(s, delay.as_secs_f64(), Now::read(), |r| {
-                is_running(&as_is, r)
-            });
-        alert.then(|| Asker {
+        let running = |r: &Request| is_running(&as_is, r);
+        if !claim(s, delay.as_secs_f64(), Now::read(), running) {
+            debug!("no alert: the prompt is closed, already listed, or behind an older one");
+            return None;
+        }
+        Some(Asker {
             cwd: s.cwd.clone(),
             pid: s.pid,
         })

@@ -100,7 +100,7 @@ fn it_tells_what_became_of_an_alert() {
         concat!(
             "claude-focus ",
             env!("CARGO_PKG_VERSION"),
-            " [\"alert-once-marked\"]"
+            ": AlertOnceMarked { pid: None }"
         ),
         "alert for \"permission_prompt\" with Config {",
         "on desktop Some(\"GNOME\"), session type Some(\"wayland\")",
@@ -123,7 +123,7 @@ fn it_follows_the_hook_into_the_process_that_alerts() {
     send(&mut home.claude_focus(&[]), PROMPT);
     let log = home.log_with(DAEMON_MISSING);
     for expected in [
-        "hook event \"Notification\", notification type Some(\"permission_prompt\"), session Some(\"50613d2b-7490\")",
+        ": hook event \"Notification\", notification type Some(\"permission_prompt\"), session Some(\"50613d2b-7490\")",
         "alert for \"permission_prompt\"",
     ] {
         assert!(log.contains(expected), "no {expected:?} in:\n{log}");
@@ -156,13 +156,39 @@ fn it_has_the_errors_that_the_hook_prints() {
     let home = Home::new("errors", "mode = \"loud\"\n");
     send(&mut home.claude_focus(&[]), "not json");
     send(&mut home.claude_focus(&[]), PROMPT);
-    let log = home.log();
+    // The end of the process that the hook leaves behind.
+    let log = home.log_with(DAEMON_MISSING);
     for expected in [
         "] claude-focus: expected ident at line 1 column 2\n",
         "] claude-focus: using the default settings: invalid config at ",
     ] {
         assert!(log.contains(expected), "no {expected:?} in:\n{log}");
     }
+}
+
+#[test]
+fn a_prompt_that_was_not_alerted_for_is_not_said_to_be() {
+    let home = Home::new(
+        "dealt-with",
+        "alert_delay_ms = 0\nquiet_hours = \"00:00-23:59\"\n",
+    );
+    common::stub(&home.0.join("bin"), "date", "echo 12:00");
+    let request = PROMPT.replace("\"Notification\"", "\"PermissionRequest\"");
+    send(&mut home.claude_focus(&[]), &request);
+    home.log_with("no banner or sound: Do Not Disturb or quiet hours");
+    send(&mut home.claude_focus(&[]), PROMPT);
+    let log = home.log();
+    let reason = "no alert: the prompt was dealt with when it opened\n";
+    assert!(log.ends_with(reason), "no {reason:?} at the end of:\n{log}");
+}
+
+#[test]
+fn the_extension_asking_for_the_list_is_not_in_it() {
+    let home = Home::new("polls", "");
+    for args in [&["list", "--json"][..], &["config", "get", "--json"]] {
+        send(&mut home.claude_focus(args), "");
+    }
+    assert_eq!(home.log(), "");
 }
 
 #[test]

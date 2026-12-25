@@ -369,7 +369,7 @@ fn set_preserving_decor(doc: &mut DocumentMut, key: &str, mut new: Value) {
     doc[key] = Item::Value(new);
 }
 
-fn parse_bool(v: &str) -> Result<bool> {
+pub fn parse_bool(v: &str) -> Result<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),

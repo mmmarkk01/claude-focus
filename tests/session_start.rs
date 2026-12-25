@@ -19,6 +19,7 @@ fn run_hook(payload: &str) -> (bool, String) {
     let mut child = Command::new(BIN)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env_remove("CLAUDE_FOCUS_DEBUG")
         .env("PATH", "")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .stdin(Stdio::piped())

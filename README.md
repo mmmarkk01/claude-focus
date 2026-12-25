@@ -519,9 +519,11 @@ Turn on *Keep a debug log* in Settings ▸ Diagnostics, or run `claude-focus con
 - the search for the terminal, process by process, and what the GNOME extension answered
 - every program that was started or couldn't be, and the errors it printed, on lines without a time (for example `notify-send` without a notification daemon)
 
-What Claude asks or says isn't in it, but session ids, process names and file paths are. Only you can read it, and nothing is sent anywhere. Past 5 MB it's renamed to `debug.log.old` and a new one starts. Times are in UTC.
+What Claude asks or says isn't in it, but session ids, process names and file paths are. Only you can read it, and nothing is sent anywhere. Times are in UTC.
 
-To log a single session, or when the config file itself is broken, start Claude Code with `CLAUDE_FOCUS_DEBUG=1 claude`. The variable goes before the setting: `CLAUDE_FOCUS_DEBUG=0` turns the log off.
+The log stays small: past 1 MB it's renamed to `debug.log.old`, over the one that was there, and a new one starts. To delete both, use the bin next to *Log file* in the settings window, or `rm ~/.local/state/claude-focus/debug.log*`. You can do that while the log is on.
+
+To log a single session, or when the config file itself is broken, start Claude Code with `CLAUDE_FOCUS_DEBUG=1 claude`. The variable goes before the setting, so `CLAUDE_FOCUS_DEBUG=0` keeps a session out of the log.
 
 ### Common problems
 

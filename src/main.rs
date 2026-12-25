@@ -57,9 +57,8 @@ fn main() -> ExitCode {
 
 /// The command line arguments after the program's name.
 fn args() -> Result<Vec<String>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    debug!("claude-focus {} {args:?}", env!("CARGO_PKG_VERSION"));
-    args.into_iter()
+    std::env::args_os()
+        .skip(1)
         .map(|arg| {
             arg.into_string()
                 .map_err(|arg| anyhow!("argument {arg:?} isn't valid UTF-8"))
@@ -70,6 +69,15 @@ fn args() -> Result<Vec<String>> {
 /// Only the commands can fail. The hook never does: it must not block Claude
 /// Code, so it always exits 0.
 fn run(command: Command) -> Result<()> {
+    use config_cmd::ConfigCmd::Get;
+    // The hook logs its event. The other two are what the GNOME extension asks all
+    // the time: every 5 seconds while a session waits.
+    if !matches!(
+        command,
+        Command::Hook | Command::List { .. } | Command::Config(Get { .. })
+    ) {
+        debug!("claude-focus {}: {command:?}", env!("CARGO_PKG_VERSION"));
+    }
     match command {
         Command::Hook => {
             if let Err(e) = run_hook() {
@@ -222,7 +230,8 @@ fn run_hook() -> Result<()> {
     let (input, json) = read_hook_input()?;
     let event = input.hook_event_name.as_deref().unwrap_or("Notification");
     debug!(
-        "hook event {event:?}, notification type {:?}, session {:?}",
+        "claude-focus {}: hook event {event:?}, notification type {:?}, session {:?}",
+        env!("CARGO_PKG_VERSION"),
         input.notification_type.as_ref().map(NotificationType::name),
         input.session_id
     );
@@ -251,7 +260,7 @@ fn run_hook() -> Result<()> {
         if !config.enabled {
             debug!("no alert: claude-focus is off");
         } else if already_alerted {
-            debug!("no alert: it was given when the prompt opened");
+            debug!("no alert: the prompt was dealt with when it opened");
         } else {
             alert_from_hook(&input, &json, &config);
         }
@@ -355,7 +364,6 @@ fn alert_if_open(session_id: &str, delay: Duration) {
         return;
     }
     let Some(asker) = sessions::claim_alert(session_id, delay) else {
-        debug!("no alert: the prompt is closed, has had one, or is behind an older one");
         return;
     };
     // What Claude Code calls all of them, questions and plans too.
