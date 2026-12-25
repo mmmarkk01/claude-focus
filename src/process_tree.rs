@@ -1,7 +1,12 @@
+use crate::subprocess::output_within;
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs;
 use std::process::Command;
+use std::str::FromStr;
+use std::time::Duration;
 
 /// The GNOME extension refuses PIDs of anything else, so it carries the same
 /// list (`extension/windowMatch.js`); a test below keeps the two in step.
@@ -28,142 +33,205 @@ const KNOWN_TERMINALS: &[&str] = &[
 
 /// Whether a `/proc` comm name identifies a known terminal emulator.
 ///
-/// The `/proc/<pid>/status` `Name` field is truncated to 15 chars
-/// (`TASK_COMM_LEN`), so `gnome-terminal-server` (21 chars) arrives as
-/// `gnome-terminal-` (15). Match on exact equality, OR — when the name is
-/// exactly 15 chars (i.e. possibly truncated) — when a known terminal name
-/// starts with it.
+/// The kernel truncates the name to 15 chars (`TASK_COMM_LEN`), so
+/// `gnome-terminal-server` (21 chars) arrives as `gnome-terminal-` (15). Match
+/// on exact equality, OR — when the name is exactly 15 chars (i.e. possibly
+/// truncated) — when a known terminal name starts with it.
 fn is_known_terminal(name: &str) -> bool {
     KNOWN_TERMINALS
         .iter()
         .any(|t| name == *t || (name.len() == 15 && t.starts_with(name)))
 }
 
-/// Whether a `/proc` comm name identifies the tmux server/client process. The
-/// comm name is `"tmux: server"` / `"tmux: client"`, so the colon distinguishes
-/// it from unrelated names like `tmuxinator`.
-fn is_tmux(name: &str) -> bool {
-    name.starts_with("tmux:")
+/// Whether a `/proc` comm name is the tmux server's. No terminal is above that
+/// one, so tmux must say where its sessions show. Above a `tmux: client` is the
+/// terminal it runs in.
+fn is_tmux_server(name: &str) -> bool {
+    name == "tmux: server"
 }
 
-/// The terminal that `pid` runs in: walk the process tree from there upward.
-/// Tmux-aware: if we encounter a tmux server, we find the client PID and continue from there.
+/// The terminal that `pid` runs in: its nearest ancestor that is one. Inside
+/// tmux, that of a client which shows the session.
 pub fn terminal_pid_from(pid: u32) -> Option<u32> {
     walk_tree(pid, &mut HashSet::new())
 }
 
-fn walk_tree(start_pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
-    let mut pid = start_pid;
-
-    loop {
-        if !visited.insert(pid) {
-            // Already visited this PID — cycle detected
-            return None;
-        }
-
-        let name = read_proc_name(pid)?;
-
-        // Check if this is a known terminal (truncation-aware — see is_known_terminal).
-        if is_known_terminal(&name) {
+/// `visited` keeps tmux clients that run inside each other's sessions from
+/// leading back to where we came from.
+fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
+    let mut child = None;
+    while !visited.contains(&pid) {
+        let stat = Stat::read(pid)?;
+        let name = stat.name()?;
+        if is_known_terminal(name) {
             return Some(pid);
         }
-
-        // Tmux-aware: if we hit the tmux server, find the client PID
-        if is_tmux(&name) {
-            if let Some(client_pid) = find_tmux_client_pid() {
-                if let Some(result) = walk_tree(client_pid, visited) {
-                    return Some(result);
-                }
-            }
-            // If tmux path didn't find a terminal, continue up from the server's parent
+        if is_tmux_server(name) {
+            let Some(clients) = tmux_client_pids(pid, child?) else {
+                visited.insert(pid); // it may hang, so it isn't asked again
+                return None;
+            };
+            // Not every client has a terminal here: think of one over ssh.
+            return clients
+                .into_iter()
+                .find_map(|client| walk_tree(client, visited));
         }
-
-        // Move to parent
-        let ppid = read_ppid(pid)?;
-        if ppid == 0 || ppid == pid {
-            return None;
-        }
-        pid = ppid;
-    }
-}
-
-fn read_proc_name(pid: u32) -> Option<String> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(name) = line.strip_prefix("Name:\t") {
-            return Some(name.trim().to_string());
-        }
+        visited.insert(pid);
+        child = Some(pid);
+        pid = stat.parent()?;
     }
     None
 }
 
-fn read_ppid(pid: u32) -> Option<u32> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    for line in status.lines() {
-        if let Some(ppid_str) = line.strip_prefix("PPid:\t") {
-            return ppid_str.trim().parse().ok();
-        }
+/// The one line of `/proc/<pid>/stat`, which has all we want to know about a
+/// process. proc(5) numbers its fields.
+struct Stat(String);
+
+impl Stat {
+    /// `None` once the process is gone.
+    fn read(pid: u32) -> Option<Self> {
+        // The kernel can cut a name in the middle of a character.
+        let line = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        Some(Self(String::from_utf8_lossy(&line).into_owned()))
     }
-    None
+
+    /// Field 2, without the parentheses around it. The name can hold spaces and
+    /// parentheses itself, but no later field does.
+    fn name(&self) -> Option<&str> {
+        let (before, _) = self.0.rsplit_once(')')?;
+        Some(before.split_once('(')?.1)
+    }
+
+    /// A field after the name, so from 3 on.
+    fn field<T: FromStr>(&self, number: usize) -> Option<T> {
+        let (_, after_name) = self.0.rsplit_once(')')?;
+        let index = number.checked_sub(3)?;
+        after_name.split_whitespace().nth(index)?.parse().ok()
+    }
+
+    fn parent(&self) -> Option<u32> {
+        self.field(4)
+    }
+
+    fn threads(&self) -> Option<usize> {
+        self.field(20)
+    }
+
+    /// When it started, in clock ticks since boot.
+    fn start(&self) -> Option<u64> {
+        self.field(22)
+    }
 }
 
-fn find_tmux_client_pid() -> Option<u32> {
-    // Try session-aware lookup first via $TMUX_PANE
-    if let Ok(pane) = std::env::var("TMUX_PANE") {
-        if let Some(pid) = find_tmux_client_for_pane(&pane) {
-            return Some(pid);
-        }
-    }
+/// How long the hook waits for one tmux command. An answer takes milliseconds,
+/// so a server that needs longer hangs, and mustn't hold up Claude Code.
+const HOOK_LIMIT: Duration = Duration::from_secs(1);
 
-    // Fallback: first client from any session
-    let output = Command::new("tmux")
-        .args(["list-clients", "-F", "#{client_pid}"])
-        .output()
-        .ok()?;
+/// The same when the user goes to a session. Changing what tmux shows runs the
+/// user's own tmux hooks first, which can take a while.
+const SHOW_LIMIT: Duration = Duration::from_secs(10);
 
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.lines().next()?.trim().parse().ok()
+/// What `tmux <args>` prints.
+fn tmux(args: &[&str], limit: Duration) -> Result<String> {
+    let mut cmd = Command::new("tmux");
+    // With an empty target, tmux would take the pane from here.
+    cmd.args(args).env_remove("TMUX_PANE");
+    let out = output_within(&mut cmd, limit).context("can't run tmux")?;
+    ensure!(
+        out.status.success(),
+        "tmux: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn find_tmux_client_for_pane(pane: &str) -> Option<u32> {
-    // Get the session ID for this pane
-    let session_output = Command::new("tmux")
-        .args(["display-message", "-p", "-t", pane, "#{session_id}"])
-        .output()
-        .ok()?;
+/// What `pick_clients` reads.
+const CLIENT_FORMAT: &str = "#{session_id} #{client_activity} #{client_pid} #{client_name}";
 
-    if !session_output.status.success() {
-        return None;
+/// The PIDs of the clients of the tmux server `server` to look for the terminal
+/// of `child` from, best one first. The server started `child`. `None` when it
+/// doesn't answer.
+fn tmux_client_pids(server: u32, child: u32) -> Option<Vec<u32>> {
+    // An empty target is the session used last.
+    let target = tmux_target(server, child).unwrap_or_default();
+    // One call asks for all of it, so a tmux that hangs costs the time limit once.
+    let session = [
+        "display-message",
+        "-p",
+        "-t",
+        &target,
+        "#{pid} #{session_id}",
+    ];
+    let clients = ["list-clients", "-F", CLIENT_FORMAT];
+    let mut args = [&session[..], &[";"], &clients].concat();
+    // Without it, tmux picks a server by itself: ours, or else the default one.
+    let socket = listening_socket(server);
+    if let Some(socket) = &socket {
+        args.splice(..0, ["-S", socket]);
     }
-
-    let session_id = String::from_utf8_lossy(&session_output.stdout)
-        .trim()
-        .to_string();
-
-    if session_id.is_empty() {
-        return None;
+    let answer = tmux(&args, HOOK_LIMIT).ok()?;
+    let (first, clients) = answer.split_once('\n').unwrap_or((&answer, ""));
+    // There is no session when the pane is gone.
+    let (pid, session) = first.split_once(' ').unwrap_or((first, ""));
+    if pid.parse() != Ok(server) {
+        return None; // another server's panes and sessions
     }
+    let clients = pick_clients(clients, session);
+    Some(clients.iter().map(|client| client.pid).collect())
+}
 
-    // List clients attached to this specific session
-    let client_output = Command::new("tmux")
-        .args(["list-clients", "-t", &session_id, "-F", "#{client_pid}"])
-        .output()
-        .ok()?;
+/// Where the tmux server `server` started `child`: its pane or session.
+fn tmux_target(server: u32, child: u32) -> Option<String> {
+    let environ = fs::read(format!("/proc/{child}/environ")).unwrap_or_default();
+    let environ = String::from_utf8_lossy(&environ);
+    let theirs = |name: &str| {
+        let mut variables = environ.split('\0').filter_map(|v| v.split_once('='));
+        Some(variables.find(|(n, _)| *n == name)?.1.to_string())
+    };
+    let ours = |name: &str| std::env::var(name).ok();
+    // Some programs overwrite their environment to change their title. Ours will
+    // do as well, unless it is about another server: tmux may run inside tmux.
+    target_in(theirs).or_else(|| {
+        let tmux = ours("TMUX")?;
+        let is_same = tmux.rsplit(',').nth(1)?.parse() == Ok(server);
+        is_same.then(|| target_in(ours))?
+    })
+}
 
-    if !client_output.status.success() {
-        return None;
-    }
+/// The pane in $TMUX_PANE. A popup has none: then the session, the last part of
+/// $TMUX ("<socket>,<server pid>,<session>").
+fn target_in(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    variable("TMUX_PANE")
+        .filter(|pane| !pane.is_empty())
+        .or_else(|| Some(format!("${}", variable("TMUX")?.rsplit_once(',')?.1)))
+}
 
-    let stdout = String::from_utf8_lossy(&client_output.stdout);
-    stdout.lines().next()?.trim().parse().ok()
+/// The path of the Unix socket that `pid` listens on.
+fn listening_socket(pid: u32) -> Option<String> {
+    let files = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let open: Vec<_> = files
+        .filter_map(|f| fs::read_link(f.ok()?.path()).ok())
+        .collect();
+    let sockets = fs::read(format!("/proc/{pid}/net/unix")).ok()?;
+    let sockets = String::from_utf8_lossy(&sockets); // every program's
+    let path = sockets.lines().find_map(|line| {
+        // "<address>: <references> <protocol> <flags> <type> <state> <inode> <path>"
+        let (fields, path) = line.split_once(" /")?;
+        let fields: Vec<_> = fields.split_whitespace().collect();
+        let [_, _, _, "00010000", _, _, inode] = fields[..] else {
+            return None; // it doesn't listen
+        };
+        let link = format!("socket:[{inode}]");
+        open.iter()
+            .any(|l| l.as_os_str() == link.as_str())
+            .then(|| format!("/{path}"))
+    })?;
+    // A path that isn't UTF-8 can't be passed on.
+    (!path.contains(char::REPLACEMENT_CHARACTER)).then_some(path)
 }
 
 /// A pane of a tmux server, as Claude Code's own environment names it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmuxPane {
     socket: String,
     pane: String,
@@ -180,82 +248,77 @@ impl TmuxPane {
         })
     }
 
-    fn tmux(&self, args: &[&str]) -> Result<String, String> {
-        let out = Command::new("tmux")
-            .args(["-S", &self.socket])
-            .args(args)
-            .output()
-            .map_err(|e| format!("can't run tmux: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "tmux: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    /// `tmux` on this pane's server.
+    fn tmux(&self, args: &[&str]) -> Result<String> {
+        tmux(&[&["-S", &self.socket], args].concat(), SHOW_LIMIT)
     }
 
-    /// Make a client show this pane; returns that client's PID. Prefers a
-    /// client that is already on the pane's session, then the one used last.
-    pub fn show(&self) -> Result<u32, String> {
+    /// Make a client show this pane; returns the terminal which that runs in. It
+    /// is the first of `pick_clients` that has one here: another may be over ssh.
+    pub fn show(&self) -> Result<Option<u32>> {
         let session = self.tmux(&["display-message", "-p", "-t", &self.pane, "#{session_id}"])?;
-        let clients = self.tmux(&[
-            "list-clients",
-            "-F",
-            "#{session_id} #{client_activity} #{client_pid} #{client_name}",
-        ])?;
-        let client = pick_client(&clients, &session)
-            .ok_or("that session's tmux isn't attached to any terminal")?;
+        let clients = self.tmux(&["list-clients", "-F", CLIENT_FORMAT])?;
+        let clients = pick_clients(&clients, &session);
+        let first = clients
+            .first()
+            .context("that session's tmux isn't attached to any terminal")?;
+        let mut visited = HashSet::new();
+        let (client, terminal) = clients
+            .iter()
+            .find_map(|client| Some((client, Some(walk_tree(client.pid, &mut visited)?))))
+            .unwrap_or((first, None));
         if !client.on_session {
             self.tmux(&["switch-client", "-c", client.name, "-t", &session])?;
         }
         self.tmux(&["select-window", "-t", &self.pane])?;
         self.tmux(&["select-pane", "-t", &self.pane])?;
-        Ok(client.pid)
+        Ok(terminal)
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 struct TmuxClient<'a> {
+    on_session: bool,
+    /// When it was last used, in Unix seconds.
+    activity: u64,
     pid: u32,
     name: &'a str,
-    on_session: bool,
 }
 
-/// Pick from `list-clients` lines of "<session> <activity> <pid> <name>".
-fn pick_client<'a>(lines: &'a str, session: &str) -> Option<TmuxClient<'a>> {
-    lines
+/// The clients in `lines`, which has one of them per line in `CLIENT_FORMAT`:
+/// those that show `session`, or all if none does. The one used last is first.
+fn pick_clients<'a>(lines: &'a str, session: &str) -> Vec<TmuxClient<'a>> {
+    let mut clients: Vec<_> = lines
         .lines()
         .filter_map(|line| {
             let mut parts = line.splitn(4, ' ');
-            let on_session = parts.next()? == session;
-            let activity: u64 = parts.next()?.parse().ok()?;
-            let pid = parts.next()?.parse().ok()?;
-            let name = parts.next()?;
-            Some((
-                (on_session, activity),
-                TmuxClient {
-                    pid,
-                    name,
-                    on_session,
-                },
-            ))
+            Some(TmuxClient {
+                on_session: parts.next()? == session,
+                activity: parts.next()?.parse().ok()?,
+                pid: parts.next()?.parse().ok()?,
+                name: parts.next()?,
+            })
         })
-        .max_by_key(|(rank, _)| *rank)
-        .map(|(_, client)| client)
+        .collect();
+    if clients.iter().any(|c| c.on_session) {
+        // A window with another session in it isn't the one to raise.
+        clients.retain(|c| c.on_session);
+    }
+    clients.sort_by_key(|c| Reverse(c.activity));
+    clients
 }
 
 /// The Claude process that runs this hook: the nearest ancestor that isn't a
 /// shell, since hook commands are run through one.
 pub fn claude_pid() -> Option<u32> {
     let mut pid = std::os::unix::process::parent_id();
-    while matches!(
-        read_proc_name(pid)?.as_str(),
-        "sh" | "bash" | "dash" | "zsh" | "fish"
-    ) {
-        pid = read_ppid(pid)?;
+    loop {
+        let stat = Stat::read(pid)?;
+        if !matches!(stat.name()?, "sh" | "bash" | "dash" | "zsh" | "fish") {
+            return (pid > 1).then_some(pid);
+        }
+        pid = stat.parent()?;
     }
-    (pid > 1).then_some(pid)
 }
 
 /// Clock ticks per second in /proc; Linux reports 100 on every architecture.
@@ -263,18 +326,7 @@ const TICKS: f64 = 100.0;
 
 /// When `pid` started, in clock ticks since boot. `None` once it's gone.
 pub fn start_ticks(pid: u32) -> Option<u64> {
-    stat_start(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-/// Field 22 of /proc/<pid>/stat. The name in field 2 can hold spaces and
-/// parentheses, so count from the last ')'.
-fn stat_start(stat: &str) -> Option<u64> {
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
+    Stat::read(pid)?.start()
 }
 
 /// When `pid` started, in seconds since boot.
@@ -319,7 +371,7 @@ fn threads(pid: u32) -> HashSet<u32> {
             .collect();
         // In this order: a listed thread that's still alive now was also alive
         // when the kernel counted, so equal numbers mean the same threads.
-        let count = thread_count(pid);
+        let count = Stat::read(pid).and_then(|s| s.threads()).unwrap_or(0);
         let alive = listed
             .iter()
             .filter(|t| fs::exists(format!("/proc/{pid}/task/{t}")).unwrap_or(false))
@@ -330,21 +382,6 @@ fn threads(pid: u32) -> HashSet<u32> {
         }
     }
     found
-}
-
-/// Field 20 of /proc/<pid>/stat; 0 once it's gone.
-fn thread_count(pid: u32) -> usize {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            s.rsplit_once(')')?
-                .1
-                .split_whitespace()
-                .nth(17)?
-                .parse()
-                .ok()
-        })
-        .unwrap_or(0)
 }
 
 /// The arguments `pid` was started with, joined by spaces.
@@ -369,10 +406,8 @@ pub fn tmux_pane_is_showing() -> bool {
         return false;
     };
     // In a client's context, `pane_id` is the active pane of its current window.
-    Command::new("tmux")
-        .args(["list-clients", "-F", "#{pane_id}"])
-        .output()
-        .is_ok_and(|o| o.status.success() && lists_pane(&String::from_utf8_lossy(&o.stdout), &pane))
+    tmux(&["list-clients", "-F", "#{pane_id}"], HOOK_LIMIT)
+        .is_ok_and(|shown| lists_pane(&shown, &pane))
 }
 
 /// Whether `pane` (e.g. `%3`) is one of the lines of `shown`.
@@ -383,22 +418,94 @@ fn lists_pane(shown: &str, pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
-    fn pick_client_prefers_the_panes_session_then_the_last_used() {
-        let clients = "$0 50 11 /dev/pts/1\n$1 10 12 /dev/pts/2\n$1 20 13 /dev/pts/3";
-        let pid = |session| pick_client(clients, session).map(|c| (c.pid, c.on_session));
-        assert_eq!(pid("$1"), Some((13, true)));
-        assert_eq!(pid("$0"), Some((11, true)));
-        assert_eq!(pid("$9"), Some((11, false)));
-        assert_eq!(pick_client("", "$1"), None);
+    fn a_tmux_target_is_a_pane_or_else_a_session() {
+        let target = |tmux: Option<&str>, pane: Option<&str>| {
+            target_in(|name| if name == "TMUX" { tmux } else { pane }.map(str::to_string))
+        };
+        let tmux = Some("/tmp/a,b/default,42,7");
+        assert_eq!(target(tmux, Some("%3")).as_deref(), Some("%3"));
+        assert_eq!(target(None, Some("%3")).as_deref(), Some("%3"));
+        assert_eq!(target(tmux, None).as_deref(), Some("$7"));
+        assert_eq!(target(tmux, Some("")).as_deref(), Some("$7"));
+        assert_eq!(target(Some(""), None), None);
+        assert_eq!(target(None, None), None);
     }
 
     #[test]
-    fn stat_start_survives_odd_process_names() {
-        let rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 20";
-        assert_eq!(stat_start(&format!("42 (a) b (c)) {rest}")), Some(777));
-        assert_eq!(stat_start("garbage"), None);
+    fn a_tmux_target_comes_from_the_process_itself() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .envs([("TMUX", "/tmp/inner,1,2"), ("TMUX_PANE", "%inner")])
+            .spawn()
+            .unwrap();
+        // The child is still our own image until it has exec'd.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut target = None;
+        while target.as_deref() != Some("%inner") && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            target = tmux_target(1, child.id());
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(target.as_deref(), Some("%inner"));
+    }
+
+    #[test]
+    fn finds_the_socket_a_process_listens_on() {
+        let dir = std::env::temp_dir().join(format!("cf socket {}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a, b");
+        let odd = dir.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        let found = [&path, &odd].map(|path| {
+            let _listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+            listening_socket(std::process::id())
+        });
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, [path.to_str().map(str::to_string), None]);
+        assert_eq!(listening_socket(std::process::id()), None);
+    }
+
+    #[test]
+    fn picks_the_clients_on_the_panes_session_or_else_all() {
+        let clients = "$0 50 11 /dev/pts/1\n$1 10 12 /dev/pts/2\n$1 20 13 a name\nodd";
+        let pids = |session| -> Vec<(u32, bool)> {
+            let picked = pick_clients(clients, session);
+            picked.iter().map(|c| (c.pid, c.on_session)).collect()
+        };
+        assert_eq!(pids("$1"), [(13, true), (12, true)]);
+        assert_eq!(pids("$0"), [(11, true)]);
+        assert_eq!(pids(""), [(11, false), (13, false), (12, false)]);
+        assert_eq!(pick_clients(clients, "$1")[0].name, "a name");
+        assert_eq!(pick_clients("", "$1"), []);
+    }
+
+    #[test]
+    fn stat_survives_odd_process_names() {
+        // Every field holds its own number, as proc(5) counts them.
+        let rest = "S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24";
+        let stat = Stat(format!("42 (a) b (c)) {rest}\n"));
+        assert_eq!(stat.name(), Some("a) b (c)"));
+        assert_eq!(stat.parent(), Some(4));
+        assert_eq!(stat.threads(), Some(20));
+        assert_eq!(stat.start(), Some(22));
+        assert_eq!(stat.field::<u32>(2), None);
+
+        let garbage = Stat("garbage".into());
+        assert_eq!(garbage.name(), None);
+        assert_eq!(garbage.start(), None);
+    }
+
+    #[test]
+    fn stat_of_a_real_process() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let parent = Stat::read(child.id()).and_then(|s| s.parent());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(parent, Some(std::process::id()));
+        assert!(Stat::read(child.id()).is_none());
     }
 
     #[test]
@@ -471,10 +578,10 @@ mod tests {
 
     #[test]
     fn matches_15char_truncated_gnome_terminal_server() {
-        // /proc Name is truncated to 15 chars (TASK_COMM_LEN), so
+        // The name in /proc is truncated to 15 chars (TASK_COMM_LEN), so
         // "gnome-terminal-server" (21) becomes "gnome-terminal-" (15). The
         // truncation-aware match must still recognize it. This is the exact
-        // regression the 15-char clause fixes (process_tree.rs:49-51).
+        // regression the 15-char clause in is_known_terminal fixes.
         assert_eq!("gnome-terminal-".len(), 15);
         assert!(is_known_terminal("gnome-terminal-"));
     }
@@ -518,16 +625,10 @@ mod tests {
     }
 
     #[test]
-    fn detects_tmux_server_and_clients() {
-        assert!(is_tmux("tmux: server"));
-        assert!(is_tmux("tmux: client"));
-    }
-
-    #[test]
-    fn rejects_non_tmux_names() {
-        assert!(!is_tmux("tmux")); // bare name has no colon — not the server/client comm
-        assert!(!is_tmux("tmuxinator"));
-        assert!(!is_tmux("bash"));
-        assert!(!is_tmux(""));
+    fn only_the_tmux_server_is_one() {
+        assert!(is_tmux_server("tmux: server"));
+        for name in ["tmux: client", "tmux", "tmuxinator", "bash", ""] {
+            assert!(!is_tmux_server(name), "{name:?}");
+        }
     }
 }

@@ -226,3 +226,19 @@ fn unreachable_api_is_an_error_in_json_not_a_crash() {
     assert!(v["error"].is_string());
     assert_eq!(v["update_available"], false);
 }
+
+#[test]
+fn an_error_in_json_says_what_caused_it() {
+    let f = Fake::new("bad-answer", "v9.9.9", "9.9.9");
+    std::fs::write(f.root.join("api.json"), "<html>").unwrap();
+    for args in [
+        &["update", "--check", "--refresh", "--json"][..],
+        &["update", "--force", "--json"],
+    ] {
+        let v = f.json(args);
+        assert_eq!(
+            v["error"], "unexpected answer from GitHub: expected value at line 1 column 1",
+            "{args:?}"
+        );
+    }
+}

@@ -17,6 +17,7 @@
 //! - A subagent's request stays open while the main session goes on, so
 //!   requests are kept per agent.
 
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -24,7 +25,12 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::claude_settings::ClaudeSettings;
+use crate::config::Config;
+use crate::notification::NotificationType;
+use crate::output::outln;
 use crate::process_tree::{self, TmuxPane};
+use crate::text::{one_line, project_name};
 use crate::HookInput;
 
 /// Bumped when the shape of `list --json` changes incompatibly.
@@ -75,7 +81,8 @@ struct Request {
     input: u64,
     reason: Reason,
     detail: Option<String>,
-    /// For Bash: the command as `squash` leaves it, to find its process.
+    /// For Bash: the start of what `squash` makes of the command, to find its
+    /// process.
     command: Option<String>,
     /// When it was asked, in Unix seconds and in seconds since boot.
     since: u64,
@@ -192,16 +199,18 @@ fn apply(s: &mut Session, input: &HookInput, now: Now) {
             s.stopped_at = Some(now.unix());
             s.last_message = input.last_assistant_message.as_deref().and_then(summary);
         }
-        "Notification" => match input.notification_type.as_deref().unwrap_or("") {
-            "permission_prompt" => notify_requests(s, input, Reason::Permission, now),
-            "elicitation_dialog" | "elicitation_url_dialog" => {
+        "Notification" => match &input.notification_type {
+            Some(NotificationType::PermissionPrompt) => {
+                notify_requests(s, input, Reason::Permission, now);
+            }
+            Some(NotificationType::ElicitationDialog | NotificationType::ElicitationUrlDialog) => {
                 notify_requests(s, input, Reason::Question, now);
             }
-            "elicitation_complete" | "elicitation_response" => {
+            Some(NotificationType::ElicitationComplete | NotificationType::ElicitationResponse) => {
                 s.requests.retain(|r| r.tool.is_some());
             }
-            "idle_prompt" => s.idle = true,
-            _ => {}
+            Some(NotificationType::IdlePrompt) => s.idle = true,
+            Some(NotificationType::AuthSuccess | NotificationType::Other(_)) | None => {}
         },
         _ => {}
     }
@@ -246,8 +255,9 @@ fn new_request(input: &HookInput, now: Now) -> Request {
         },
         detail: describe(tool, args, input.cwd.as_deref()),
         command: (tool == "Bash")
-            .then(|| args["command"].as_str().map(squash))
+            .then(|| args["command"].as_str())
             .flatten()
+            .map(|c| squash(c).chars().take(SQUASHED_MAX).collect::<String>())
             .filter(|c| !c.is_empty()),
         since: now.unix(),
         uptime: now.uptime,
@@ -355,35 +365,18 @@ fn summary(text: &str) -> Option<String> {
         .and_then(|l| one_line(&l))
 }
 
-/// Collapse whitespace, drop control and text-direction characters (this ends
-/// up in a menu and a terminal), and cut to a length a menu row can use.
-fn one_line(text: &str) -> Option<String> {
-    const MAX: usize = 200;
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| w.chars().filter(|c| !hidden(*c)).collect::<String>())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let line = words.join(" ");
-    match line.char_indices().nth(MAX) {
-        Some((cut, _)) => Some(format!("{}…", line[..cut].trim_end())),
-        None => (!line.is_empty()).then_some(line),
-    }
-}
-
 /// A shell command without quotes, backslashes and whitespace, so it can be
 /// found in the command line Claude Code builds around it, quoted again.
 fn squash(command: &str) -> String {
     command
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\'))
-        .take(300)
         .collect()
 }
+
+/// How much of a squashed command to keep, in characters. Enough to recognise
+/// it by.
+const SQUASHED_MAX: usize = 300;
 
 /// Whether Claude has already started the command it asked about. Approving a
 /// prompt sends no event until the command ends, so without this a long build
@@ -394,34 +387,38 @@ fn is_running(s: &Session, r: &Request) -> bool {
     };
     process_tree::children(pid).into_iter().any(|child| {
         process_tree::started_at(child).is_some_and(|t| t >= r.uptime)
-            && process_tree::command_line(child).is_some_and(|c| squash_all(&c).contains(command))
+            && process_tree::command_line(child).is_some_and(|c| squash(&c).contains(command))
     })
 }
 
-/// `squash` without the length limit.
-fn squash_all(command: &str) -> String {
-    command
-        .chars()
-        .filter(|c| !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\'))
-        .collect()
+/// What a session is waiting for.
+#[derive(Debug, PartialEq, Eq)]
+struct Waiting<'a> {
+    reason: Reason,
+    detail: Option<&'a str>,
+    /// Unix seconds.
+    since: u64,
 }
 
-/// Why `s` is waiting, if it is: (reason, detail, since).
-fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<(Reason, Option<&str>, u64)> {
+/// What `s` is waiting for, if it is. `running` tells whether a request's
+/// command has started, which means it was approved.
+fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<Waiting<'_>> {
     let open = s
         .requests
         .iter()
         .filter(|r| r.notified && !running(r))
         .min_by_key(|r| r.since);
     if let Some(r) = open {
-        return Some((r.reason, r.detail.as_deref(), r.since));
+        return Some(Waiting {
+            reason: r.reason,
+            detail: r.detail.as_deref(),
+            since: r.since,
+        });
     }
-    s.idle.then(|| {
-        (
-            Reason::Finished,
-            s.last_message.as_deref(),
-            s.stopped_at.unwrap_or(0),
-        )
+    s.idle.then(|| Waiting {
+        reason: Reason::Finished,
+        detail: s.last_message.as_deref(),
+        since: s.stopped_at.unwrap_or(0),
     })
 }
 
@@ -431,8 +428,8 @@ fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<(Reason, O
 /// the variable is missing. `None` without a private runtime directory; we
 /// don't fall back to a shared one like /tmp.
 fn base_dir() -> Option<PathBuf> {
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        Some(d) => PathBuf::from(d),
+    let dir = match crate::dirs::from_env("XDG_RUNTIME_DIR") {
+        Some(dir) => dir,
         None => {
             let uid = fs::metadata("/proc/self").ok()?.uid();
             PathBuf::from(format!("/run/user/{uid}"))
@@ -557,7 +554,7 @@ pub fn record(input: &HookInput, on: bool) -> bool {
     s.tmux = TmuxPane::from_env();
     s.precise = crate::focus::precise_matching_on();
     let already_alerted = event == "Notification"
-        && input.notification_type.as_deref() == Some("permission_prompt")
+        && input.notification_type == Some(NotificationType::PermissionPrompt)
         && {
             let as_is = s.clone();
             take_alerted(&mut s, |r| is_running(&as_is, r))
@@ -638,7 +635,7 @@ fn load_all() -> Vec<Session> {
 
 // ---- `list` and `focus` -----------------------------------------------------
 
-#[derive(Debug, PartialEq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 struct Row {
     id: String,
     project: String,
@@ -654,19 +651,18 @@ fn rows(sessions: &[Session], details: bool) -> Vec<Row> {
     let mut rows: Vec<Row> = sessions
         .iter()
         .filter_map(|s| {
-            let (reason, detail, since) = waiting(s, |r| is_running(s, r))?;
+            let w = waiting(s, |r| is_running(s, r))?;
             Some(Row {
                 id: s.id.clone(),
                 project: s
                     .cwd
                     .as_deref()
-                    .and_then(crate::notify::project_basename)
-                    .and_then(|p| one_line(&p))
+                    .and_then(project_name)
                     .unwrap_or_else(|| "Claude Code".into()),
-                reason,
-                label: reason.label(),
-                detail: detail.filter(|_| details).map(String::from),
-                since,
+                reason: w.reason,
+                label: w.reason.label(),
+                detail: w.detail.filter(|_| details).map(String::from),
+                since: w.since,
             })
         })
         .collect();
@@ -680,11 +676,12 @@ fn rows(sessions: &[Session], details: bool) -> Vec<Row> {
     rows
 }
 
-pub fn list(json: bool) -> Result<(), String> {
-    let config = crate::config::load_config();
+pub fn list(json: bool) {
+    let config = Config::load();
     let sessions = load_all();
     let rows = rows(&sessions, config.waiting_details);
-    let hooks_ok = crate::doctor::tracking_hooks_registered();
+    let hooks_ok = ClaudeSettings::load()
+        .is_ok_and(|s| s.is_some_and(|s| s.missing_tracking_hooks().is_empty()));
     if json {
         // The extension watches this directory, so it has to exist.
         let dir = base_dir().map(|b| sessions_dir(&b));
@@ -702,28 +699,27 @@ pub fn list(json: bool) -> Result<(), String> {
             "sessions": rows,
             "prompts": prompts,
         });
-        println!("{v}");
-        return Ok(());
+        outln!("{v}");
+        return;
     }
     if rows.is_empty() {
-        println!("Nothing is waiting for you.");
+        outln!("Nothing is waiting for you.");
     }
     let now = Now::read().unix();
     for r in &rows {
         let id: String = r.id.chars().take(8).collect();
         let waited = ago(now.saturating_sub(r.since));
-        println!("{id}  {}  {} ({waited})", r.project, r.label);
+        outln!("{id}  {}  {} ({waited})", r.project, r.label);
         if let Some(d) = &r.detail {
-            println!("          {d}");
+            outln!("          {d}");
         }
     }
     if !hooks_ok {
-        println!("note: some hooks aren't set up, so sessions may be missing (see `claude-focus doctor`)");
+        outln!("note: some hooks aren't set up, so sessions may be missing (see `claude-focus doctor`)");
     }
     if !config.enabled || !config.waiting_list {
-        println!("note: sessions aren't tracked while claude-focus or waiting_list is off");
+        outln!("note: sessions aren't tracked while claude-focus or waiting_list is off");
     }
-    Ok(())
 }
 
 fn ago(secs: u64) -> String {
@@ -735,7 +731,7 @@ fn ago(secs: u64) -> String {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FocusCmd {
     session: String,
     /// Print what to raise instead of raising it. The extension uses this: it
@@ -743,16 +739,17 @@ pub struct FocusCmd {
     target_only: bool,
 }
 
-pub fn parse_focus(args: &[String]) -> Result<FocusCmd, String> {
+pub fn parse_focus(args: &[String]) -> Result<FocusCmd> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let (session, target_only) = match words.as_slice() {
         [s] => (*s, false),
         [s, "--target"] => (*s, true),
         _ => ("", false),
     };
-    if session.is_empty() || session.starts_with('-') {
-        return Err("usage: claude-focus focus <session>  (ids: `claude-focus list`)".into());
-    }
+    ensure!(
+        !session.is_empty() && !session.starts_with('-'),
+        "usage: claude-focus focus <session>  (ids: `claude-focus list`)"
+    );
     Ok(FocusCmd {
         session: session.into(),
         target_only,
@@ -760,18 +757,18 @@ pub fn parse_focus(args: &[String]) -> Result<FocusCmd, String> {
 }
 
 /// Go to a session: show its tmux pane, then raise its terminal window.
-pub fn focus(cmd: FocusCmd) -> Result<(), String> {
+pub fn focus(cmd: &FocusCmd) -> Result<()> {
     use crate::focus::{detect_focuser, session_marker, FocusOutcome, FocusTarget};
     let sessions = load_all();
     let s = find(&sessions, &cmd.session)?;
-    let start = match &s.tmux {
-        Some(pane) => Some(pane.show()?),
-        None => s.pid,
+    let pid = match &s.tmux {
+        Some(pane) => pane.show()?,
+        None => s.pid.and_then(process_tree::terminal_pid_from),
     };
     let target = FocusTarget {
-        pid: start.and_then(process_tree::terminal_pid_from),
+        pid,
         session_marker: s.precise.then(|| session_marker(&s.id)).flatten(),
-        duration_ms: crate::config::load_config().notification_timeout_ms,
+        duration_ms: Config::load().notification_timeout_ms,
     };
     if cmd.target_only {
         let v = serde_json::json!({
@@ -779,28 +776,28 @@ pub fn focus(cmd: FocusCmd) -> Result<(), String> {
             "marker": target.session_marker.unwrap_or_default(),
             "duration_ms": target.duration_ms,
         });
-        println!("{v}");
+        outln!("{v}");
         return Ok(());
     }
     match detect_focuser().focus(&target) {
         FocusOutcome::Raised | FocusOutcome::AlreadyFocused => Ok(()),
-        FocusOutcome::NotFound => Err("couldn't find that session's terminal window".into()),
+        FocusOutcome::NotFound => bail!("couldn't find that session's terminal window"),
         FocusOutcome::Unavailable => {
-            Err("the GNOME extension didn't answer (see `claude-focus doctor`)".into())
+            bail!("the GNOME extension didn't answer (see `claude-focus doctor`)")
         }
     }
 }
 
 /// The session whose id is or starts with `id`.
-fn find<'a>(sessions: &'a [Session], id: &str) -> Result<&'a Session, String> {
+fn find<'a>(sessions: &'a [Session], id: &str) -> Result<&'a Session> {
     if let Some(s) = sessions.iter().find(|s| s.id == id) {
         return Ok(s);
     }
     let mut matches = sessions.iter().filter(|s| s.id.starts_with(id));
     match (matches.next(), matches.next()) {
         (Some(s), None) => Ok(s),
-        (None, _) => Err(format!("no session {id:?} (see `claude-focus list`)")),
-        _ => Err(format!("more than one session starts with {id:?}")),
+        (None, _) => bail!("no session {id:?} (see `claude-focus list`)"),
+        _ => bail!("more than one session starts with {id:?}"),
     }
 }
 
@@ -826,7 +823,7 @@ mod tests {
     }
 
     fn shown(s: &Session) -> Option<(Reason, Option<&str>)> {
-        waiting(s, |_| false).map(|(reason, detail, _)| (reason, detail))
+        waiting(s, |_| false).map(|w| (w.reason, w.detail))
     }
 
     fn prompt(text: &str) -> Value {
@@ -997,7 +994,7 @@ mod tests {
         events.push(notification("idle_prompt"));
         let s = replay(&events);
         assert_eq!(shown(&s), Some((Reason::Finished, Some("Done"))));
-        assert_eq!(waiting(&s, |_| false).unwrap().2, 101); // since Stop
+        assert_eq!(waiting(&s, |_| false).unwrap().since, 101); // since Stop
         events.push(prompt("more"));
         assert_eq!(shown(&replay(&events)), None);
     }
@@ -1029,7 +1026,7 @@ mod tests {
     fn squash_sees_through_requoting() {
         let command = "echo 'it'\\''s' \"fine\" &&\n sleep 1";
         let wrapped = format!("bash -c eval '{}'", command.replace('\'', r"'\''"));
-        assert!(squash_all(&wrapped).contains(&squash(command)));
+        assert!(squash(&wrapped).contains(&squash(command)));
     }
 
     #[test]
@@ -1117,7 +1114,7 @@ mod tests {
 
     #[test]
     fn parse_focus_wants_one_session() {
-        let p = |a: &[&str]| parse_focus(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let p = |a: &[&str]| parse_focus(&a.iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(
             p(&["abc", "--target"]).unwrap(),
             FocusCmd {

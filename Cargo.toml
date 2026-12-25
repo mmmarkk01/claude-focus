@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
+anyhow = "1"
+semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -13,3 +15,15 @@ toml_edit = "0.22"
 [profile.release]
 # Smaller release binaries; nothing here needs debug symbols in production.
 strip = true
+
+[lints.clippy]
+# These panic when the reader is gone; use `outln!` and `errln!` (src/output.rs).
+print_stdout = "warn"
+print_stderr = "warn"
+# Stricter than clippy's defaults. CI turns every warning into an error.
+map_unwrap_or = "warn"
+match_same_arms = "warn"
+or_fun_call = "warn"
+redundant_closure_for_method_calls = "warn"
+unnecessary_wraps = "warn"
+unnested_or_patterns = "warn"
