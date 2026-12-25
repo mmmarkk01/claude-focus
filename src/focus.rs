@@ -9,7 +9,7 @@ use std::path::Path;
 
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
-/// is what the SessionStart hook puts in the title. The extension also uses it to
+/// is what the hooks put in the title (see `title.rs`). The extension also uses it to
 /// look up the window that the session was last typed in.
 #[derive(Debug)]
 pub struct FocusTarget {
@@ -54,14 +54,6 @@ pub fn session_marker(session_id: &str) -> Option<String> {
         .take(8)
         .collect();
     (!short.is_empty()).then(|| format!("[cf:{short}]"))
-}
-
-/// Whether precise matching is on for the session that runs this hook: whether
-/// `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1` reaches it (Claude Code passes the
-/// `env` from settings.json to hooks). Without that, Claude's own title replaces
-/// the SessionStart tag, so no title can say which session a window shows.
-pub fn precise_matching_on() -> bool {
-    std::env::var("CLAUDE_CODE_DISABLE_TERMINAL_TITLE").is_ok_and(|v| v.trim() == "1")
 }
 
 /// The desktop's name from `XDG_CURRENT_DESKTOP`, e.g. `ubuntu:GNOME`.

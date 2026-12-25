@@ -302,10 +302,8 @@ fn take_alerted(s: &mut Session, running: impl Fn(&Request) -> bool) -> bool {
 fn hash_input(input: &HookInput) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    // Sorted, so that equal inputs print equally.
-    let mut tool_input = input.tool_input.clone().unwrap_or_default();
-    tool_input.sort_all_objects();
-    tool_input.to_string().hash(&mut h);
+    // serde_json keeps object keys sorted, so equal inputs print equally.
+    input.tool_input.as_ref().map(Value::to_string).hash(&mut h);
     h.finish()
 }
 
@@ -863,22 +861,6 @@ mod tests {
             done.push(bash(end, "ls"));
             assert_eq!(shown(&replay(&done)), None, "{end}");
         }
-    }
-
-    #[test]
-    fn a_request_is_closed_by_the_same_input_in_another_order() {
-        let mut done = bash("PostToolUse", "ls");
-        done["tool_input"] = serde_json::json!({"description": "x", "command": "ls"});
-        // The input only matters when two requests are for the same tool.
-        let s = replay(&[
-            prompt("go"),
-            bash("PermissionRequest", "pwd"),
-            bash("PermissionRequest", "ls"),
-            done,
-            notification("permission_prompt"),
-        ]);
-        assert_eq!(s.requests.len(), 1);
-        assert_eq!(shown(&s), Some((Reason::Permission, Some("pwd"))));
     }
 
     /// `claim` at `at` seconds, with a delay of one second.

@@ -69,7 +69,6 @@ function serialWrite(args) {
 export const setValue = (key, value) => serialWrite(['config', 'set', key, String(value)]);
 export const unsetValue = key => serialWrite(['config', 'unset', key]);
 export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
-export const setPrecise = on => serialWrite(['precise', on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
 // {current, latest, update_available, channel, release_url, error} or

@@ -1,6 +1,6 @@
 //! Running helper programs without letting them hold up the hook.
 
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -9,12 +9,21 @@ use std::time::{Duration, Instant};
 /// Start `cmd` and leave it to run on its own: apart from our terminal's
 /// signals, without input, and with nobody to read its output.
 pub(crate) fn start_detached(cmd: &mut Command) -> Result<()> {
+    spawn_detached(cmd.stdin(Stdio::null())).map(drop)
+}
+
+/// `start_detached` for a program that first reads all of `input`.
+pub(crate) fn start_detached_with_input(cmd: &mut Command, input: &str) -> Result<()> {
+    let mut child = spawn_detached(cmd.stdin(Stdio::piped()))?;
+    let mut stdin = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
+    stdin.write_all(input.as_bytes())
+}
+
+fn spawn_detached(cmd: &mut Command) -> Result<Child> {
     cmd.process_group(0)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(drop)
 }
 
 /// Run `cmd` to its end and return what it printed. After `limit` it is killed,

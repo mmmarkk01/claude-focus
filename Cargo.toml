@@ -10,8 +10,7 @@ rust-version = "1.89"
 anyhow = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-# Keep the order of Claude Code's settings when we change one.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = "1"
 toml = "0.8"
 toml_edit = "0.22"
 zbus = { version = "6.8", default-features = false, features = ["default-rt"] }

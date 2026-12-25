@@ -234,7 +234,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
         Check::fail_unless(
             settings.has_hook("SessionStart"),
             "SessionStart hook registered (title tagging)",
-            "re-run scripts/install.sh to enable precise window matching",
+            "re-run scripts/install.sh",
         ),
     ];
     if config.waiting_list {
@@ -248,11 +248,6 @@ fn check_hooks(config: &Config) -> Vec<Check> {
             ),
         ));
     }
-    checks.push(Check::warn_unless(
-        settings.disables_terminal_title(),
-        "skips alerts while you're looking at Claude",
-        "optional: turn on with `claude-focus precise on` (the terminal's title bar then shows the project instead of the task)",
-    ));
     checks
 }
 

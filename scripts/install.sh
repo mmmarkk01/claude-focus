@@ -145,39 +145,17 @@ tracking_supported() {
     fi
 }
 
-# With `hooks-only`, don't ask about precise matching: just add what's missing.
 do_hook() {
     echo "==> Merging hooks into Claude Code settings..."
     mkdir -p "$(dirname "$SETTINGS_FILE")"
 
-    # Opt-in: precise multi-window matching needs Claude's dynamic title OFF so
-    # our session-id title tag persists. Prompt only on a real terminal;
-    # non-interactive installs never change the user's Claude behavior.
-    local disable_title=0 ans=""
-    if [ "${1:-}" = hooks-only ]; then
-        :
-    elif [ -t 0 ]; then
-        echo ""
-        echo "    claude-focus can skip the banner and sound when Claude's window is already"
-        echo "    in front. Downside: your terminal's title bar shows"
-        echo "    'claude · myproject [cf:1a2b3c4d]' instead of the task, like 'Fix login bug'."
-        echo "    You can change this later in the settings window."
-        # `|| true`: EOF (Ctrl+D) makes read exit non-zero, which under
-        # `set -e` would abort the install half-done — treat it as "default N".
-        read -r -p "    Skip alerts while you're looking at Claude? [y/N] " ans || true
-        case "$ans" in [Yy]*) disable_title=1 ;; esac
-    else
-        echo "    (non-interactive: leaving Claude's title untouched; precise window matching stays off)"
-    fi
-
     local tracking=0
     if tracking_supported; then tracking=1; fi
 
-    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" DISABLE_TITLE="$disable_title" TRACKING="$tracking" python3 - <<'PY'
+    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" TRACKING="$tracking" python3 - <<'PY'
 import json, os, stat, tempfile
 settings_file = os.environ['SETTINGS_FILE']
 hook_command = os.path.join(os.environ['BIN_DIR'], 'claude-focus')
-disable_title = os.environ.get('DISABLE_TITLE') == '1'
 
 settings = {}
 if os.path.exists(settings_file):
@@ -236,17 +214,6 @@ if os.environ['TRACKING'] == '1':
                   'PostToolUseFailure', 'PostToolBatch', 'Stop', 'SubagentStop',
                   'Interrupt', 'SessionEnd'):
         ensure_hook(event, timeout=5)
-
-if disable_title:
-    env = settings.setdefault('env', {})
-    if env.get('CLAUDE_CODE_DISABLE_TERMINAL_TITLE') != '1':
-        env['CLAUDE_CODE_DISABLE_TERMINAL_TITLE'] = '1'
-        print('    Set CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 (precise window matching enabled)')
-        changed = True
-    else:
-        print('    CLAUDE_CODE_DISABLE_TERMINAL_TITLE already set')
-else:
-    print('    Left Claude title behavior unchanged')
 
 if changed:
     # Atomic write: temp file in the same dir + os.replace, so a crash never
@@ -364,7 +331,7 @@ main() {
     else
         if [ "$want_bin" -eq 1 ]; then do_build; do_bin; fi
         if [ "$want_ext" -eq 1 ]; then do_ext; fi
-        if [ "$want_hooks" -eq 1 ]; then do_hook hooks-only; fi
+        if [ "$want_hooks" -eq 1 ]; then do_hook; fi
     fi
 }
 

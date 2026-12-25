@@ -3,6 +3,9 @@
 //! And when do Do Not Disturb and quiet hours drop it? Runs the real binary
 //! with a session bus of its own, and stub `gsettings`, `date`, `tmux` and
 //! `notify-send` as the only programs on PATH, so nothing reaches the desktop.
+//!
+//! These run the process that the hook leaves behind to alert, so that they can
+//! wait for its end. tests/early_alert.rs has the hook itself.
 
 mod common;
 
@@ -20,7 +23,10 @@ const RAISED: fn() -> (bool, bool) = || (true, false);
 const ALREADY_FOCUSED: fn() -> (bool, bool) = || (true, true);
 const DND_ON: &str = "echo false";
 const DND_OFF: &str = "echo true";
+/// A permission prompt, with and without the id that a window's title is marked
+/// with.
 const PAYLOAD: &str = r#"{"session_id":"50613d2b-7490","cwd":"/tmp","hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs you"}"#;
+const NO_ID: &str = r#"{"cwd":"/tmp","hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs you"}"#;
 
 /// The tmux side of a case: our pane, and the `list-clients` output (`None`
 /// makes tmux fail).
@@ -49,19 +55,17 @@ fn root_dir(name: &str) -> PathBuf {
 
 /// Send a permission prompt while the extension answers "already focused" to
 /// everything; return whether the banner was sent.
-fn alerts(name: &str, precise: bool, tmux: Option<Tmux>) -> bool {
-    let cmd = command(name, DND_OFF);
+fn alerts(name: &str, payload: &str, tmux: Option<Tmux>) -> bool {
+    let cmd = alerter(name, DND_OFF);
     common::with_extension(&root_dir(name), ALREADY_FOCUSED);
-    let sent = send_prompt(name, cmd, precise, tmux);
+    let sent = send_prompt(name, cmd, payload, tmux);
     let _ = std::fs::remove_dir_all(root_dir(name));
     sent
 }
 
-/// Send a permission prompt to `cmd`, from `command(name, …)`, with precise
-/// matching on or off and maybe in tmux; return whether the banner was sent.
-fn send_prompt(name: &str, mut cmd: Command, precise: bool, tmux: Option<Tmux>) -> bool {
-    let value = if precise { "1" } else { "0" };
-    cmd.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", value);
+/// Send `payload` to `cmd`, from `alerter(name, …)`, maybe in tmux; return
+/// whether the banner was sent.
+fn send_prompt(name: &str, mut cmd: Command, payload: &str, tmux: Option<Tmux>) -> bool {
     if let Some(t) = &tmux {
         let body = match t.shown {
             Some(panes) => format!("printf '%s\\n' {panes}"),
@@ -73,21 +77,15 @@ fn send_prompt(name: &str, mut cmd: Command, precise: bool, tmux: Option<Tmux>) 
             cmd.env("TMUX_PANE", pane);
         }
     }
-    run_hook(name, cmd)
-}
-
-/// Send a permission prompt to `cmd`, from `command(name, …)`; return whether
-/// the banner was sent.
-fn run_hook(name: &str, mut cmd: Command) -> bool {
-    assert!(run(&mut cmd));
+    assert!(run(&mut cmd, payload));
     banner_sent(name)
 }
 
-/// Send a permission prompt to `cmd`; return whether it exited well.
-fn run(cmd: &mut Command) -> bool {
+/// Send `payload` to `cmd`; return whether it exited well.
+fn run(cmd: &mut Command, payload: &str) -> bool {
     let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(PAYLOAD.as_bytes()).unwrap();
+    stdin.write_all(payload.as_bytes()).unwrap();
     drop(stdin);
     child.wait().unwrap().success()
 }
@@ -122,6 +120,13 @@ fn command(name: &str, gsettings: &str) -> Command {
     cmd
 }
 
+/// `command` as the process that a Notification hook leaves behind to alert.
+fn alerter(name: &str, gsettings: &str) -> Command {
+    let mut cmd = command(name, gsettings);
+    cmd.arg("alert-once-marked");
+    cmd
+}
+
 /// Whether the stub `notify-send` ran. It is fire-and-forget, so give it a
 /// moment.
 fn banner_sent(name: &str) -> bool {
@@ -135,19 +140,19 @@ fn banner_sent(name: &str) -> bool {
 
 #[test]
 fn marker_match_drops_the_alert() {
-    assert!(!alerts("marker", true, None));
+    assert!(!alerts("marker", PAYLOAD, None));
 }
 
 #[test]
 fn without_a_marker_the_answer_is_ignored() {
     // An extension older than v7, still loaded until the user logs out, says
     // "already focused" for a PID guess (#68).
-    assert!(alerts("no-marker", false, None));
+    assert!(alerts("no-marker", NO_ID, None));
 }
 
 #[test]
 fn in_tmux_the_alert_drops_only_while_our_pane_is_showing() {
-    let case = |name, pane, shown| alerts(name, true, Some(Tmux { pane, shown }));
+    let case = |name, pane, shown| alerts(name, PAYLOAD, Some(Tmux { pane, shown }));
     assert!(!case("showing", Some("%3"), Some("%1 %3")));
     assert!(case("background", Some("%3"), Some("%1 %31")));
     assert!(case("tmux-fails", Some("%3"), None));
@@ -156,38 +161,38 @@ fn in_tmux_the_alert_drops_only_while_our_pane_is_showing() {
 
 #[test]
 fn a_hung_extension_delays_the_alert_by_about_a_second() {
-    let cmd = command("hung", DND_OFF);
+    let cmd = alerter("hung", DND_OFF);
     common::with_extension(&root_dir("hung"), || {
         std::thread::sleep(Duration::from_secs(8));
         (true, true)
     });
-    assert_alerts_in_time("hung", cmd, true);
+    assert_alerts_in_time("hung", cmd, PAYLOAD);
 }
 
 #[test]
 fn a_hung_bus_delays_the_alert_by_about_a_second() {
-    let cmd = command("hung-bus", DND_OFF);
+    let cmd = alerter("hung-bus", DND_OFF);
     let _bus = common::hung(&root_dir("hung-bus"));
-    assert_alerts_in_time("hung-bus", cmd, true);
+    assert_alerts_in_time("hung-bus", cmd, PAYLOAD);
 }
 
 #[test]
 fn without_a_marker_a_hung_bus_does_not_delay_the_alert() {
     let name = "hung-no-marker";
-    let cmd = command(name, DND_OFF);
+    let cmd = alerter(name, DND_OFF);
     let _bus = common::hung(&root_dir(name));
-    assert_alerts_at_once(name, || assert_alerts_in_time(name, cmd, false));
+    assert_alerts_at_once(name, || assert_alerts_in_time(name, cmd, NO_ID));
 }
 
 #[test]
 fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
     let name = "tmux-hung-no-marker";
-    let hook = command(name, DND_OFF);
+    let hook = alerter(name, DND_OFF);
     let calls = common::with_extension(&root_dir(name), RAISED);
     let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
-    assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd));
+    assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd, NO_ID));
     // The hook stays until the window is asked for, though it has no PID.
-    assert_eq!(calls.list(), ["HighlightBySession([cf:50613d2b], 0, 5000)"]);
+    assert_eq!(calls.list(), ["HighlightBySession(, 0, 5000)"]);
 }
 
 /// Check that the banner is sent well within the second that `run`, which sends
@@ -209,35 +214,34 @@ fn assert_alerts_at_once(name: &'static str, run: impl FnOnce()) {
 #[test]
 fn every_address_of_the_session_bus_is_tried() {
     let name = "address-list";
-    let mut cmd = command(name, DND_OFF);
+    let mut cmd = alerter(name, DND_OFF);
     let bus = common::address(&root_dir(name));
     cmd.env(
         "DBUS_SESSION_BUS_ADDRESS",
         format!("unix:path=/dev/null;{bus}"),
     );
     common::with_extension(&root_dir(name), ALREADY_FOCUSED);
-    let sent = send_prompt(name, cmd, true, None);
+    let sent = send_prompt(name, cmd, PAYLOAD, None);
     let _ = std::fs::remove_dir_all(root_dir(name));
     assert!(!sent, "the second address wasn't tried");
 }
 
 #[test]
 fn no_session_bus_still_alerts() {
-    for precise in [true, false] {
-        let name = format!("no-bus-{precise}");
-        assert_alerts_in_time(&name, command(&name, DND_OFF), precise);
+    for (name, payload) in [("no-bus", PAYLOAD), ("no-bus-no-id", NO_ID)] {
+        assert_alerts_in_time(name, alerter(name, DND_OFF), payload);
     }
 }
 
-/// Check that a permission prompt to `cmd` alerts, and that the hook is done
-/// within the limit on a focus call. Cleans up.
-fn assert_alerts_in_time(name: &str, cmd: Command, precise: bool) {
+/// Check that `payload` to `cmd` alerts, and that it is done within the limit on
+/// a focus call. Cleans up.
+fn assert_alerts_in_time(name: &str, cmd: Command, payload: &str) {
     let start = Instant::now();
-    let sent = send_prompt(name, cmd, precise, None);
+    let sent = send_prompt(name, cmd, payload, None);
     let took = start.elapsed();
     let _ = std::fs::remove_dir_all(root_dir(name));
 
-    assert!(took < Duration::from_secs(3), "the hook took {took:?}");
+    assert!(took < Duration::from_secs(3), "it took {took:?}");
     assert!(sent, "the alert was lost");
 }
 
@@ -248,8 +252,9 @@ fn in_a_terminal(name: &str, cmd: &Command) -> Command {
     std::os::unix::fs::symlink("/bin/sh", &kitty).unwrap();
     let mut terminal = Command::new(kitty);
     terminal
-        .args(["-c", "\"$0\"; exit $?"])
+        .args(["-c", "\"$0\" \"$@\"; exit $?"])
         .arg(cmd.get_program())
+        .args(cmd.get_args())
         .env_clear()
         .envs(cmd.get_envs().filter_map(|(k, v)| Some((k, v?))));
     terminal
@@ -259,11 +264,10 @@ fn in_a_terminal(name: &str, cmd: &Command) -> Command {
 fn an_extension_without_highlight_by_session_is_asked_by_pid() {
     // With a marker the alert waits for the answer; without one it doesn't, but
     // the second call must still go out.
-    for precise in [true, false] {
-        let name = format!("old-extension-{precise}");
-        let cmd = command(&name, DND_OFF);
-        let calls = common::with_old_extension(&root_dir(&name));
-        assert_alerts_in_time(&name, in_a_terminal(&name, &cmd), precise);
+    for (name, payload) in [("old-extension", PAYLOAD), ("old-extension-no-id", NO_ID)] {
+        let cmd = alerter(name, DND_OFF);
+        let calls = common::with_old_extension(&root_dir(name));
+        assert_alerts_in_time(name, in_a_terminal(name, &cmd), payload);
         let calls = calls.list();
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0].starts_with("HighlightByPid("), "{calls:?}");
@@ -272,27 +276,26 @@ fn an_extension_without_highlight_by_session_is_asked_by_pid() {
 
 #[test]
 fn an_extension_that_answers_is_asked_once() {
-    for precise in [true, false] {
-        let name = format!("asked-once-{precise}");
-        let cmd = command(&name, DND_OFF);
-        let calls = common::with_extension(&root_dir(&name), || (false, false));
-        assert_alerts_in_time(&name, in_a_terminal(&name, &cmd), precise);
+    for (name, payload, marker) in [
+        ("asked-once", PAYLOAD, "[cf:50613d2b]"),
+        ("asked-once-no-id", NO_ID, ""),
+    ] {
+        let cmd = alerter(name, DND_OFF);
+        let calls = common::with_extension(&root_dir(name), || (false, false));
+        assert_alerts_in_time(name, in_a_terminal(name, &cmd), payload);
         let calls = calls.list();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        // The extension remembers windows by the marker, so it always needs it.
-        assert!(
-            calls[0].starts_with("HighlightBySession([cf:50613d2b], "),
-            "{calls:?}"
-        );
+        let expected = format!("HighlightBySession({marker}, ");
+        assert!(calls[0].starts_with(&expected), "{calls:?}");
     }
 }
 
 #[test]
 fn a_hung_do_not_disturb_check_delays_the_alert_by_about_a_second() {
-    let cmd = command("dnd-hung", &hang("dnd-hung"));
+    let cmd = alerter("dnd-hung", &hang("dnd-hung"));
     common::with_extension(&root_dir("dnd-hung"), RAISED);
     let start = Instant::now();
-    let sent = send_prompt("dnd-hung", cmd, true, None);
+    let sent = send_prompt("dnd-hung", cmd, PAYLOAD, None);
     let took = start.elapsed();
 
     assert!(took < Duration::from_secs(3), "the alert took {took:?}");
@@ -303,25 +306,26 @@ fn a_hung_do_not_disturb_check_delays_the_alert_by_about_a_second() {
 #[test]
 fn a_hung_tmux_does_not_hold_up_the_question_whether_our_pane_shows() {
     let name = "tmux-hung-pane";
-    let mut hook = command(name, DND_OFF);
+    let hook = alerter(name, DND_OFF);
     common::with_extension(&root_dir(name), ALREADY_FOCUSED);
-    hook.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
-    assert_hung_tmux_delays_little(name, in_tmux(name, &["kitty"], &hook));
+    assert_hung_tmux_delays_little(name, in_tmux(name, &["kitty"], &hook), PAYLOAD);
 }
 
 #[test]
 fn a_hung_tmux_does_not_hold_up_the_search_for_the_terminal() {
     let name = "tmux-hung-server";
-    let hook = command(name, DND_OFF);
+    let hook = alerter(name, DND_OFF);
     common::with_extension(&root_dir(name), RAISED);
-    assert_hung_tmux_delays_little(name, in_tmux(name, &["kitty", "tmux: server"], &hook));
+    let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
+    assert_hung_tmux_delays_little(name, cmd, PAYLOAD);
 }
 
-/// Check that `cmd` still alerts in time with a tmux that never answers.
-fn assert_hung_tmux_delays_little(name: &str, cmd: Command) {
+/// Check that `payload` to `cmd` still alerts in time with a tmux that never
+/// answers.
+fn assert_hung_tmux_delays_little(name: &str, cmd: Command, payload: &str) {
     stub(&root_dir(name).join("bin"), "tmux", &hang(name));
     let start = Instant::now();
-    let sent = run_hook(name, cmd);
+    let sent = send_prompt(name, cmd, payload, None);
     let took = start.elapsed();
 
     assert!(took < Duration::from_secs(5), "the alert took {took:?}");
@@ -384,7 +388,7 @@ fn going_to_a_session_shows_its_tmux_pane() {
 fn a_hung_tmux_around_ours_is_asked_only_once() {
     let name = "tmux-around";
     let root = root_dir(name);
-    let hook = command(name, DND_OFF);
+    let hook = alerter(name, DND_OFF);
     common::with_extension(&root_dir(name), RAISED);
     let mut hook = in_tmux(name, &["tmux: server"], &hook);
     wait_in_tmux(&root);
@@ -418,7 +422,7 @@ fn a_hung_tmux_around_ours_is_asked_only_once() {
     );
     stub(&root.join("bin"), "tmux", &tmux);
     let times_asked = |cmd: &mut Command| {
-        assert!(run(cmd));
+        assert!(run(cmd, PAYLOAD));
         let pids = std::fs::read_to_string(root.join("pid")).unwrap_or_default();
         let _ = std::fs::remove_file(root.join("pid"));
         pids.lines().count()
@@ -442,7 +446,7 @@ fn a_hung_tmux_around_ours_is_asked_only_once() {
 fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let name = "tmux-clients";
     let root = root_dir(name);
-    let hook = command(name, DND_OFF);
+    let hook = alerter(name, DND_OFF);
     let calls = common::with_extension(&root, RAISED);
     wait_in_tmux(&root);
 
@@ -471,7 +475,7 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
             esac"
         );
         stub(&root.join("bin"), "tmux", &tmux);
-        assert!(run(&mut in_tmux));
+        assert!(run(&mut in_tmux, PAYLOAD));
         // HighlightBySession(marker, pid, duration_ms)
         let call = calls.list().pop().expect("the extension was asked");
         let by_hook = call.split(", ").nth(1).unwrap().to_string();
@@ -511,6 +515,7 @@ fn in_tmux(name: &str, parents: &[&str], hook: &Command) -> Command {
         words.extend(["-c", "\"$@\"; exit $?", "sh"].map(Into::into));
     }
     words.push(BIN.into());
+    words.extend(hook.get_args().map(Into::into));
     let mut cmd = Command::new(&words[0]);
     cmd.args(&words[1..])
         .env_clear()
@@ -531,7 +536,7 @@ fn shell_named(name: &str, process: &str) -> PathBuf {
 fn a_dropped_alert_leaves_no_do_not_disturb_check_behind() {
     // Answer only once the check runs, so that there is one to stop.
     let name = "dnd-left";
-    let cmd = command(name, &hang(name));
+    let cmd = alerter(name, &hang(name));
     let pid = root_dir(name).join("pid");
     common::with_extension(&root_dir(name), move || {
         while std::fs::read(&pid).map_or(true, |p| p.is_empty()) {
@@ -539,7 +544,7 @@ fn a_dropped_alert_leaves_no_do_not_disturb_check_behind() {
         }
         (true, true)
     });
-    assert!(!send_prompt(name, cmd, true, None));
+    assert!(!send_prompt(name, cmd, PAYLOAD, None));
     assert_hung_stub_was_stopped(name);
 }
 
@@ -568,9 +573,9 @@ fn assert_hung_stub_was_stopped(name: &str) {
 #[test]
 fn do_not_disturb_drops_the_alert() {
     let alerts = |name, gsettings| {
-        let cmd = command(name, gsettings);
+        let cmd = alerter(name, gsettings);
         common::with_extension(&root_dir(name), RAISED);
-        let sent = send_prompt(name, cmd, true, None);
+        let sent = send_prompt(name, cmd, PAYLOAD, None);
         let _ = std::fs::remove_dir_all(root_dir(name));
         sent
     };
@@ -582,12 +587,12 @@ fn do_not_disturb_drops_the_alert() {
 #[test]
 fn do_not_disturb_drops_the_alert_even_if_the_extension_hangs() {
     let name = "dnd-focus-hung";
-    let cmd = command(name, DND_ON);
+    let cmd = alerter(name, DND_ON);
     common::with_extension(&root_dir(name), || {
         std::thread::sleep(Duration::from_secs(8));
         RAISED()
     });
-    let sent = send_prompt(name, cmd, true, None);
+    let sent = send_prompt(name, cmd, PAYLOAD, None);
     let _ = std::fs::remove_dir_all(root_dir(name));
     assert!(!sent, "the answer about Do Not Disturb was lost");
 }
@@ -598,7 +603,7 @@ fn do_not_disturb_is_checked_during_the_focus_call() {
     // waits for the extension.
     let root = root_dir("dnd-overlap");
     let asked = root.join("asked");
-    let cmd = command(
+    let cmd = alerter(
         "dnd-overlap",
         &format!(": > '{}'; {DND_ON}", asked.display()),
     );
@@ -612,7 +617,7 @@ fn do_not_disturb_is_checked_during_the_focus_call() {
         seen.store(asked.exists(), Ordering::SeqCst);
         RAISED()
     });
-    let sent = send_prompt("dnd-overlap", cmd, true, None);
+    let sent = send_prompt("dnd-overlap", cmd, PAYLOAD, None);
     let ran_together = overlapped.load(Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&root);
 
@@ -676,11 +681,11 @@ fn a_test_without_a_type_shows_all_four() {
 #[test]
 fn a_broken_config_still_alerts_but_one_that_says_off_does_not() {
     let alerts = |name: &str, config: &str| {
-        let cmd = command(name, DND_OFF);
+        let cmd = alerter(name, DND_OFF);
         common::with_extension(&root_dir(name), RAISED);
         let file = root_dir(name).join("config/claude-focus/config.toml");
         std::fs::write(file, config).unwrap();
-        let sent = run_hook(name, cmd);
+        let sent = send_prompt(name, cmd, PAYLOAD, None);
         let _ = std::fs::remove_dir_all(root_dir(name));
         sent
     };
@@ -701,7 +706,9 @@ fn quiet_hours_drop_the_alert_but_not_a_test_notification() {
         .unwrap();
         cmd
     };
-    let hook_alerts = run_hook("quiet-hook", quiet("quiet-hook"));
+    let mut hook = quiet("quiet-hook");
+    hook.arg("alert-once-marked");
+    let hook_alerts = send_prompt("quiet-hook", hook, PAYLOAD, None);
     let _ = std::fs::remove_dir_all(root_dir("quiet-hook"));
 
     let status = quiet("quiet-test")

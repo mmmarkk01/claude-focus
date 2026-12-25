@@ -115,15 +115,6 @@ class PrefsUi {
         this._modeRow.connect('notify::selected', () =>
             this._set('mode', Cli.MODES[this._modeRow.selected][0]));
         behaviour.add(this._modeRow);
-        // Precise window matching. Not in the config file: it's a setting of
-        // Claude Code itself.
-        this._preciseRow = new Adw.SwitchRow({
-            title: 'Skip alerts while I\'m looking at Claude',
-            subtitle: 'No banner or sound when Claude\'s window is already in front. Downside: your terminal\'s title bar shows “claude · myproject [cf:1a2b3c4d]” instead of the task, like “Fix login bug”. Only for Claude sessions you start after changing this.',
-        });
-        this._preciseRow.connect('notify::active', () =>
-            this._write(() => Cli.setPrecise(this._preciseRow.active)));
-        behaviour.add(this._preciseRow);
         page.add(behaviour);
         this._settingsGroups.push(behaviour);
 
@@ -425,9 +416,6 @@ class PrefsUi {
                 g.opacity = c.enabled ? 1 : 0.55;
 
             this._modeRow.selected = Math.max(0, Cli.MODES.findIndex(([m]) => m === c.mode));
-            // Unknown when the binary is older, or can't read Claude's settings.
-            this._preciseRow.sensitive = typeof state.precise_matching === 'boolean';
-            this._preciseRow.active = state.precise_matching ?? false;
             for (const [id, check] of this._typeChecks)
                 check.active = c.notify_types.includes(id);
             // Don't overwrite a change that's still waiting to be saved.

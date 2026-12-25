@@ -267,7 +267,7 @@ fn each_hook_is_checked_on_its_own() {
         rows(&doctor(&dir), "hook"),
         [
             "[PASS] Notification hook registered",
-            "[FAIL] SessionStart hook registered (title tagging) | fix: re-run scripts/install.sh to enable precise window matching",
+            "[FAIL] SessionStart hook registered (title tagging) | fix: re-run scripts/install.sh",
         ]
     );
     assert!(!list_says_hooks_are_ok(&dir));
@@ -291,8 +291,7 @@ fn registered_hooks_are_found() {
         .into_iter()
         .map(|event| (event.to_string(), entry.clone()))
         .collect();
-    let settings = serde_json::json!({"hooks": hooks,
-        "env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"}});
+    let settings = serde_json::json!({"hooks": hooks});
     write_claude_settings(&dir, &settings.to_string());
     let out = doctor(&dir);
     assert_eq!(
@@ -302,10 +301,6 @@ fn registered_hooks_are_found() {
             "[PASS] SessionStart hook registered (title tagging)",
             "[PASS] hooks for the list of waiting sessions registered",
         ]
-    );
-    assert_eq!(
-        rows(&out, "looking at Claude"),
-        ["[PASS] skips alerts while you're looking at Claude"]
     );
     assert!(list_says_hooks_are_ok(&dir));
 }

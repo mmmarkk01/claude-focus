@@ -63,8 +63,8 @@ for event in ('Notification', 'SessionStart', 'UserPromptSubmit',
         else:
             del hooks[event]
 
-# install.sh may have turned off Claude's dynamic terminal title for precise
-# window matching (it asks first); give it back.
+# Older versions of install.sh could turn off Claude's own terminal title (they
+# asked first); give it back.
 env = settings.get('env', {})
 title_restored = env.get('CLAUDE_CODE_DISABLE_TERMINAL_TITLE') == '1'
 if title_restored:
