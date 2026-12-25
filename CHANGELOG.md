@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.0](https://github.com/mmmarkk01/claude-focus/compare/v0.4.0...v0.5.0) (2026-12-25)
+
+
+### Features
+
+* no alert while you're looking at Claude ([#129](https://github.com/mmmarkk01/claude-focus/issues/129)) ([b0c8e14](https://github.com/mmmarkk01/claude-focus/commit/b0c8e148ed46057c0818b59f4921df854f2f04fc))
+
+
+### Bug Fixes
+
+* raise the window that the session was last typed in ([#128](https://github.com/mmmarkk01/claude-focus/issues/128)) ([62feba6](https://github.com/mmmarkk01/claude-focus/commit/62feba6ac7ef686df78aa2e5efc7f4853bd63b29)), refs [#4](https://github.com/mmmarkk01/claude-focus/issues/4)
+
+
+### Performance
+
+* send the alert while still looking for the window ([#126](https://github.com/mmmarkk01/claude-focus/issues/126)) ([dd4f09d](https://github.com/mmmarkk01/claude-focus/commit/dd4f09d4c099479a290c37a46b89fedb037c865c)), refs [#2](https://github.com/mmmarkk01/claude-focus/issues/2)
+
 ## [0.4.0](https://github.com/mmmarkk01/claude-focus/compare/v0.3.0...v0.4.0) (2026-12-25)
 
 
