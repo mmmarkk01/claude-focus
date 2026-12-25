@@ -306,11 +306,11 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sudo apt install pipewire-bin (or set play_sound=false)"
     fi
-    # Budgie and GNOME Flashback name GNOME too, but don't run GNOME Shell.
-    # Keep in step with is_gnome in src/focus.rs.
-    if [ "${XDG_SESSION_TYPE:-}" != "wayland" ] || ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
+    # Same test as is_gnome in src/focus.rs: Wayland and X11 both work. Budgie and
+    # GNOME Flashback name GNOME too, but don't run GNOME Shell.
+    if ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
         grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"; then
-        echo "    [warn] auto-focus needs GNOME/Wayland; desktop notifications still work elsewhere"
+        echo "    [warn] auto-focus needs GNOME; desktop notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
         echo "    Aborting: install the hard requirement(s) above and re-run." >&2

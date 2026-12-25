@@ -460,10 +460,10 @@ assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
 assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
 rm -rf "$SB"
 
-echo "== install.sh: GNOME warning depends on desktop and session type =="
+echo "== install.sh: GNOME warning depends on the desktop, not the session type =="
 make_sandbox
 gnome_install() { XDG_SESSION_TYPE="$1" XDG_CURRENT_DESKTOP="$2" run_install; }
-GNOME_WARN="auto-focus needs GNOME/Wayland"
+GNOME_WARN="auto-focus needs GNOME"
 gnome_install wayland "ubuntu:GNOME"
 assert_eq           "ubuntu:GNOME on Wayland: install exits 0"   "$RC" "0"
 assert_not_contains "ubuntu:GNOME on Wayland: no warning"        "$OUT" "$GNOME_WARN"
@@ -478,7 +478,12 @@ assert_contains     "GNOME Flashback on Wayland: warns"          "$OUT" "$GNOME_
 gnome_install wayland ""
 assert_contains     "empty desktop name: warns"                  "$OUT" "$GNOME_WARN"
 gnome_install x11 "ubuntu:GNOME"
-assert_contains     "GNOME on X11: warns"                        "$OUT" "$GNOME_WARN"
+assert_eq           "GNOME on X11: install exits 0"              "$RC" "0"
+assert_not_contains "GNOME on X11: no warning"                   "$OUT" "$GNOME_WARN"
+gnome_install x11 "KDE"
+assert_contains     "KDE on X11: warns"                          "$OUT" "$GNOME_WARN"
+gnome_install "" "ubuntu:GNOME"
+assert_not_contains "GNOME, session type unset: no warning"      "$OUT" "$GNOME_WARN"
 # Longer than a pipe holds (64 KB): with `printf | grep -q` under pipefail, grep
 # exits at the match, printf is cut off, and the check wrongly reports no GNOME.
 gnome_install wayland "GNOME"$'\n'"$(printf '%*s' 120000 '')"

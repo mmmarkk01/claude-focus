@@ -1,7 +1,7 @@
 //! The focus abstraction: a backend-agnostic way to raise the window a Claude
 //! session lives in. Phase 4 ships one real backend (the GNOME Shell extension);
-//! Phase 5 adds X11 behind the same trait. Everything here that is pure is unit
-//! tested; the backend that talks to the extension lives in `dbus.rs`.
+//! Phase 5 adds one for X11 desktops other than GNOME. Everything here that is
+//! pure is unit tested; the backend that talks to the extension lives in `dbus.rs`.
 
 use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
@@ -96,9 +96,9 @@ pub fn current_desktop() -> Option<String> {
 /// Whether `current_desktop` runs GNOME Shell, the only desktop where we can
 /// raise a window. Budgie (`Budgie:GNOME`) and GNOME Flashback
 /// (`GNOME-Flashback:GNOME`) name GNOME too, but have a shell of their own that
-/// can't load the extension. GNOME-on-X11 works too (the extension is
-/// compositor-agnostic), so we gate on the desktop, not the session type. The
-/// preflight in scripts/install.sh has the same test, and also wants Wayland.
+/// can't load the extension. It works on both Wayland and X11, so we gate on the
+/// desktop, not the session type. The preflight in scripts/install.sh has the
+/// same test.
 pub fn is_gnome(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|d| {
         let d = d.to_ascii_lowercase();
@@ -161,7 +161,7 @@ fn may_execute(path: &Path) -> bool {
 
 /// Pick a backend from the environment. GNOME desktop → the Shell-extension
 /// backend; anything else → `NoopFocuser` (so the binary never even attempts a
-/// D-Bus call into the void). X11/non-GNOME is Phase 5.
+/// D-Bus call into the void). X11 desktops other than GNOME are Phase 5.
 pub fn detect_focuser() -> Box<dyn Focuser> {
     let desktop = current_desktop();
     if is_gnome(desktop.as_deref()) {
