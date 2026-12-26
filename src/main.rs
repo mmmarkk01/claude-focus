@@ -1,3 +1,4 @@
+mod border;
 mod claude_settings;
 mod config;
 mod config_cmd;
@@ -22,6 +23,7 @@ mod throttle;
 mod time_limit;
 mod title;
 mod update;
+mod wayland;
 mod windows;
 mod x11;
 
@@ -94,6 +96,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
         Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
+        Command::Border { window, duration } => border::show(&window, duration)?,
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
         Command::Hooks(cmd) => hooks_cmd::run(&cmd)?,
@@ -120,6 +123,11 @@ enum Command {
     AlertOnceMarked {
         pid: Option<u32>,
     },
+    /// Internal too: see `border::start`.
+    Border {
+        window: String,
+        duration: Duration,
+    },
     Config(config_cmd::ConfigCmd),
     Enable(bool),
     /// For install.sh and uninstall.sh, so not in the help either.
@@ -144,12 +152,13 @@ fn parse_args(args: &[String]) -> Result<Command> {
     };
     Ok(match name.as_str() {
         "hook" => Command::Hook,
-        "alert-if-open" => match (rest.first(), rest.get(1).and_then(|d| d.parse().ok())) {
-            (Some(session), Some(ms)) => Command::AlertIfOpen {
-                session: session.clone(),
-                delay: Duration::from_millis(ms),
-            },
-            _ => Command::Help,
+        "alert-if-open" => match text_and_time(rest) {
+            Some((session, delay)) => Command::AlertIfOpen { session, delay },
+            None => Command::Help,
+        },
+        "border" => match text_and_time(rest) {
+            Some((window, duration)) => Command::Border { window, duration },
+            None => Command::Help,
         },
         "alert-once-marked" => match rest.first().map(|pid| pid.parse()).transpose() {
             Ok(pid) => Command::AlertOnceMarked { pid },
@@ -169,6 +178,12 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "test" => Command::Test(rest.first().map(|t| t.as_str().into())),
         _ => Command::Help, // `--help` and `-h` too
     })
+}
+
+/// The two arguments of some internal commands. The time is in milliseconds.
+fn text_and_time(args: &[String]) -> Option<(String, Duration)> {
+    let ms = args.get(1)?.parse().ok()?;
+    Some((args[0].clone(), Duration::from_millis(ms)))
 }
 
 fn print_help() {
@@ -558,6 +573,14 @@ mod tests {
                 Command::AlertOnceMarked { pid: None },
             ),
             (&["alert-once-marked", "x"], Command::Help),
+            (
+                &["border", "42", "3000"],
+                Command::Border {
+                    window: "42".into(),
+                    duration: Duration::from_secs(3),
+                },
+            ),
+            (&["border", "42"], Command::Help),
         ] {
             assert_eq!(parse(args).unwrap(), expected, "{args:?}");
         }

@@ -1,5 +1,6 @@
 //! Raising windows in KDE Plasma on Wayland. Only KWin itself can do that there,
-//! so we have it run a small script: <https://develop.kde.org/docs/plasma/kwin/api/>.
+//! so we have it run a small script, and another one that draws the border:
+//! <https://develop.kde.org/docs/plasma/kwin/api/>.
 
 use std::fs::{self, OpenOptions};
 use std::future::poll_fn;
@@ -8,16 +9,17 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use zbus::export::futures_core::Stream;
 use zbus::message::Type;
-use zbus::{block_on, Connection, MessageStream};
+use zbus::{block_on, Connection, Message, MessageStream};
 
 use crate::dbus::{is_unknown_object, session_bus};
 use crate::windows::{Desktop, Window};
-use crate::{dirs, sessions};
+use crate::{border, dirs, sessions};
 
 const DEST: &str = "org.kde.KWin";
 const SCRIPTING: &str = "org.kde.kwin.Scripting";
@@ -25,26 +27,64 @@ const SCRIPTING: &str = "org.kde.kwin.Scripting";
 /// What the script calls to give its answer. It's ours: no such interface exists.
 const ANSWER: (&str, &str) = ("local.ClaudeFocus", "Answer");
 
+/// What has KWin load a script, and the end of the file's name.
+type Kind = (&'static str, &'static str);
+const JAVASCRIPT: Kind = ("loadScript", "js");
+const QML: Kind = ("loadDeclarativeScript", "qml");
+
 const SCRIPT: &str = include_str!("kwin.js");
 
 #[derive(Deserialize)]
 struct Listed {
     id: String,
     title: String,
-    pid: u32,
+    /// -1 for what KWin shows itself, such as our border.
+    pid: i64,
     focused: bool,
 }
 
-pub struct KWin(Connection);
+/// Draws the border, and unloads itself when that's done.
+const BORDER: &str = include_str!("kwin_border.qml");
+
+pub struct KWin {
+    bus: Connection,
+    /// Known once it has run a script.
+    is_plasma_5: bool,
+}
+
+/// A name for a script that no other one has.
+fn new_name() -> String {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("claude-focus-{}-{count}", std::process::id())
+}
+
+/// The script for a border around the window `id`.
+fn border_script(name: &str, id: &str, duration: Duration, is_plasma_5: bool) -> Result<String> {
+    let imports = if is_plasma_5 {
+        "import QtQuick 2.15; import QtQuick.Window 2.15; import org.kde.kwin 2.0"
+    } else {
+        "import QtQuick; import org.kde.kwin"
+    };
+    // JSON is also how QML writes a text.
+    let script = BORDER
+        .replace("$IS_PLASMA_5", &is_plasma_5.to_string())
+        .replace("$WIDTH", &border::WIDTH.to_string())
+        .replace("$COLOR", &format!("\"#{:06x}\"", border::COLOR))
+        .replace("$DURATION", &duration.as_millis().to_string())
+        .replace("$SCRIPT", &serde_json::to_string(name)?)
+        .replace("$WINDOW", &serde_json::to_string(id)?);
+    Ok(format!("{imports}\n{script}"))
+}
 
 /// A script that is there for KWin to read, until this is dropped.
 struct ScriptFile(PathBuf);
 
 impl ScriptFile {
-    fn new(name: &str, script: &str) -> Result<Self> {
+    fn new(file: &str, script: &str) -> Result<Self> {
         let dir = sessions::base_dir().context("there is no folder to put a script in")?;
         dirs::create_private(&dir)?;
-        let path = dir.join(format!("{name}.js"));
+        let path = dir.join(file);
         // A process with our number may have left one, if it was stopped.
         let mut file = OpenOptions::new()
             .write(true)
@@ -66,45 +106,62 @@ impl Drop for ScriptFile {
 }
 
 impl KWin {
+    /// Have KWin run `script`, which is of this kind. It stays there until `unload`.
+    /// Returns KWin's reply, whose sender is KWin's name on the bus.
+    async fn start(&mut self, (load, kind): Kind, name: &str, script: &str) -> Result<Message> {
+        let file = ScriptFile::new(&format!("{name}.{kind}"), script)?;
+        let path = file.0.to_str().context("the path isn't UTF-8")?;
+        let bus = &self.bus;
+        let loaded = bus
+            .call_method(
+                Some(DEST),
+                "/Scripting",
+                Some(SCRIPTING),
+                load,
+                &(path, name),
+            )
+            .await?;
+        let number: i32 = loaded.body().deserialize()?;
+        ensure!(number >= 0, "KWin didn't load the script");
+
+        let run = |path| bus.call_method(Some(DEST), path, Some("org.kde.kwin.Script"), "run", &());
+        let ran = match run(format!("/Scripting/Script{number}")).await {
+            // Its place in Plasma 5.
+            Err(e) if is_unknown_object(&e) => {
+                self.is_plasma_5 = true;
+                run(format!("/{number}")).await
+            }
+            ran => ran,
+        };
+        if let Err(e) = ran {
+            self.unload(name).await;
+            return Err(e.into());
+        }
+        Ok(loaded)
+    }
+
+    async fn unload(&self, name: &str) {
+        let scripting = Some(SCRIPTING);
+        let _ = self
+            .bus
+            .call_method(Some(DEST), "/Scripting", scripting, "unloadScript", &name)
+            .await;
+    }
+
     /// Have KWin raise the `wanted` window, if any, and list all windows.
-    async fn run_script(&self, wanted: Option<&str>) -> Result<Vec<Listed>> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
-        let count = COUNT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("claude-focus-{}-{count}", std::process::id());
-        let caller = self.0.unique_name().context("the bus gave us no name")?;
+    async fn run_script(&mut self, wanted: Option<&str>) -> Result<Vec<Listed>> {
+        let name = new_name();
+        let caller = self.bus.unique_name().context("the bus gave us no name")?;
         // JSON is also how JavaScript writes a text, and nothing.
         let script = format!(
             "const caller = {}; const wanted = {};\n{SCRIPT}",
             serde_json::to_string(caller.as_str())?,
             serde_json::to_string(&wanted)?
         );
-        let file = ScriptFile::new(&name, &script)?;
-        let path = file.0.to_str().context("the path isn't UTF-8")?;
-
         // Listen before it can answer.
-        let mut messages = MessageStream::from(&self.0);
-        let bus = &self.0;
-        let scripting = Some(SCRIPTING);
-        let loaded = bus
-            .call_method(
-                Some(DEST),
-                "/Scripting",
-                scripting,
-                "loadScript",
-                &(path, &name),
-            )
-            .await?;
-        let number: i32 = loaded.body().deserialize()?;
-        ensure!(number >= 0, "KWin didn't load the script");
-
+        let mut messages = MessageStream::from(&self.bus);
+        let loaded = self.start(JAVASCRIPT, &name, &script).await?;
         let result = async {
-            let run =
-                |path| bus.call_method(Some(DEST), path, Some("org.kde.kwin.Script"), "run", &());
-            match run(format!("/Scripting/Script{number}")).await {
-                // Its place in Plasma 5.
-                Err(e) if is_unknown_object(&e) => run(format!("/{number}")).await?,
-                reply => reply?,
-            };
             loop {
                 let next = poll_fn(|cx| Pin::new(&mut messages).poll_next(cx)).await;
                 let message = next.context("the bus closed the connection")??;
@@ -124,9 +181,7 @@ impl KWin {
             }
         }
         .await;
-        let _ = bus
-            .call_method(Some(DEST), "/Scripting", scripting, "unloadScript", &name)
-            .await;
+        self.unload(&name).await;
         result
     }
 
@@ -134,7 +189,7 @@ impl KWin {
     async fn is_locked(&self) -> bool {
         let interface = Some("org.freedesktop.ScreenSaver");
         let reply = self
-            .0
+            .bus
             .call_method(Some(DEST), "/ScreenSaver", interface, "GetActive", &())
             .await;
         reply.is_ok_and(|reply| reply.body().deserialize().unwrap_or(false))
@@ -146,7 +201,10 @@ impl Desktop for KWin {
     type Id = String;
 
     fn connect() -> Result<Self> {
-        Ok(Self(block_on(session_bus())?))
+        Ok(Self {
+            bus: block_on(session_bus())?,
+            is_plasma_5: false,
+        })
     }
 
     fn windows(&mut self) -> Result<Vec<Window<String>>> {
@@ -155,7 +213,7 @@ impl Desktop for KWin {
         let windows = windows.into_iter().map(|w| Window {
             id: w.id,
             title: w.title,
-            pid: Some(w.pid),
+            pid: u32::try_from(w.pid).ok(),
             // KWin still calls it active behind the lock screen, where the user
             // doesn't see it.
             focused: w.focused && !is_locked,
@@ -168,5 +226,38 @@ impl Desktop for KWin {
         let found = windows.iter().any(|w| w.id == *id);
         ensure!(found, "the window has just closed");
         Ok(())
+    }
+
+    fn flash(&mut self, id: &String, duration: Duration) -> Result<()> {
+        let name = new_name();
+        let script = border_script(&name, id, duration, self.is_plasma_5)?;
+        block_on(self.start(QML, &name, &script))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_border_script_is_filled_in() {
+        let duration = Duration::from_millis(1500);
+        let script = |is_plasma_5| border_script("a-1", "{b-2}", duration, is_plasma_5).unwrap();
+        for part in [
+            "isPlasma5: false",
+            "size: 3\n",
+            "\"#00ff41\"",
+            "interval: 1500\n",
+            "[\"a-1\"]",
+            "=== \"{b-2}\"",
+        ] {
+            assert!(script(false).contains(part), "{part}");
+        }
+        assert!(!script(false).contains('$'));
+        assert!(script(false).starts_with("import QtQuick; "));
+        // Qt 5 wants versions.
+        assert!(script(true).starts_with("import QtQuick 2.15; "));
+        assert!(script(true).contains("isPlasma5: true"));
     }
 }

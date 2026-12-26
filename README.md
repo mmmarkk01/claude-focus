@@ -8,7 +8,7 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 
 1. **Send a desktop notification** with a contextual title that includes the project directory (e.g. "Claude Code — Permission Required · my-project"), so you can tell which session needs attention when several are running
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere. This is off by default: turn it on with `claude-focus config set play_sound true`
-3. **Bring the terminal to the foreground** (auto-focus) on GNOME, KDE Plasma, Sway and any desktop on X11, and on GNOME flash a green border around it (see [Supported desktops](#supported-desktops))
+3. **Bring the terminal to the foreground** (auto-focus) on GNOME, KDE Plasma, Sway and any desktop on X11, and flash a green border around it (see [Supported desktops](#supported-desktops))
 
 ![An alert: a banner says that Claude Code needs permission in my-project, the session's terminal is in front with a green border around it, and the top bar shows that one session waits](https://raw.githubusercontent.com/mmmarkk01/claude-focus/staging/docs/images/alert.png)
 
@@ -198,7 +198,7 @@ claude-focus picks the way to raise a window by the desktop it runs on. There is
 | Notification and sound | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Brings the terminal to the front, also from another workspace | ✓ | ✓ | ✓ | ✓ | – |
 | [No alert while you're looking at Claude](#no-alert-while-youre-looking-at-claude) | ✓ | ✓ | ✓ | ✓ | – |
-| Flashing border | ✓ | – | – | – | – |
+| Flashing border | ✓ | ✓ | ✓ | ✓ | – |
 | Tile, settings window and [list of waiting sessions](#which-sessions-are-waiting) in the top bar | ✓ | use the command line | use the command line | use the command line | use the command line |
 | Do Not Disturb | no banner and no sound | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays |
 | How | the extension, on Wayland and X11 | a script that KWin runs | Sway's IPC socket | a request to the window manager (`_NET_ACTIVE_WINDOW`) | |
@@ -207,6 +207,7 @@ claude-focus picks the way to raise a window by the desktop it runs on. There is
 - It looks at these in order: `XDG_CURRENT_DESKTOP` names GNOME; `SWAYSOCK` is set; `WAYLAND_DISPLAY` is set (then `XDG_CURRENT_DESKTOP` has to name KDE); `DISPLAY` is set.
 - Budgie and GNOME Flashback name GNOME too, but can't run the extension. They count as other desktops.
 - The X11 support is built in: you don't need `wmctrl` or `xdotool`.
+- The border goes along with the window, and clicks go through it. It's gone when the window closes, and hidden while that is minimized or on another workspace. On GNOME, a window in front of the terminal covers the border too. Elsewhere the border is on top of all windows, so it hides when you go to a window in front of the terminal.
 
 ### Process Tree Walking (tmux-aware)
 
@@ -229,7 +230,7 @@ These limits prevent misuse, but they are not a security boundary. Another progr
 
 claude-focus calls the extension through GNOME Shell's own bus name, `org.gnome.Shell`, and trusts the answer: "already focused" skips the banner and sound. The extension also owns `org.gnome.Shell.Extensions.FocusByPid`, but claude-focus doesn't use it, because GNOME releases it whenever the screen locks and another program could then claim it. A program can still take over `org.gnome.Shell` itself by asking to replace the Shell, and could then receive the focus requests and suppress alerts.
 
-On KDE Plasma, claude-focus trusts whatever owns `org.kde.KWin` in the same way. It gives KWin a small script (`src/kwin.js`) through a file in `$XDG_RUNTIME_DIR/claude-focus/` that only you can read, and removes it right after. On Sway and X11, any program of yours can list and raise windows by itself.
+On KDE Plasma, claude-focus trusts whatever owns `org.kde.KWin` in the same way. It gives KWin small scripts (`src/kwin.js`, and `src/kwin_border.qml` for the border) through a file in `$XDG_RUNTIME_DIR/claude-focus/` that only you can read, and removes it right after. On Sway and X11, any program of yours can list and raise windows by itself.
 
 If you give untrusted software access to your session bus (for example a Flatpak app with `--socket=session-bus`), it can make these calls too.
 
@@ -684,7 +685,7 @@ On GNOME:
 claude-focus/
 ├── LICENSE                     # MIT
 ├── CHANGELOG.md                # What changed in each release (written by release-please)
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus, x11rb) and clippy lints
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus, x11rb, rustix) and clippy lints
 ├── Makefile                    # Shortcuts for scripts/install.sh and the tests
 ├── rust-toolchain.toml         # The Rust version that CI and releases use
 ├── src/
@@ -703,10 +704,13 @@ claude-focus/
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # GNOME: D-Bus calls to the GNOME Shell extension (zbus)
 │   ├── windows.rs              # Other desktops: which of the windows to raise
-│   ├── kwin.rs                 # KDE Plasma on Wayland: has KWin run kwin.js
+│   ├── kwin.rs                 # KDE Plasma on Wayland: has KWin run these two scripts
 │   ├── kwin.js                 # Lists and raises windows inside KWin, node-tested
+│   ├── kwin_border.qml         # The border around the window, drawn by KWin
 │   ├── sway.rs                 # Sway's IPC socket
 │   ├── x11.rs                  # Any other desktop on X11 (x11rb)
+│   ├── border.rs               # The border on Sway and X11, from a process of its own
+│   ├── wayland.rs              # Just enough of Wayland to draw it on Sway
 │   ├── time_limit.rs           # stops waiting for a desktop that doesn't answer
 │   ├── notify.rs               # notify-send + sound player fallback
 │   ├── throttle.rs             # which alerts come too soon after another to raise the window and ring
@@ -742,7 +746,7 @@ claude-focus/
 │   ├── prefs.js                # Settings window (libadwaita)
 │   ├── cli.js                  # Shared: runs the claude-focus binary for the UI
 │   ├── cliOutput.js            # Reads the binary's output (settings, doctor), node-tested
-│   ├── highlight.js            # The border that flashes around a raised window
+│   ├── highlight.js            # The border that flashes around a raised window on GNOME
 │   ├── waitingMenu.js          # Top bar menu of the waiting sessions
 │   ├── stylesheet.css          # Its looks
 │   ├── windowMatch.js          # Pure window matching (session marker / PID), node-tested

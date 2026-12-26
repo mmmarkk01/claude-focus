@@ -16,8 +16,8 @@ use crate::x11::X11;
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is what the hooks put in the title (see `title.rs`). The extension also uses it to
-/// look up the window that the session was last typed in. Only the extension can
-/// flash a border, for `duration_ms`.
+/// look up the window that the session was last typed in. A border flashes
+/// around the window for `duration_ms`.
 #[derive(Debug, Clone)]
 pub struct FocusTarget {
     pub pid: Option<u32>,

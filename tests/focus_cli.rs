@@ -11,12 +11,13 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::KWinWindow;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask, PropMode,
-    WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, ImageFormat, MapState, PropMode, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -212,14 +213,20 @@ fn kwin_raises_the_window_with_the_marker() {
     let other = window("{o}", OTHER, true);
 
     let home = Home::new("kwin");
-    let raised = common::with_kwin(&home.0, &[other.clone(), window("{1}", TITLE, false)]);
+    // KWin has no process for what it shows itself, such as an earlier border.
+    let border = KWinWindow {
+        pid: -1,
+        ..window("{b}", "", false)
+    };
+    let windows = [border, other.clone(), window("{1}", TITLE, false)];
+    let raised = common::with_kwin(&home.0, &windows);
     assert_eq!(home.focus(Some("KDE")), (true, String::new()));
-    assert_eq!(raised.list(), ["raise \"{1}\""]);
+    assert_eq!(raised.list(), ["raise \"{1}\"", "border \"{1}\""]);
     // Nothing of the scripts stays behind.
     let mut left: Vec<_> = std::fs::read_dir(home.0.join("claude-focus"))
         .unwrap()
         .map(|file| file.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.contains(".js") && !name.ends_with(".json"))
+        .filter(|name| name.starts_with("claude-focus-"))
         .collect();
     left.sort();
     assert_eq!(left, [""; 0]);
@@ -411,6 +418,44 @@ impl XServer {
         set.unwrap().check().unwrap();
     }
 
+    /// The windows on the screen that the window manager has to leave alone.
+    fn unmanaged(&self) -> Vec<u32> {
+        let mut all = self
+            .x
+            .query_tree(self.root)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .children;
+        all.retain(|id| {
+            // One can be gone by now.
+            let reply = self.x.get_window_attributes(*id).unwrap().reply();
+            reply.is_ok_and(|a| a.override_redirect && a.map_state == MapState::VIEWABLE)
+        });
+        all
+    }
+
+    /// The lines of the border: x, y, width and height, in that order.
+    fn border(&self) -> Vec<[i32; 4]> {
+        let place = |id| {
+            let g = self.x.get_geometry(id).unwrap().reply().ok()?;
+            Some([g.x.into(), g.y.into(), g.width.into(), g.height.into()])
+        };
+        let mut lines: Vec<_> = self.unmanaged().into_iter().filter_map(place).collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// Wait until the border has these lines.
+    fn wait_for_border(&self, lines: &[[i32; 4]]) {
+        let start = Instant::now();
+        while self.border() != lines {
+            let waited = start.elapsed() < Duration::from_secs(10);
+            assert!(waited, "{:?} instead of {lines:?}", self.border());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// What the window manager was asked: the request, the window and the first
     /// number with it.
     fn requests(&self) -> Vec<(String, u32, u32)> {
@@ -493,4 +538,121 @@ fn x11_asks_the_window_manager_for_the_window_with_the_marker() {
     // Its window has closed.
     server.x.destroy_window(session).unwrap().check().unwrap();
     assert_eq!(focus(), (false, NO_WINDOW.into()));
+}
+
+#[test]
+fn x11_shows_a_border_that_goes_along_with_the_window() {
+    const NO_BORDER: &[[i32; 4]] = &[];
+    let Some(server) = XServer::start() else {
+        return;
+    };
+    let (x, root) = (&server.x, server.root);
+    let home = Home::new("x11-border");
+    let config = home.0.join(".config/claude-focus");
+    std::fs::create_dir_all(&config).unwrap();
+    let set_time = |ms| {
+        let text = format!("notification_timeout_ms = {ms}\n");
+        std::fs::write(config.join("config.toml"), text).unwrap();
+    };
+    let focus = || {
+        let result = home.focus_with(&[("DISPLAY", &server.display)]);
+        assert_eq!(result, (true, String::new()));
+    };
+    let set_active = |id| server.set(root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[id]);
+
+    let active = server.atom("_NET_ACTIVE_WINDOW");
+    server.set(root, "_NET_SUPPORTED", AtomEnum::ATOM, &[active]);
+    server.set(root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, &[0]);
+    // Below a panel.
+    let area = [0, 30, 800, 570];
+    server.set(root, "_NET_WORKAREA", AtomEnum::CARDINAL, &area);
+    // The frame has an edge of 10 around it that can't be seen.
+    let frame = server.window(root, (90, 90), (220, 240));
+    let session = server.window(frame, (10, 30), (200, 200));
+    let extents = [0, 0, 20, 0];
+    server.set(session, "_NET_FRAME_EXTENTS", AtomEnum::CARDINAL, &extents);
+    server.title(session, TITLE);
+    let other = server.window(root, (500, 300), (200, 200));
+    server.title(other, OTHER);
+    let stack = |windows: &[u32]| {
+        let list = "_NET_CLIENT_LIST_STACKING";
+        server.set(root, list, AtomEnum::WINDOW, windows);
+    };
+    stack(&[session, other]);
+
+    // The border lasts for the time that is set, and the command doesn't wait.
+    set_active(other);
+    set_time(700);
+    focus();
+    // The window with its title bar is at (100, 100), and 200 by 220.
+    let around = [
+        [97, 97, 3, 226],
+        [97, 97, 206, 3],
+        [97, 320, 206, 3],
+        [300, 97, 3, 226],
+    ];
+    server.wait_for_border(&around);
+    server.wait_for_border(NO_BORDER);
+
+    set_time(60_000);
+    focus();
+    server.wait_for_border(&around);
+    // It's green, and clicks go through it.
+    let image = x.get_image(ImageFormat::Z_PIXMAP, root, 98, 98, 1, 1, u32::MAX);
+    let image = image.unwrap().reply().unwrap();
+    assert_eq!(image.data[..3], [0x41, 0xff, 0x00]);
+    x.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 98, 98)
+        .unwrap();
+    let pointer = x.query_pointer(root).unwrap().reply().unwrap();
+    assert_eq!((pointer.root_x, pointer.child), (98, frame));
+
+    // In the corner below the panel there is no room for it around the window.
+    let to_corner = ConfigureWindowAux::new().x(-10).y(20);
+    x.configure_window(frame, &to_corner).unwrap();
+    server.wait_for_border(&[
+        [0, 30, 3, 223],
+        [0, 30, 203, 3],
+        [0, 250, 203, 3],
+        [200, 30, 3, 223],
+    ]);
+    let back = ConfigureWindowAux::new().x(90).y(90);
+    x.configure_window(frame, &back).unwrap();
+    server.wait_for_border(&around);
+
+    // Without knowing what a panel covers, it stays inside the window.
+    let work_area = server.atom("_NET_WORKAREA");
+    x.delete_property(root, work_area).unwrap();
+    server.wait_for_border(&[
+        [100, 100, 3, 220],
+        [100, 100, 200, 3],
+        [100, 317, 200, 3],
+        [297, 100, 3, 220],
+    ]);
+    server.set(root, "_NET_WORKAREA", AtomEnum::CARDINAL, &area);
+    server.wait_for_border(&around);
+
+    // It hides with the window: on another desktop, minimized, or behind
+    // another one or a lock screen.
+    server.set(root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, &[1]);
+    server.set(session, "_NET_WM_DESKTOP", AtomEnum::CARDINAL, &[0]);
+    server.wait_for_border(NO_BORDER);
+    server.set(root, "_NET_CURRENT_DESKTOP", AtomEnum::CARDINAL, &[0]);
+    server.wait_for_border(&around);
+    x.unmap_window(frame).unwrap();
+    server.wait_for_border(NO_BORDER);
+    x.map_window(frame).unwrap();
+    server.wait_for_border(&around);
+    let over_it = ConfigureWindowAux::new().x(200).y(200);
+    x.configure_window(other, &over_it).unwrap();
+    server.wait_for_border(NO_BORDER);
+    set_active(session);
+    server.wait_for_border(&around);
+    let lock_screen = server.window(root, (0, 0), (800, 600));
+    server.wait_for_border(NO_BORDER);
+    x.destroy_window(lock_screen).unwrap();
+    server.wait_for_border(&around);
+
+    // And it goes when the window does, long before its time is over.
+    x.destroy_window(frame).unwrap();
+    server.wait_for_border(NO_BORDER);
 }
