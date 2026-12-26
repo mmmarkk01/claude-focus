@@ -159,7 +159,7 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
         → sends desktop notification via notify-send, unless you're looking at that session
         → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay),
           unless there was just another alert
-        → always exits 0 (never blocks Claude Code)
+        → always exits 0, after 4 seconds at most (never blocks Claude Code)
 ```
 
 ### Architecture

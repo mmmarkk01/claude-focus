@@ -17,7 +17,7 @@ const USAGE: &str = "usage:\n  \
 
 /// The tracking hooks take milliseconds. This is so that they can never hold up
 /// Claude.
-const TRACKING_TIMEOUT_SECS: u32 = 5;
+pub const TRACKING_TIMEOUT_SECS: u64 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct HooksCmd {
