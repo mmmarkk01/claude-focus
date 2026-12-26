@@ -159,8 +159,9 @@ class PrefsUi {
         this._intervalRow = this._secondsRow('alert_interval_ms', [0, 600, 1], 'Raise and ring again after',
             'Seconds. Until then, other alerts of the same kind only show a banner.');
         alerts.add(this._intervalRow);
-        this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1],
-            'Banner timeout', 'Seconds the notification stays up');
+        // The banner gets this timeout too, but GNOME ignores it.
+        this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1], 'Flash the border for',
+            'Seconds. How long the banner stays is up to GNOME.');
         alerts.add(this._timeoutRow);
 
         this._soundRow = new Adw.SwitchRow({title: 'Play sound'});
