@@ -10,7 +10,10 @@ updates:
       prefix: build
       include: scope
     groups:
-      # Major versions get a pull request each.
+      # Together, so that `config set` and the alerts keep reading the file alike.
+      toml:
+        patterns: [toml, toml_edit]
+      # Other major versions get a pull request each.
       cargo:
         update-types: [minor, patch]
 
