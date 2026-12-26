@@ -792,8 +792,8 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     let problem = match detect_focuser().focus(&target) {
         FocusOutcome::Raised | FocusOutcome::AlreadyFocused => return Ok(()),
         FocusOutcome::NotFound => "couldn't find that session's terminal window".into(),
-        FocusOutcome::Unavailable => {
-            "the GNOME extension didn't answer (see `claude-focus doctor`)".into()
+        FocusOutcome::Unavailable(name) => {
+            format!("{name} didn't answer (see `claude-focus doctor`)")
         }
         FocusOutcome::NotAsked(missing) => format!("can't raise the window: {missing}"),
     };

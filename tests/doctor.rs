@@ -39,8 +39,8 @@ fn stub(dir: &Path, name: &str, mode: u32) {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod stub");
 }
 
-/// The binary with nothing in its environment but these. `desktop` is
-/// `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
+/// The binary with nothing in its environment but these, in a Wayland session.
+/// `desktop` is `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
 fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claude-focus"));
     cmd.args(args)
@@ -49,6 +49,7 @@ fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_RUNTIME_DIR", home) // or `list` cleans up the real session files
         .env("DBUS_SESSION_BUS_ADDRESS", common::address(home))
+        .env("WAYLAND_DISPLAY", "wayland-0")
         .env("PATH", std::env::join_paths(path).expect("join PATH"));
     if let Some(d) = desktop {
         cmd.env("XDG_CURRENT_DESKTOP", d);
@@ -354,27 +355,24 @@ fn an_installed_sound_player_is_named_even_while_sound_is_off() {
 /// Doctor's desktop row for this `mode` and `XDG_CURRENT_DESKTOP`.
 fn desktop_rows(home: &Path, mode: &str, desktop: Option<&str>) -> Vec<String> {
     write_config(home, &format!("mode = \"{mode}\"\n"));
-    rows(
-        &claude_focus(home, &[home], desktop, &["doctor"]),
-        "desktop is",
-    )
+    let out = claude_focus(home, &[home], desktop, &["doctor"]);
+    [rows(&out, "desktop is"), rows(&out, "auto-focus works")].concat()
 }
 
 #[test]
-fn another_desktop_warns_that_auto_focus_is_off() {
+fn a_desktop_without_a_backend_warns_that_auto_focus_is_off() {
     let dir = TestDir::new("desktop-other");
-    assert_eq!(
-        desktop_rows(&dir, "both", Some("KDE")),
-        ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
-    );
-    assert_eq!(
-        desktop_rows(&dir, "both", Some("Budgie:GNOME")),
-        ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"Budgie:GNOME\""]
-    );
+    const OFF: &str = "[WARN] auto-focus works on this desktop | auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP";
+    for other in ["Hyprland", "Budgie:GNOME"] {
+        assert_eq!(
+            desktop_rows(&dir, "both", Some(other)),
+            [format!("{OFF} is \"{other}\"")]
+        );
+    }
     for unset in [None, Some("")] {
         assert_eq!(
             desktop_rows(&dir, "both", unset),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP isn't set"]
+            [format!("{OFF} isn't set")]
         );
     }
 }
@@ -383,8 +381,8 @@ fn another_desktop_warns_that_auto_focus_is_off() {
 fn focus_only_fails_where_it_makes_alerts_do_nothing() {
     let dir = TestDir::new("desktop-focus-only");
     assert_eq!(
-        desktop_rows(&dir, "focus-only", Some("KDE")),
-        ["[FAIL] desktop is GNOME | fix: claude-focus config set mode notify-only — alerts do nothing now, because auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+        desktop_rows(&dir, "focus-only", Some("Hyprland")),
+        ["[FAIL] auto-focus works on this desktop | fix: claude-focus config set mode notify-only — alerts do nothing now, because auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP is \"Hyprland\""]
     );
     assert_eq!(
         desktop_rows(&dir, "focus-only", Some("GNOME")),
@@ -404,9 +402,24 @@ fn gnome_gets_no_desktop_warning() {
 }
 
 #[test]
+fn another_backend_is_asked_whether_it_answers() {
+    let dir = TestDir::new("desktop-kwin");
+    let row = || desktop_rows(&dir, "both", Some("KDE")).join("\n");
+    let no_bus = row();
+    assert!(
+        no_bus.starts_with("[FAIL] auto-focus works on this desktop (KWin) | fix: "),
+        "{no_bus}"
+    );
+    common::with_kwin(&dir, &[]);
+    assert_eq!(row(), "[PASS] auto-focus works on this desktop (KWin)");
+}
+
+#[test]
 fn notifications_only_gets_no_desktop_warning() {
     let dir = TestDir::new("desktop-notify-only");
-    assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
+    for desktop in ["KDE", "Hyprland"] {
+        assert_eq!(desktop_rows(&dir, "notify-only", Some(desktop)), [""; 0]);
+    }
 }
 
 #[test]

@@ -19,4 +19,16 @@ export default [
         files: ['extension/extension.js', 'extension/highlight.js', 'extension/waitingMenu.js'],
         languageOptions: {globals: {global: 'readonly'}},
     },
+    {
+        // Runs inside KWin; its first comment tells where these come from.
+        files: ['src/kwin.js'],
+        languageOptions: {
+            globals: {
+                workspace: 'readonly',
+                callDBus: 'readonly',
+                caller: 'readonly',
+                wanted: 'readonly',
+            },
+        },
+    },
 ];

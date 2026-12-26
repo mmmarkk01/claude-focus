@@ -6,9 +6,13 @@ use crate::claude_settings::ClaudeSettings;
 use crate::config::{config_path, read_text, Config, Mode};
 use crate::dbus::{self, IFACE};
 use crate::dirs;
-use crate::focus::{current_desktop, is_gnome, needs_gnome, on_path};
+use crate::focus::{on_path, Backend};
+use crate::kwin::KWin;
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
+use crate::sway::Sway;
+use crate::windows::{self, Desktop};
+use crate::x11::X11;
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
@@ -83,17 +87,26 @@ impl fmt::Display for Check {
 
 pub fn run() {
     outln!("claude-focus doctor\n");
-    // Group by group, because asking the extension can take a while.
+    // Group by group, because asking the desktop can take a while.
     let (config, parses) = check_config_file();
-    let desktop = current_desktop();
     print(&[parses]);
-    print(&check_settings(&config, desktop.as_deref()));
+    print(&check_settings(&config));
     if config.mode.notifies() {
         print(&check_programs(&config));
     }
-    if config.mode.focuses() && is_gnome(desktop.as_deref()) {
-        print(&check_extension());
-        print(&[check_extension_enabled()]);
+    // Unless the user chose notifications only.
+    if config.mode.focuses() {
+        match Backend::detect() {
+            Ok(Backend::GnomeShell) => {
+                print(&[Check::pass("desktop is GNOME")]);
+                print(&check_extension());
+                print(&[check_extension_enabled()]);
+            }
+            Ok(Backend::Sway) => print(&[check_desktop::<Sway>()]),
+            Ok(Backend::KWin) => print(&[check_desktop::<KWin>()]),
+            Ok(Backend::X11) => print(&[check_desktop::<X11>()]),
+            Err(missing) => print(&[no_auto_focus(&missing, config.mode)]),
+        }
     }
     print(&check_hooks(&config));
 }
@@ -126,7 +139,7 @@ fn check_config_file() -> (Config, Check) {
 }
 
 /// What the settings ask for, and whether that can work here.
-fn check_settings(config: &Config, current_desktop: Option<&str>) -> Vec<Check> {
+fn check_settings(config: &Config) -> Vec<Check> {
     // Master switch: off is a deliberate choice, so it's a warning, not a fail.
     let mut checks = vec![Check::warn_unless(
         config.enabled,
@@ -170,21 +183,14 @@ fn check_settings(config: &Config, current_desktop: Option<&str>) -> Vec<Check> 
             format!("{e}. Set it, for example: claude-focus config set quiet_hours 22:00-08:00"),
         ));
     }
-    // The desktop allows auto-focus, unless the user chose notifications only.
-    if config.mode.focuses() {
-        checks.push(check_desktop(current_desktop, config.mode));
-    }
     checks
 }
 
-/// On any other desktop than GNOME, alerts don't try to raise the window. That
-/// can be fine, unless raising it is all that `mode` has them do.
-fn check_desktop(current_desktop: Option<&str>, mode: Mode) -> Check {
-    const LABEL: &str = "desktop is GNOME";
-    if is_gnome(current_desktop) {
-        return Check::pass(LABEL);
-    }
-    let off = format!("auto-focus is off: {}", needs_gnome(current_desktop));
+/// Without a backend, alerts don't try to raise the window. That can be fine,
+/// unless raising it is all that `mode` has them do.
+fn no_auto_focus(missing: &str, mode: Mode) -> Check {
+    const LABEL: &str = "auto-focus works on this desktop";
+    let off = format!("auto-focus is off: {missing}");
     if mode.notifies() {
         Check::warn(LABEL, off)
     } else {
@@ -194,6 +200,15 @@ fn check_desktop(current_desktop: Option<&str>, mode: Mode) -> Check {
                 "claude-focus config set mode notify-only — alerts do nothing now, because {off}"
             ),
         )
+    }
+}
+
+/// Whether the desktop lets us look for the terminal's window.
+fn check_desktop<D: Desktop>() -> Check {
+    let label = format!("auto-focus works on this desktop ({})", D::NAME);
+    match windows::check::<D>() {
+        Ok(()) => Check::pass(label),
+        Err(e) => Check::fail(label, format!("{e:#}")),
     }
 }
 

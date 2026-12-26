@@ -8,7 +8,7 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 
 1. **Send a desktop notification** with a contextual title that includes the project directory (e.g. "Claude Code — Permission Required · my-project"), so you can tell which session needs attention when several are running
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere. This is off by default: turn it on with `claude-focus config set play_sound true`
-3. **Bring the terminal to the foreground** and flash a green border around it (auto-focus, requires GNOME Shell extension — see below)
+3. **Bring the terminal to the foreground** (auto-focus) on GNOME, KDE Plasma, Sway and any desktop on X11, and on GNOME flash a green border around it (see [Supported desktops](#supported-desktops))
 
 ![An alert: a banner says that Claude Code needs permission in my-project, the session's terminal is in front with a green border around it, and the top bar shows that one session waits](https://raw.githubusercontent.com/mmmarkk01/claude-focus/staging/docs/images/alert.png)
 
@@ -27,14 +27,14 @@ short mark to the terminal's title while Claude waits for you:
 | working | `◐ Fix login bug` |
 | waiting for you | `✳ Fix login bug [cf:1a2b3c4d]` |
 
-- The mark is the start of the session id. The GNOME extension raises the window
-  that has it in its title.
+- The mark is the start of the session id. claude-focus raises the window that has
+  it in its title.
 - When Claude goes on, it writes its own title again and the mark is gone.
 - Claude Code sets the title for claude-focus (a hook's `terminalSequence`
   output), so there is nothing to add to your shell.
 - If no title has the mark, for example because Claude runs in a background tab,
-  claude-focus raises the window you last typed to that session in. This needs
-  [the list of waiting sessions](#which-sessions-are-waiting), which is on by default.
+  claude-focus raises the window you last typed to that session in. This needs GNOME
+  and [the list of waiting sessions](#which-sessions-are-waiting), which is on by default.
 - If it doesn't know that window either, for example right after you log in, it
   raises the terminal window you used last, which can be the wrong one.
 - Right after an update, GNOME Shell keeps running the old extension until you
@@ -152,7 +152,8 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
         → adds the mark to the terminal's title
-        → attempts auto-focus via GNOME Shell extension (D-Bus), unless there was just another alert
+        → attempts auto-focus via the GNOME Shell extension, KWin, Sway or X11, unless there was
+          just another alert
         → sends desktop notification via notify-send, unless you're looking at that session
         → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay),
           unless there was just another alert
@@ -173,10 +174,10 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
                           ┌──────────────┘   │   └──────────────┐
                           ▼                  ▼                  ▼
                     ┌───────────┐    ┌──────────────┐    ┌─────────────┐
-                    │  D-Bus →  │    │ notify-send  │    │ sound player│
-                    │  GNOME    │    │ (desktop     │    │ (pw-play or │
-                    │  Shell    │    │  notification│    │  another)   │
-                    │  Extension│    │  )           │    │             │
+                    │ GNOME     │    │ notify-send  │    │ sound player│
+                    │ extension,│    │ (desktop     │    │ (pw-play or │
+                    │ KWin, Sway│    │  notification│    │  another)   │
+                    │ or X11    │    │  )           │    │             │
                     └───────────┘    └──────────────┘    └─────────────┘
                     Auto-focus        Visual alert        Audio alert
 ```
@@ -184,8 +185,27 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus, on Wayland and X11 alike (on Wayland, a program outside the compositor can't raise another program's window).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on GNOME, on Wayland and X11 alike (on Wayland, a program outside the compositor can't raise another program's window). On other desktops the CLI does this itself (see [Supported desktops](#supported-desktops)).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
+
+### Supported desktops
+
+claude-focus picks the way to raise a window by the desktop it runs on. There is nothing to set.
+
+| | GNOME | KDE Plasma on Wayland | Sway | Other desktops on X11 | Other desktops on Wayland |
+|---|---|---|---|---|---|
+| Notification and sound | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Brings the terminal to the front, also from another workspace | ✓ | ✓ | ✓ | ✓ | – |
+| [No alert while you're looking at Claude](#no-alert-while-youre-looking-at-claude) | ✓ | ✓ | ✓ | ✓ | – |
+| Flashing border | ✓ | – | – | – | – |
+| Tile, settings window and [list of waiting sessions](#which-sessions-are-waiting) in the top bar | ✓ | use the command line | use the command line | use the command line | use the command line |
+| Do Not Disturb | no banner and no sound | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays |
+| How | the extension, on Wayland and X11 | a script that KWin runs | Sway's IPC socket | a request to the window manager (`_NET_ACTIVE_WINDOW`) | |
+| Versions | GNOME Shell 45 to 51 | tested with 5.27 and 6.6 | tested with 1.9 | tested with Openbox, Xfwm4 (Xfce), i3, Metacity and KWin | |
+
+- It looks at these in order: `XDG_CURRENT_DESKTOP` names GNOME; `SWAYSOCK` is set; `WAYLAND_DISPLAY` is set (then `XDG_CURRENT_DESKTOP` has to name KDE); `DISPLAY` is set.
+- Budgie and GNOME Flashback name GNOME too, but can't run the extension. They count as other desktops.
+- The X11 support is built in: you don't need `wmctrl` or `xdotool`.
 
 ### Process Tree Walking (tmux-aware)
 
@@ -208,13 +228,15 @@ These limits prevent misuse, but they are not a security boundary. Another progr
 
 claude-focus calls the extension through GNOME Shell's own bus name, `org.gnome.Shell`, and trusts the answer: "already focused" skips the banner and sound. The extension also owns `org.gnome.Shell.Extensions.FocusByPid`, but claude-focus doesn't use it, because GNOME releases it whenever the screen locks and another program could then claim it. A program can still take over `org.gnome.Shell` itself by asking to replace the Shell, and could then receive the focus requests and suppress alerts.
 
+On KDE Plasma, claude-focus trusts whatever owns `org.kde.KWin` in the same way. It gives KWin a small script (`src/kwin.js`) through a file in `$XDG_RUNTIME_DIR/claude-focus/` that only you can read, and removes it right after. On Sway and X11, any program of yours can list and raise windows by itself.
+
 If you give untrusted software access to your session bus (for example a Flatpak app with `--socket=session-bus`), it can make these calls too.
 
 ## Requirements
 
-- **Linux** with GNOME desktop, on Wayland or X11. The extension supports GNOME Shell 45 to 51
+- **Linux** with a desktop. Auto-focus needs GNOME Shell 45 to 51, KDE Plasma, Sway, or any other desktop on X11 (see [Supported desktops](#supported-desktops))
 - **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt). With rustup, the first build downloads the version in `rust-toolchain.toml`, the one that CI and releases use
-- **notify-send** (usually pre-installed on GNOME)
+- **notify-send** (usually pre-installed)
 - A sound player, if you turn on sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
 
@@ -275,9 +297,10 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 ### Post-Install
 
 - **Desktop notifications** work immediately, and so does sound once you [turn it on](#turning-it-onoff-and-configuring-it)
-- **Auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension
+- On GNOME, **auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension
+- On other [supported desktops](#supported-desktops), **auto-focus** works immediately. The installer puts the extension there too, but only GNOME uses it
 
-### Verify the Extension (after re-login)
+### Verify the Extension (GNOME, after re-login)
 
 ```bash
 gnome-extensions info focus-by-pid@claude.local
@@ -595,7 +618,7 @@ This takes its hooks out of Claude Code settings first, and stops if it can't. T
 
 ## Troubleshooting
 
-Start with `claude-focus doctor`. It checks what alerts use in your `mode` and on your desktop: nothing about notifications and sound with `focus-only`, and nothing about the GNOME extension with `notify-only` or outside GNOME. If it finds nothing, the debug log tells what happened.
+Start with `claude-focus doctor`. It checks what alerts use in your `mode` and on your desktop: nothing about notifications and sound with `focus-only`, nothing about auto-focus with `notify-only`, and nothing about the GNOME extension outside GNOME. If it finds nothing, the debug log tells what happened.
 
 ### Debug log
 
@@ -603,7 +626,7 @@ Turn on *Keep a debug log* in Settings ▸ Diagnostics, or run `claude-focus con
 
 - each hook event, and why there was no alert for it
 - the settings, desktop and session type the alert went by
-- the search for the terminal, process by process, and what the GNOME extension answered
+- the search for the terminal, process by process, and what came of raising its window
 - every program that was started or couldn't be, and the errors it printed, on lines without a time (for example `notify-send` without a notification daemon)
 
 What Claude asks or says isn't in it, but session ids, process names and file paths are. Only you can read it, and nothing is sent anywhere. Times are in UTC.
@@ -640,11 +663,14 @@ To log a single session, or when the config file itself is broken, start Claude 
 - With urgency `"low"`, GNOME only adds it to its list of notifications
 
 **Auto-focus not working?**
+- Run `claude-focus doctor`. It tells whether auto-focus works on your desktop, and warns when it doesn't: see [Supported desktops](#supported-desktops). With `mode = focus-only` that's a failure, because alerts then do nothing at all
+- Is your desktop supported, but not recognized? Claude Code has to run with the desktop's own `XDG_CURRENT_DESKTOP`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK`, which it may lack in a tmux server from an earlier login
+
+On GNOME:
 - Log out and back in after installing (required to load the GNOME Shell extension)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
 - Stopped after a distro upgrade? GNOME Shell doesn't load an extension that isn't made for its version, and doesn't say so. `claude-focus doctor` names the running version and tells you to update claude-focus if the installed extension doesn't support it
-- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`. With `focus-only` it's a failure, because alerts then do nothing at all
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -657,7 +683,7 @@ To log a single session, or when the config file itself is broken, start Claude 
 claude-focus/
 ├── LICENSE                     # MIT
 ├── CHANGELOG.md                # What changed in each release (written by release-please)
-├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus) and clippy lints
+├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus, x11rb) and clippy lints
 ├── Makefile                    # Shortcuts for scripts/install.sh and the tests
 ├── rust-toolchain.toml         # The Rust version that CI and releases use
 ├── src/
@@ -674,7 +700,13 @@ claude-focus/
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
-│   ├── dbus.rs                 # D-Bus calls to the GNOME Shell extension (zbus)
+│   ├── dbus.rs                 # GNOME: D-Bus calls to the GNOME Shell extension (zbus)
+│   ├── windows.rs              # Other desktops: which of the windows to raise
+│   ├── kwin.rs                 # KDE Plasma on Wayland: has KWin run kwin.js
+│   ├── kwin.js                 # Lists and raises windows inside KWin, node-tested
+│   ├── sway.rs                 # Sway's IPC socket
+│   ├── x11.rs                  # Any other desktop on X11 (x11rb)
+│   ├── time_limit.rs           # stops waiting for a desktop that doesn't answer
 │   ├── notify.rs               # notify-send + sound player fallback
 │   ├── throttle.rs             # which alerts come too soon after another to raise the window and ring
 │   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
@@ -691,7 +723,7 @@ claude-focus/
 │   ├── doctor.rs               # what `doctor` reports for a given setup
 │   ├── early_alert.rs          # the alert for a prompt that stays open, before Claude Code's notification
 │   ├── extension_contract.rs   # the extension offers the D-Bus methods that the binary calls
-│   ├── focus_cli.rs            # what `focus` says when it can't raise the window
+│   ├── focus_cli.rs            # which window `focus` raises on each desktop, and what it says when it can't
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
@@ -699,10 +731,10 @@ claude-focus/
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
 │   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
-│   ├── extension/*.test.mjs    # `npm test`: cliOutput.js, windowMatch.js and metadata.json in extension/
+│   ├── extension/*.test.mjs    # `npm test`: cliOutput.js, windowMatch.js and metadata.json in extension/, and src/kwin.js
 │   ├── third_party_licenses.rs # the licenses that go in the release tarballs
 │   ├── version_truth.rs        # version-scheme invariants
-│   └── common/mod.rs           # stub programs and a fake session bus for the tests above
+│   └── common/mod.rs           # stub programs, and a fake session bus with GNOME or KWin, for the tests above
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
@@ -727,7 +759,7 @@ claude-focus/
 │   └── musl.txt                # Of the C library in the release binaries (musl 1.2.5's COPYRIGHT)
 ├── release-please-config.json  # Version bump and changelog rules
 ├── .release-please-manifest.json  # Last released version (written by release-please)
-├── package.json                # ESLint and the extension's tests (development only)
+├── package.json                # ESLint and the JavaScript tests (development only)
 ├── eslint.config.js            # ESLint rules
 ├── CONTRIBUTING.md             # Pull request titles and checks
 └── .github/

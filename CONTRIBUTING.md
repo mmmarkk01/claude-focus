@@ -24,5 +24,7 @@ The `cargo audit` check looks for known vulnerabilities in `Cargo.lock`, each we
 
 - Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `make check`.
 - If you changed anything in `scripts/`, run `shellcheck scripts/*.sh`.
+- `cargo test` tries X11 on a virtual screen, and skips that without `Xvfb` (`sudo apt install xvfb`).
+- If you changed `src/kwin.js`, run `npm ci` once, then `npm run lint` and `npm test`.
 - If you changed anything in `extension/`, run `npm ci` once, then `npm run lint` and `npm test` (Node 22.18 or newer 22.x, or 24 and up), and raise the integer `version` in `extension/metadata.json` by one. release-please doesn't do that for you (see [Versioning](README.md#versioning)).
 - Leave the version in `Cargo.toml` and `Cargo.lock`, the `version-name` in `extension/metadata.json`, `.release-please-manifest.json` and `CHANGELOG.md` alone. The release pull request updates them.
