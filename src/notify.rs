@@ -111,6 +111,11 @@ fn banner_args<'a>(
     ]
 }
 
+/// Below the message while the config file can't be used. The user has to learn
+/// it here, because Claude Code doesn't show what the hook prints.
+const SETTINGS_IGNORED: &str =
+    "Your settings are ignored: claude-focus can't use config.toml. To see why: claude-focus doctor";
+
 /// Show the banner and play the sound, unless DND (as `dnd` finds) or quiet
 /// hours silence them. `dnd` is `None` for `test`, which always alerts.
 pub fn send_notification(
@@ -128,17 +133,21 @@ pub fn send_notification(
 
     let banner = notification_type.banner();
     let title = title_with_project(banner.title, cwd);
-    let body = if message.is_empty() {
+    let mut body = if message.is_empty() {
         banner.message
     } else {
         message
-    };
+    }
+    .to_string();
+    if config.file_ignored {
+        body = format!("{body}\n{SETTINGS_IGNORED}");
+    }
     let timeout_ms = config.notification_timeout_ms.to_string();
     let _ = start_detached(Command::new("notify-send").args(banner_args(
         banner.urgency,
         &timeout_ms,
         &title,
-        body,
+        &body,
     )));
 
     if config.play_sound {

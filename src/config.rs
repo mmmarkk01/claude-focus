@@ -56,6 +56,10 @@ pub struct Config {
     pub check_for_updates: bool,
     /// Write down what alerts do (see `debug_log.rs`).
     pub debug_log: bool,
+    /// Not a setting: whether these are the defaults because the user's file
+    /// can't be used. Alerts then say so.
+    #[serde(skip)]
+    pub file_ignored: bool,
 }
 
 impl Default for Config {
@@ -77,6 +81,7 @@ impl Default for Config {
             waiting_details: true,
             check_for_updates: true,
             debug_log: false,
+            file_ignored: false,
         }
     }
 }
@@ -121,12 +126,15 @@ impl Config {
     }
 
     /// The user's settings, or the defaults when there are none. Also the
-    /// defaults when the file can't be used, but that is said on stderr: alerts
-    /// may then do what the user turned off.
+    /// defaults when the file can't be used, but that is said on stderr and in
+    /// each alert, which may then do what the user turned off.
     pub fn load() -> Self {
         Self::load_file().unwrap_or_else(|e| {
             errln!("claude-focus: using the default settings: {e:#}");
-            Self::default()
+            Self {
+                file_ignored: true,
+                ..Self::default()
+            }
         })
     }
 

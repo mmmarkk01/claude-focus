@@ -537,6 +537,10 @@ To log a single session, or when the config file itself is broken, start Claude 
 **Nothing happens at all?**
 - Check it isn't switched off: `claude-focus config` should show `enabled = true` (turn it on with `claude-focus on` or the Quick Settings tile). `claude-focus doctor` warns when it's off.
 
+**Your settings are ignored?**
+- A mistake anywhere in `config.toml` puts every setting back to its default until you fix it, so that you don't miss alerts. Each alert says so, and the Quick Settings tile shows *Config error*
+- `claude-focus doctor` and the settings window name the line and what's wrong with it
+
 **No Claude Focus tile in Quick Settings?**
 - Log out and back in after installing or updating the extension
 - Check for errors: `journalctl /usr/bin/gnome-shell -b | grep claude-focus` — if the tile fails to load, auto-focus keeps working
