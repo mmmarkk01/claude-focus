@@ -9,7 +9,8 @@ mode = "both"
 # Available: permission_prompt, idle_prompt, auth_success, elicitation_dialog
 notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 
-# Desktop notification timeout (ms)
+# How long the border around the window flashes (ms). Also the timeout of the
+# banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
 # How long a permission prompt, question or plan may stay open before the alert
