@@ -187,7 +187,7 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
 **Three components:**
 
 - **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
-- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Required for auto-focus on GNOME, on Wayland and X11 alike (on Wayland, a program outside the compositor can't raise another program's window). On other desktops the CLI does this itself (see [Supported desktops](#supported-desktops)).
+- **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Auto-focus on GNOME goes through it. On Wayland it can't do without, because a program outside the compositor can't raise another program's window there. On X11 it [can](#gnome-without-the-extension). On other desktops the CLI does this itself (see [Supported desktops](#supported-desktops)).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
 ### Supported desktops
@@ -202,14 +202,22 @@ claude-focus picks the way to raise a window by the desktop it runs on. There is
 | Flashing border | ✓ | ✓ | ✓ | ✓ | – |
 | Tile, settings window and [list of waiting sessions](#which-sessions-are-waiting) in the top bar | ✓ | use the command line | use the command line | use the command line | use the command line |
 | Do Not Disturb | no banner and no sound | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays | up to the desktop; sound still plays |
-| How | the extension, on Wayland and X11 | a script that KWin runs | Sway's IPC socket | a request to the window manager (`_NET_ACTIVE_WINDOW`) | |
-| Versions | GNOME Shell 45 to 51 | tested with 5.27 and 6.6 | tested with 1.9 | tested with Openbox, Xfwm4 (Xfce), i3, Metacity and KWin | |
+| How | the extension, or on X11 [without it](#gnome-without-the-extension) too | a script that KWin runs | Sway's IPC socket | a request to the window manager (`_NET_ACTIVE_WINDOW`) | |
+| Versions | GNOME Shell 45 to 51, on X11 older ones too | tested with 5.27 and 6.6 | tested with 1.9 | tested with Openbox, Xfwm4 (Xfce), Marco (MATE), Muffin (Cinnamon), i3, Metacity and KWin | |
 
 - It looks at these in order: `XDG_CURRENT_DESKTOP` names GNOME; `SWAYSOCK` is set; `WAYLAND_DISPLAY` is set (then `XDG_CURRENT_DESKTOP` has to name KDE); `DISPLAY` is set.
 - Budgie and GNOME Flashback name GNOME too, but can't run the extension. They count as other desktops.
 - The X11 support is built in: you don't need `wmctrl` or `xdotool`.
 - The border goes along with the window, and clicks go through it. It's gone when the window closes, and hidden while that is minimized or on another workspace. On GNOME, a window in front of the terminal covers the border too. Elsewhere the border is on top of all windows, so it hides when you go to a window in front of the terminal.
-- Change its look with `border_color` and `border_width`, or in the settings window. The width follows the scaling of your display, except on X11 without GNOME. After an update from a version without these settings, GNOME shows the default border until you log out and back in.
+- Change its look with `border_color` and `border_width`, or in the settings window. The width follows the scaling of your display, except on X11 without the GNOME extension. After an update from a version without these settings, GNOME shows the default border until you log out and back in.
+
+#### GNOME without the extension
+
+GNOME Shell can't run the extension before version 45, and otherwise only does so once you've logged out and back in after installing. Without it on X11, claude-focus raises the window as it does on [other desktops on X11](#supported-desktops): with the flashing border, and without an alert while you're looking at Claude. The tile, the settings window and the list of waiting sessions do need the extension, so use the command line for those.
+
+This also goes for an extension that you've switched off yourself. If you don't want auto-focus, use `claude-focus config set mode notify-only`.
+
+On Wayland, only the notification and the sound work without the extension.
 
 ### Process Tree Walking (tmux-aware)
 
@@ -238,7 +246,7 @@ If you give untrusted software access to your session bus (for example a Flatpak
 
 ## Requirements
 
-- **Linux** with a desktop. Auto-focus needs GNOME Shell 45 to 51, KDE Plasma, Sway, or any other desktop on X11 (see [Supported desktops](#supported-desktops))
+- **Linux** with a desktop. Auto-focus needs any desktop on X11, or on Wayland GNOME Shell 45 to 51, KDE Plasma or Sway (see [Supported desktops](#supported-desktops))
 - **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt). With rustup, the first build downloads the version in `rust-toolchain.toml`, the one that CI and releases use
 - **notify-send** (usually pre-installed)
 - A sound player, if you turn on sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
@@ -301,7 +309,7 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 ### Post-Install
 
 - **Desktop notifications** work immediately, and so does sound once you [turn it on](#turning-it-onoff-and-configuring-it)
-- On GNOME, **auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension
+- On GNOME, **auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension. On X11, auto-focus [works without it](#gnome-without-the-extension)
 - On other [supported desktops](#supported-desktops), **auto-focus** works immediately. The installer puts the extension there too, but only GNOME uses it
 
 ### Verify the Extension (GNOME, after re-login)
@@ -677,10 +685,10 @@ To log a single session, or when the config file itself is broken, start Claude 
 - Is your desktop supported, but not recognized? Claude Code has to run with the desktop's own `XDG_CURRENT_DESKTOP`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK`, which it may lack in a tmux server from an earlier login
 
 On GNOME:
-- Log out and back in after installing (required to load the GNOME Shell extension)
+- Log out and back in after installing (required to load the GNOME Shell extension, which auto-focus needs on Wayland)
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
-- Stopped after a distro upgrade? GNOME Shell doesn't load an extension that isn't made for its version, and doesn't say so. `claude-focus doctor` names the running version and tells you to update claude-focus if the installed extension doesn't support it
+- Stopped after a distro upgrade? GNOME Shell doesn't load an extension that isn't made for its version, and doesn't say so. `claude-focus doctor` names the running version, and says what to update if the installed extension doesn't support it
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
@@ -711,6 +719,7 @@ claude-focus/
 │   ├── process_tree.rs         # /proc walker to find terminal PID (tmux-aware)
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # GNOME: D-Bus calls to the GNOME Shell extension (zbus)
+│   ├── gnome_x11.rs            # GNOME on X11 without the extension
 │   ├── windows.rs              # Other desktops: which of the windows to raise
 │   ├── kwin.rs                 # KDE Plasma on Wayland: has KWin run these two scripts
 │   ├── kwin.js                 # Lists and raises windows inside KWin, node-tested

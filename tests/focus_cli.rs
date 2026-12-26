@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -93,8 +93,16 @@ impl Home {
 
     /// The same with these variables for the desktop.
     fn focus_with(&self, env: &[(&str, &str)]) -> (bool, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_claude-focus"))
-            .args(["focus", "abc"])
+        let out = self.run(&["focus", "abc"], env);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_claude-focus"))
+            .args(args)
             .env_clear()
             .env("HOME", &self.0)
             .env("XDG_CONFIG_HOME", self.0.join(".config"))
@@ -103,11 +111,7 @@ impl Home {
             .env("PATH", &self.0)
             .envs(env.iter().copied())
             .output()
-            .expect("run claude-focus");
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
+            .expect("run claude-focus")
     }
 }
 
@@ -538,6 +542,115 @@ fn x11_asks_the_window_manager_for_the_window_with_the_marker() {
     // Its window has closed.
     server.x.destroy_window(session).unwrap().check().unwrap();
     assert_eq!(focus(), (false, NO_WINDOW.into()));
+}
+
+/// GNOME on X11, where the extension isn't always there.
+#[test]
+fn gnome_on_x11_does_without_the_extension() {
+    let Some(server) = XServer::start() else {
+        return;
+    };
+    let root = server.root;
+    let active = server.atom("_NET_ACTIVE_WINDOW");
+    server.set(root, "_NET_SUPPORTED", AtomEnum::ATOM, &[active]);
+    let other = server.window(root, (400, 300), (100, 100));
+    server.title(other, OTHER);
+    let session = server.window(root, (100, 100), (200, 200));
+    server.title(session, TITLE);
+    let windows = [session, other];
+    let list = "_NET_CLIENT_LIST_STACKING";
+    server.set(root, list, AtomEnum::WINDOW, &windows);
+    let set_active = |id| server.set(root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[id]);
+    let env = [
+        ("DISPLAY", &*server.display),
+        ("XDG_CURRENT_DESKTOP", "GNOME"),
+    ];
+    let ok = (true, String::new());
+    let raise = [("_NET_ACTIVE_WINDOW".to_string(), session, 2)];
+
+    // Nobody but the extension is asked while that answers, whatever it says.
+    let home = Home::new("gnome-x11-extension");
+    common::with_extension(&home.0, NOT_FOUND);
+    set_active(other);
+    assert_eq!(home.focus_with(&env), (false, NO_WINDOW.into()));
+    assert_eq!(server.requests(), []);
+
+    let home = Home::new("gnome-x11");
+    let calls = common::without_extension_but_overview(&home.0, false);
+    assert_eq!(home.focus_with(&env), ok);
+    assert_eq!(server.requests(), raise);
+    server.wait_for_border(&[
+        [100, 100, 3, 200],
+        [100, 100, 200, 3],
+        [100, 297, 200, 3],
+        [297, 100, 3, 200],
+    ]);
+    set_active(session);
+    assert_eq!(home.focus_with(&env), ok);
+    assert_eq!(server.requests(), []);
+    assert_eq!(calls.list(), [""; 0]);
+
+    // On Wayland, X11 only has the windows of older programs.
+    let on_wayland = [&env[..], &[("WAYLAND_DISPLAY", "wayland-0")]].concat();
+    assert_eq!(home.focus_with(&on_wayland), (false, NO_ANSWER.into()));
+
+    // The overview covers the window, and has to go first.
+    let home = Home::new("gnome-x11-overview");
+    let calls = common::without_extension_but_overview(&home.0, true);
+    assert_eq!(home.focus_with(&env), ok);
+    assert_eq!(server.requests(), raise);
+    assert_eq!(calls.list(), ["OverviewActive = false"]);
+
+    // `doctor` says what does and doesn't work, on Wayland too.
+    let rows = |env| {
+        let out = home.run(&["doctor"], env).stdout;
+        let out = String::from_utf8(out).unwrap();
+        let (_, rows) = out.split_once("  [PASS] desktop is GNOME\n").unwrap();
+        rows.split_once("  [FAIL] Notification hook")
+            .unwrap()
+            .0
+            .to_string()
+    };
+    const RELOGIN: &str =
+        "log out/in or restart GNOME Shell to load the extension (GNOME Shell 49.1 is running)";
+    const ENABLE: &str = "gnome-extensions enable focus-by-pid@claude.local";
+    assert_eq!(
+        rows(&env),
+        format!(
+            "  [WARN] extension answering on D-Bus
+         {RELOGIN}. Without it auto-focus still works, but the tile, the settings window and the list of waiting sessions aren't there
+  [WARN] extension enabled
+         {ENABLE}
+  [PASS] auto-focus works on this desktop (X11)
+"
+        )
+    );
+    assert_eq!(
+        rows(&on_wayland),
+        format!(
+            "  [FAIL] extension answering on D-Bus
+         fix: {RELOGIN}
+  [FAIL] extension enabled
+         fix: {ENABLE}
+"
+        )
+    );
+}
+
+/// A Shell that only takes long may still raise the window itself.
+#[test]
+fn gnome_on_x11_leaves_a_slow_extension_to_it() {
+    let Some(server) = XServer::start() else {
+        return;
+    };
+    let home = Home::new("gnome-x11-slow");
+    let _bus = common::hung(&home.0);
+    let env = [
+        ("DISPLAY", &*server.display),
+        ("XDG_CURRENT_DESKTOP", "GNOME"),
+    ];
+    assert_eq!(home.focus_with(&env), (false, NO_ANSWER.into()));
+    assert_eq!(server.requests(), []);
 }
 
 #[test]

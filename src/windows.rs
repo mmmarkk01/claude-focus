@@ -1,6 +1,6 @@
 //! Raising the session's window on a desktop that tells any program which
 //! windows there are, and shows the one that a program asks for. GNOME Shell does
-//! neither, hence the extension.
+//! neither on Wayland, hence the extension.
 
 use std::marker::PhantomData;
 
@@ -62,7 +62,8 @@ fn find<'a, Id>(windows: &'a [Window<Id>], target: &FocusTarget) -> Option<(&'a 
     Some((window, false))
 }
 
-fn raise_target<D: Desktop>(desktop: &mut D, target: &FocusTarget) -> Result<FocusOutcome> {
+/// What `Focuser::focus` does.
+pub fn raise_target<D: Desktop>(desktop: &mut D, target: &FocusTarget) -> Result<FocusOutcome> {
     let windows = desktop.windows()?;
     Ok(match find(&windows, target) {
         None => FocusOutcome::NotFound,
@@ -80,6 +81,12 @@ fn raise_target<D: Desktop>(desktop: &mut D, target: &FocusTarget) -> Result<Foc
             FocusOutcome::Raised
         }
     })
+}
+
+/// What `Focuser::is_focused` tells.
+pub fn is_target_focused<D: Desktop>(desktop: &mut D, target: &FocusTarget) -> Result<bool> {
+    let windows = desktop.windows()?;
+    Ok(find(&windows, target).is_some_and(|(window, certain)| certain && window.focused))
 }
 
 /// Focus backend for a `Desktop`.
@@ -101,8 +108,7 @@ impl<D: Desktop> Focuser for WindowFocuser<D> {
     fn is_focused(&self, target: &FocusTarget) -> bool {
         let target = target.clone();
         ask(D::NAME, move || {
-            let windows = D::connect()?.windows()?;
-            anyhow::Ok(find(&windows, &target).is_some_and(|(w, certain)| certain && w.focused))
+            is_target_focused(&mut D::connect()?, &target)
         })
         .unwrap_or(false)
     }
