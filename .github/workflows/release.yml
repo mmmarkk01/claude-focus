@@ -29,7 +29,7 @@ jobs:
     name: tag matches Cargo.toml
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
@@ -64,15 +64,15 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install Rust (rust-toolchain.toml says which)
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }}
 
       - name: Install musl tools
         run: |
@@ -108,7 +108,7 @@ jobs:
             "$RUNNER_TEMP/try/claude-focus/install.sh" </dev/null
           "$home/.local/bin/claude-focus" --version
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: claude-focus-${{ matrix.arch }}
           path: dist/*.tar.gz
@@ -123,10 +123,14 @@ jobs:
     concurrency:
       group: release-publish
       cancel-in-progress: false
+    # release-please.yml has to grant these too, or GitHub refuses to start it.
     permissions:
       contents: write
+      # Both for the build provenance.
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -136,6 +140,13 @@ jobs:
         run: |
           sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
           cat SHA256SUMS
+
+      # Proof, for `gh attestation verify`, that this workflow built the tarballs.
+      # SHA256SUMS can't give that: whoever can replace a tarball can replace it too.
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/claude-focus-*-linux.tar.gz
 
       - name: Attach the files and publish
         env:

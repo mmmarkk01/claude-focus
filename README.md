@@ -200,7 +200,7 @@ If you give untrusted software access to your session bus (for example a Flatpak
 ## Requirements
 
 - **Linux** with GNOME desktop, on Wayland or X11. The extension supports GNOME Shell 45 to 51
-- **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt)
+- **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt). With rustup, the first build downloads the version in `rust-toolchain.toml`, the one that CI and releases use
 - **notify-send** (usually pre-installed on GNOME)
 - A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
@@ -218,6 +218,12 @@ curl -fsSLO https://github.com/mmmarkk01/claude-focus/releases/latest/download/S
 sha256sum --check --ignore-missing SHA256SUMS
 tar xzf claude-focus-$ARCH-linux.tar.gz
 ./claude-focus/install.sh
+```
+
+`SHA256SUMS` only shows that the download isn't damaged. To check that this repository's release workflow built it, use the [GitHub CLI](https://cli.github.com) (older releases, 0.5.0 among them, don't have this):
+
+```bash
+gh attestation verify claude-focus-$ARCH-linux.tar.gz --repo mmmarkk01/claude-focus
 ```
 
 The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `pw-play`) still come from your system.
@@ -319,6 +325,7 @@ Releases come from `staging`, and [release-please](https://github.com/googleapis
    - builds static x86_64 and aarch64 binaries
    - packages them with `scripts/package-release.sh`, which adds the licenses of everything compiled into the binary and stops if a crate has none
    - test-installs each tarball with no Rust present
+   - signs a record of where the tarballs were built (build provenance), for `gh attestation verify`
    - attaches the tarballs and `SHA256SUMS`, then publishes the release
 
 Don't push version tags by hand. To choose the version yourself, such as 1.0.0, add `Release-As: 1.0.0` in the merge box, as the last line of the message, below any `Co-authored-by` lines.
@@ -564,6 +571,7 @@ To log a single session, or when the config file itself is broken, start Claude 
 claude-focus/
 ├── LICENSE                     # MIT
 ├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus) and clippy lints
+├── rust-toolchain.toml         # The Rust version that CI and releases use
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
 │   ├── config.rs               # TOML config loading and defaults
@@ -627,8 +635,10 @@ claude-focus/
 ├── eslint.config.js            # ESLint rules
 ├── CONTRIBUTING.md             # Pull request titles and checks
 └── .github/
+    ├── dependabot.yml          # Weekly update PRs: crates, Rust, GitHub Actions
     ├── pull_request_template.md
     └── workflows/
+        ├── audit.yml           # known vulnerabilities in Cargo.lock: weekly, and when it changes
         ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax, lint and tests · shellcheck
         ├── pr-title.yml        # PR titles into staging follow Conventional Commits
         ├── release-please.yml  # on a push to staging: release PR; once merged, tag + draft release

@@ -25,7 +25,7 @@ jobs:
     name: build · test · lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Empty on push and pull_request: the ref that triggered the run.
           ref: ${{ inputs.ref }}
@@ -34,25 +34,23 @@ jobs:
           # uses the origin.)
           persist-credentials: false
 
-      - name: Install Rust (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust (rust-toolchain.toml says which)
+        run: rustup toolchain install --no-self-update
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format check
         run: cargo fmt --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Unit + integration tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Smoke test — release binary exits 0 on a payload
         run: |
@@ -71,7 +69,7 @@ jobs:
 
       # package.json says which Node versions the lint tools support.
       - name: Install Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
 
@@ -97,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 

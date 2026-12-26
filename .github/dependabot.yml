@@ -1,0 +1,37 @@
+# Weekly update pull requests, into the default branch (staging). The prefixes
+# make titles that the `conventional title` check accepts. See CONTRIBUTING.md.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      # Major versions get a pull request each.
+      cargo:
+        update-types: [minor, patch]
+
+  # The version in rust-toolchain.toml. New clippy lints show up here, instead
+  # of in whichever pull request or release comes next.
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+      include: scope
+    groups:
+      # Together, because upload-artifact and download-artifact have to match.
+      actions:
+        patterns: ["*"]
