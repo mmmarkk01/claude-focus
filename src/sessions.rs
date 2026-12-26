@@ -771,14 +771,18 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     use crate::focus::{detect_focuser, session_marker, FocusOutcome, FocusTarget};
     let sessions = load_all();
     let s = find(&sessions, &cmd.session)?;
+    let config = Config::load();
+    let extra = &config.extra_terminals;
     let pid = match &s.tmux {
-        Some(pane) => pane.show()?,
-        None => s.pid.and_then(process_tree::terminal_pid_from),
+        Some(pane) => pane.show(extra)?,
+        None => s
+            .pid
+            .and_then(|pid| process_tree::terminal_pid_from(pid, extra)),
     };
     let target = FocusTarget {
         pid,
         session_marker: session_marker(&s.id),
-        flash: Config::load().flash(),
+        flash: config.flash(),
     };
     if cmd.target_only {
         let v = serde_json::json!({

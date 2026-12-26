@@ -11,6 +11,7 @@ use crate::gnome_x11::GnomeOnX11;
 use crate::kwin::KWin;
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
+use crate::process_tree::{our_terminal, OurTerminal};
 use crate::sway::Sway;
 use crate::windows::{self, Desktop};
 use crate::x11::X11;
@@ -121,7 +122,9 @@ pub fn run(json: bool) -> Result<()> {
     }
     // Unless the user chose notifications only.
     if config.mode.focuses() {
-        match Backend::detect() {
+        let backend = Backend::detect();
+        let can_raise = backend.is_ok();
+        match backend {
             Ok(Backend::GnomeShell { on_x11 }) => {
                 add(vec![Check::pass("desktop is GNOME")]);
                 add(check_gnome(on_x11));
@@ -130,6 +133,10 @@ pub fn run(json: bool) -> Result<()> {
             Ok(Backend::KWin) => add(vec![check_desktop::<KWin>()]),
             Ok(Backend::X11) => add(vec![check_desktop::<X11>()]),
             Err(missing) => add(vec![no_auto_focus(&missing, config.mode)]),
+        }
+        if can_raise {
+            let terminal = our_terminal(&config.extra_terminals);
+            add(check_terminal(terminal).into_iter().collect());
         }
     }
     add(check_hooks(&config));
@@ -225,6 +232,25 @@ fn check_desktop<D: Desktop>() -> Check {
     match windows::check::<D>() {
         Ok(()) => Check::pass(label),
         Err(e) => Check::fail(label, format!("{e:#}")),
+    }
+}
+
+/// Whether we know the terminal that we run in, if we run in one. Its windows are
+/// where alerts look if no title has the session's mark.
+fn check_terminal(terminal: OurTerminal) -> Option<Check> {
+    const LABEL: &str = "terminal recognized";
+    match terminal {
+        OurTerminal::Found { pid, name } => {
+            Some(Check::pass(format!("{LABEL} ({name}, process {pid})")))
+        }
+        OurTerminal::Unknown(above) => Some(Check::warn(
+            LABEL,
+            format!(
+                "without that, only the mark in its title tells which window to raise. If your terminal is one of these, add its name to extra_terminals: {}",
+                above.join(", ")
+            ),
+        )),
+        OurTerminal::None => None,
     }
 }
 
@@ -476,6 +502,17 @@ mod tests {
             Check::fail("a", "b").to_string(),
             "  [FAIL] a\n         fix: b"
         );
+    }
+
+    #[test]
+    fn an_unknown_terminal_is_a_warning_that_names_the_processes() {
+        let row = |terminal| check_terminal(terminal).map(|check| check.to_string());
+        let names = ["zsh", "code", "systemd"].map(String::from).to_vec();
+        assert_eq!(
+            row(OurTerminal::Unknown(names)).unwrap(),
+            "  [WARN] terminal recognized\n         without that, only the mark in its title tells which window to raise. If your terminal is one of these, add its name to extra_terminals: zsh, code, systemd"
+        );
+        assert_eq!(row(OurTerminal::None), None);
     }
 
     /// The label and the note of a warning.

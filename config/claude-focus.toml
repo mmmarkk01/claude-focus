@@ -41,6 +41,11 @@ waiting_list = true
 # it's waiting.
 waiting_details = true
 
+# Terminals that claude-focus doesn't know by itself, by the name of their process.
+# `claude-focus doctor` tells whether it knows yours. Example: ["code"] for the
+# terminal in VS Code.
+extra_terminals = []
+
 # Let the GNOME Quick Settings tile check GitHub for a newer release (about
 # every 6 hours; it sends nothing but the request). `claude-focus update
 # --check` works either way.

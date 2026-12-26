@@ -101,6 +101,16 @@ test('isKnownTerminal: exact names and 15-char truncated ones only', () => {
         assert.ok(!isKnownTerminal(other), other);
 });
 
+test('isKnownTerminal: also the user\'s own additions, by the same rule', () => {
+    const extra = ['code', 'a-terminal-with-a-long-name'];
+    for (const comm of ['code', 'a-terminal-with', 'kitty'])
+        assert.ok(isKnownTerminal(comm, extra), comm);
+    for (const comm of ['', 'cod', 'codes', 'a-terminal-wit', 'firefox'])
+        assert.ok(!isKnownTerminal(comm, extra), comm);
+    // A binary from before the setting reports none.
+    assert.ok(!isKnownTerminal('code', undefined));
+});
+
 test('the title comes first, then the remembered window, then the most recent one', () => {
     // gnome-terminal: one PID for all windows, and the user moved on to another.
     const recent = win('recent', {id: 1, time: 9});

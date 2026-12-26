@@ -129,6 +129,7 @@ claude-focus config set mode notify-only
 claude-focus config set notify_types permission_prompt,idle_prompt
 claude-focus config set quiet_hours 22:00-08:00
 claude-focus config set border_color ff8800
+claude-focus config set extra_terminals code # another terminal, here VS Code's
 claude-focus config unset quiet_hours # back to the default
 claude-focus config get --json        # machine-readable (what the UI reads)
 claude-focus config set debug_log true # log what alerts do (see Troubleshooting)
@@ -221,11 +222,19 @@ On Wayland, only the notification and the sound work without the extension.
 
 ### Process Tree Walking (tmux-aware)
 
-To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from Claude Code's process, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
+To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from Claude Code's process, checking each process name against known terminals (gnome-terminal, GNOME Console, Ptyxis, Ghostty, kitty, alacritty, wezterm, foot, konsole, etc.).
+
+`claude-focus doctor`, run in a terminal, tells whether it knows that one. If not, it lists the names of the processes above it. Add the one that is your terminal, for example:
+
+```bash
+claude-focus config set extra_terminals code   # the terminal in VS Code
+```
+
+Without that, claude-focus still finds the window when its title has the [mark](#right-window-every-time-multiple-sessions). Adding a name can't help if the terminal starts your shell outside of itself, as Ptyxis does when it's installed as a Flatpak: then no process above Claude Code has the window.
 
 If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for each answer from tmux. A visited-PID set prevents infinite cycles.
 
-If you add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
+To add a terminal to the known list, add it in both `src/process_tree.rs` and `extension/windowMatch.js`; a test fails if they differ.
 
 ### Security
 
@@ -233,7 +242,7 @@ The extension listens on your **session bus**, and claude-focus assumes a single
 
 What the extension does limit is what a call can do:
 
-- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `RaiseSession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`, and that one for versions from before `RaiseSession`.
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `RaiseSession`), it only raises windows whose process name is a known terminal or in your `extra_terminals`. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`, and that one for versions from before `RaiseSession`.
 - **By session marker** (`RaiseSession`, `HighlightBySession`, and `IsSessionFocused`, which only tells whether that window is focused), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
 
 These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
@@ -508,6 +517,11 @@ waiting_list = true
 # it's waiting.
 waiting_details = true
 
+# Terminals that claude-focus doesn't know by itself, by the name of their process.
+# `claude-focus doctor` tells whether it knows yours. Example: ["code"] for the
+# terminal in VS Code.
+extra_terminals = []
+
 # Let the GNOME Quick Settings tile check GitHub for a newer release (about
 # every 6 hours; it sends nothing but the request). `claude-focus update
 # --check` works either way.
@@ -550,6 +564,7 @@ debug_log = false
 | `sound_file` | File path | `"/usr/share/sounds/freedesktop/stereo/bell.oga"` | Path to the `.oga` sound file |
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
 | `waiting_details` | `true` / `false` | `true` | Show the command or question in that list |
+| `extra_terminals` | Array of process names | `[]` | [Terminals that claude-focus doesn't know](#process-tree-walking-tmux-aware) by itself |
 | `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
 | `debug_log` | `true` / `false` | `false` | Keep a [debug log](#debug-log) of what every alert does and why |
 | `quiet_hours` | `"HH:MM-HH:MM"` or unset | unset | Suppress banner + sound during this local-time window (auto-focus still runs, when `mode` includes focus); may wrap past midnight |
@@ -686,6 +701,7 @@ To log a single session, or when the config file itself is broken, start Claude 
 **Auto-focus not working?**
 - Run `claude-focus doctor`. It tells whether auto-focus works on your desktop, and warns when it doesn't: see [Supported desktops](#supported-desktops). With `mode = focus-only` that's a failure, because alerts then do nothing at all
 - Is your desktop supported, but not recognized? Claude Code has to run with the desktop's own `XDG_CURRENT_DESKTOP`, `WAYLAND_DISPLAY`, `DISPLAY` and `SWAYSOCK`, which it may lack in a tmux server from an earlier login
+- Does `doctor` warn about *terminal recognized*? Then [add yours](#process-tree-walking-tmux-aware). Run it in the terminal you use for Claude Code: elsewhere it can't tell
 
 On GNOME:
 - Log out and back in after installing (required to load the GNOME Shell extension, which auto-focus needs on Wayland)

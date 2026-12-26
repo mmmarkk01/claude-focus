@@ -448,6 +448,36 @@ fn gnome_gets_no_desktop_warning() {
 }
 
 #[test]
+fn names_the_terminal_that_it_runs_in() {
+    let dir = TestDir::new("terminal");
+    let terminal = dir.join("my-terminal");
+    std::fs::write(&terminal, "#!/bin/sh\necho $$\n\"$@\"\nexit\n").expect("write terminal");
+    std::fs::set_permissions(&terminal, PermissionsExt::from_mode(0o755)).expect("chmod it");
+    let found = |config: &str, desktop: &str| {
+        write_config(&dir, config);
+        let mut cmd = Command::new(&terminal);
+        cmd.args([env!("CARGO_BIN_EXE_claude-focus"), "doctor"])
+            .env_clear()
+            .env("HOME", &*dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", common::address(&dir))
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("XDG_CURRENT_DESKTOP", desktop)
+            .env("PATH", &*dir);
+        let out = cmd.output().expect("run the terminal");
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let pid = out.lines().next().expect("the terminal's PID");
+        let row = format!("[PASS] terminal recognized (my-terminal, process {pid})");
+        rows(&out, "terminal recognized").contains(&row)
+    };
+    let extra = "extra_terminals = [\"my-terminal\"]\n";
+    assert!(found(extra, "GNOME"));
+    assert!(!found("", "GNOME"));
+    // Alerts don't look for the window then.
+    assert!(!found(&format!("mode = \"notify-only\"\n{extra}"), "GNOME"));
+    assert!(!found(extra, "Hyprland"));
+}
+
+#[test]
 fn another_backend_is_asked_whether_it_answers() {
     let dir = TestDir::new("desktop-kwin");
     let row = || desktop_rows(&dir, "both", Some("KDE")).join("\n");

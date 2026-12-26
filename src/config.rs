@@ -60,7 +60,7 @@ pub const TYPE_KEYS: [&str; 4] = ["urgency", "title", "sound", "ignore_dnd"];
 pub const NO_SOUND: &str = "none";
 
 /// All settings but `[notify]`, in the order that `config` shows them.
-pub const KEYS: [&str; 15] = [
+pub const KEYS: [&str; 16] = [
     "enabled",
     "mode",
     "notify_types",
@@ -74,6 +74,7 @@ pub const KEYS: [&str; 15] = [
     "quiet_hours",
     "waiting_list",
     "waiting_details",
+    "extra_terminals",
     "check_for_updates",
     "debug_log",
 ];
@@ -108,6 +109,9 @@ pub struct Config {
     pub waiting_list: bool,
     /// Show what each waiting session asked (the command, the question).
     pub waiting_details: bool,
+    /// The process names of terminals that `process_tree.rs` doesn't know. The
+    /// GNOME extension reads them too, as it only raises windows of terminals.
+    pub extra_terminals: Vec<String>,
     /// Let the GNOME tile check GitHub for a newer release (about every 6
     /// hours). Manual checks (`claude-focus update --check`) work either way.
     pub check_for_updates: bool,
@@ -146,6 +150,7 @@ impl Default for Config {
             quiet_hours: None,
             waiting_list: true,
             waiting_details: true,
+            extra_terminals: Vec::new(),
             check_for_updates: true,
             debug_log: false,
             notify: BTreeMap::new(),
@@ -240,6 +245,15 @@ impl Config {
                 problems.push(format!("notify_types has an {e}"));
             }
         }
+        self.extra_terminals.retain(|name| {
+            let usable = can_be_process_name(name);
+            if !usable {
+                problems.push(format!(
+                    "extra_terminals needs names without a folder, so {name:?} is ignored"
+                ));
+            }
+            usable
+        });
         for (key, value, max) in [
             (
                 "notification_timeout_ms",
@@ -311,6 +325,12 @@ impl Config {
             None => Ok(Self::default()),
         }
     }
+}
+
+/// Whether a terminal's process can have this name. The kernel leaves out the
+/// program's folder.
+pub fn can_be_process_name(name: &str) -> bool {
+    !name.trim().is_empty() && !name.contains('/')
 }
 
 /// The error for a type that we don't know, so most likely a typo that never
@@ -449,6 +469,16 @@ mod tests {
         // These can alert: a type that `config set` doesn't take, and no type.
         let config = parse("notify_types = [\"elicitation_complete\", \"\"]\n");
         assert_eq!(config.problems, [""; 0]);
+    }
+
+    #[test]
+    fn an_extra_terminal_that_cannot_be_is_left_out() {
+        let config = parse("extra_terminals = [\"/usr/bin/rio\", \"code\", \"\"]\n");
+        assert_eq!(config.extra_terminals, ["code"]);
+        let problem = |name: &str| {
+            format!("extra_terminals needs names without a folder, so \"{name}\" is ignored")
+        };
+        assert_eq!(config.problems, [problem("/usr/bin/rio"), problem("")]);
     }
 
     #[test]
