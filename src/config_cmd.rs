@@ -11,15 +11,16 @@
 use crate::config::{config_path, describe_toml_error, read_text, Config, Mode, TYPE_KEYS};
 use crate::debug_log;
 use crate::files::{resolve_symlinks, write_atomic};
-use crate::notification::{NotificationType, Urgency};
+use crate::notification::{Banner, NotificationType, Urgency};
 use crate::output::outln;
 use crate::quiet_hours::QuietHours;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 /// Bumped whenever the JSON shape of `config get --json` or the meaning of a
 /// `config set` key changes incompatibly. The UI refuses to drive a binary
@@ -156,6 +157,14 @@ struct Report {
     /// Always there (defaults when the file is missing or broken), so the UI
     /// can render.
     config: Config,
+    /// What a type has without settings of its own in `config`.
+    type_defaults: BTreeMap<&'static str, TypeDefaults>,
+}
+
+#[derive(Debug, Serialize)]
+struct TypeDefaults {
+    urgency: Urgency,
+    title: &'static str,
 }
 
 impl Report {
@@ -197,6 +206,13 @@ impl Report {
             warnings,
             debug_log_path: debug_log::path().map(|p| p.display().to_string()),
             config,
+            type_defaults: NotificationType::CONFIGURABLE
+                .iter()
+                .map(|notification_type| {
+                    let Banner { title, urgency, .. } = notification_type.banner();
+                    (notification_type.name(), TypeDefaults { urgency, title })
+                })
+                .collect(),
         }
     }
 }
@@ -345,7 +361,30 @@ fn apply_unset(contents: &str, key: &str) -> Result<String> {
         .split_inclusive('\n')
         .filter(|line| !line.contains(REMOVED))
         .collect();
-    finish(&parse_doc(&kept)?)
+    let mut doc = parse_doc(&kept)?;
+    if let Some((notification_type, _)) = own {
+        remove_if_empty(&mut doc, &notification_type);
+    }
+    finish(&doc)
+}
+
+/// Remove the `[notify.<type>]` line if nothing is left below it, unless it has
+/// a comment.
+fn remove_if_empty(doc: &mut DocumentMut, notification_type: &NotificationType) {
+    let name = notification_type.name();
+    let Some(types) = doc.get_mut("notify").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let is_spare = types.get(name).and_then(Item::as_table).is_some_and(|own| {
+        let decor = own.decor();
+        let is_blank = |raw: Option<&RawString>| {
+            raw.is_none_or(|raw| raw.as_str().is_some_and(|text| text.trim().is_empty()))
+        };
+        own.is_empty() && is_blank(decor.prefix()) && is_blank(decor.suffix())
+    });
+    if is_spare {
+        types.remove(name);
+    }
 }
 
 /// The type and the setting in a `key` for one type, `notify.<type>.<setting>`.
@@ -716,6 +755,27 @@ mod tests {
     }
 
     #[test]
+    fn unsetting_the_last_setting_of_a_type_removes_its_line() {
+        let key = "notify.idle_prompt.title";
+        for text in [
+            "",
+            TEMPLATE,
+            "mode = \"both\"\n\n[notify.auth_success]\nurgency = \"low\"\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert!(set.contains("[notify.idle_prompt]"), "{set}");
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+        for text in [
+            "# loud\n[notify.idle_prompt]\n",
+            "[notify.idle_prompt] # a\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+    }
+
+    #[test]
     fn a_type_can_be_written_in_any_way_toml_allows() {
         for text in [
             "[notify.idle_prompt]\ntitle = \"x\"\n",
@@ -800,6 +860,13 @@ mod tests {
         assert_eq!(v["config"]["quiet_hours"], "22:00-08:00");
 
         assert_eq!(v["watch_paths"], serde_json::json!(["/x/config.toml"]));
+        // The settings window needs these for every type it has a row for.
+        assert_eq!(v["config"]["notify"], serde_json::json!({}));
+        assert_eq!(
+            v["type_defaults"]["permission_prompt"],
+            serde_json::json!({"urgency": "critical", "title": "Claude Code — Permission Required"})
+        );
+        assert_eq!(v["type_defaults"].as_object().unwrap().len(), 4);
         assert_eq!(v["warnings"], serde_json::json!([]));
 
         let missing = get_json(p, p, Ok(None));

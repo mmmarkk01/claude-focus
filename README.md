@@ -116,7 +116,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 - **Click the tile** to turn claude-focus on or off. While it's on, a small target icon shows in the top bar.
 - **Click the arrow** for the mode (Focus + notify / Focus only / Notify only), *Play sound*, *Send test notification*, and *Claude Focus Settings…*.
 
-**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file, except the [settings per type](#settings-per-type); *Diagnostics* has a test button, the `claude-focus doctor` results and the [debug log](#debug-log).
+**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file. The [settings per type](#settings-per-type) are inside each type under *Alert me for*: tick the type, then click its arrow. *Diagnostics* has a test button, the `claude-focus doctor` results and the [debug log](#debug-log).
 
 **Command line.** The UI drives these same commands, so they work over SSH or without GNOME:
 
@@ -527,7 +527,7 @@ Permission prompts fire as **critical** (persistent) notifications so they cut t
 
 ### Settings per type
 
-Each type can have its own urgency, title and sound:
+Each type can have its own urgency, title and sound. Set them in the settings window, or:
 
 ```bash
 # Get permission prompts during Do Not Disturb too
@@ -550,7 +550,7 @@ claude-focus test permission_prompt
 | `sound` | File path, or `"none"`. With `play_sound = false` there is no sound at all | `sound_file` |
 | `ignore_dnd` | `true`: alert during Do Not Disturb too. Only with urgency `"critical"`, since GNOME shows no other banners then. Quiet hours still count | `false` |
 
-These settings don't turn alerts for a type on: `notify_types` does that. They aren't in the settings window yet. In the file, put them at the end, as in the example [above](#configuration): what comes after a `[notify.…]` line belongs to that type. `claude-focus doctor` and the settings window warn about a setting that ended up there by mistake.
+These settings don't turn alerts for a type on: `notify_types` does that. In the settings window, each type under *Alert me for* opens to show them. In the file, put them at the end, as in the example [above](#configuration): what comes after a `[notify.…]` line belongs to that type. `claude-focus doctor` and the settings window warn about a setting that ended up there by mistake.
 
 ### Available Sounds
 
