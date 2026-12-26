@@ -126,29 +126,32 @@ fn banner_args(
     ]
 }
 
-/// Show the banner and play the sound, unless DND (as `dnd` finds) or quiet
-/// hours silence them. `dnd` is `None` for `test`, which always alerts.
+/// Show the banner and play the sound (if `may_ring`), unless DND (as `dnd`
+/// finds) or quiet hours silence them. `dnd` is `None` for `test`, which always
+/// alerts. Returns whether the banner is shown, as far as we can tell.
 pub fn send_notification(
     notification_type: &NotificationType,
     message: &str,
     cwd: Option<&str>,
     config: &Config,
     dnd: Option<DndCheck>,
-) {
+    may_ring: bool,
+) -> bool {
     // Auto-focus is unaffected (it lives in main::dispatch).
     if dnd.is_some_and(|d| notifications_silenced(d, config)) {
         debug!("no banner or sound: Do Not Disturb or quiet hours");
-        return;
+        return false;
     }
 
     let args = banner_args(notification_type, message, cwd, config);
-    let _ = start_detached(Command::new("notify-send").args(args));
+    let shown = start_detached(Command::new("notify-send").args(args)).is_ok();
 
-    if config.play_sound {
+    if config.play_sound && may_ring {
         if let Some(sound_file) = &config.sound_file {
             play_sound(sound_file);
         }
     }
+    shown
 }
 
 /// Sound players to try, in order, as (program, leading args). Keep in sync

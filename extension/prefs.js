@@ -156,6 +156,9 @@ class PrefsUi {
         this._delayRow = this._secondsRow('alert_delay_ms', [0, 10, 0.5], 'Alert after',
             'Seconds a prompt or question must stay open first. Needs “Show in top bar”.');
         alerts.add(this._delayRow);
+        this._intervalRow = this._secondsRow('alert_interval_ms', [0, 600, 1], 'Raise and ring again after',
+            'Seconds. Until then, other alerts of the same kind only show a banner.');
+        alerts.add(this._intervalRow);
         this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1],
             'Banner timeout', 'Seconds the notification stays up');
         alerts.add(this._timeoutRow);
@@ -447,6 +450,9 @@ class PrefsUi {
             if (!this._pending.has('alert_delay_ms'))
                 this._delayRow.value = (c.alert_delay_ms ?? 0) / 1000;
             this._delayRow.sensitive = c.alert_delay_ms !== undefined && c.waiting_list;
+            if (!this._pending.has('alert_interval_ms'))
+                this._intervalRow.value = (c.alert_interval_ms ?? 0) / 1000;
+            this._intervalRow.sensitive = c.alert_interval_ms !== undefined;
             this._waitingRow.sensitive = c.waiting_list !== undefined;
             this._waitingRow.active = c.waiting_list ?? false;
             this._detailsRow.sensitive = c.waiting_list ?? false;

@@ -39,6 +39,10 @@ pub enum FocusOutcome {
 pub trait Focuser {
     /// Request focus and wait for the outcome, for a limited time.
     fn focus(&self, target: &FocusTarget) -> FocusOutcome;
+
+    /// Whether the window that shows the session, going by its title marker, is
+    /// focused. Doesn't raise it, unless a backend can't tell any other way.
+    fn is_focused(&self, target: &FocusTarget) -> bool;
 }
 
 /// Derive the per-window marker from a Claude `session_id`: the first 8 chars
@@ -96,6 +100,10 @@ pub struct NoopFocuser(String);
 impl Focuser for NoopFocuser {
     fn focus(&self, _target: &FocusTarget) -> FocusOutcome {
         FocusOutcome::NotAsked(self.0.clone())
+    }
+
+    fn is_focused(&self, _target: &FocusTarget) -> bool {
+        false
     }
 }
 
@@ -257,5 +265,6 @@ mod tests {
         };
         let noop = NoopFocuser("no GNOME".into());
         assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no GNOME".into()));
+        assert!(!noop.is_focused(&t));
     }
 }

@@ -76,8 +76,18 @@ Change the delay with `alert_delay_ms`, for example `claude-focus config set ale
 - This needs `waiting_list` on and the [hooks for that list](#which-sessions-are-waiting). Without them, alerts come with Claude Code's notification.
 - With auto-focus on, it takes at least 0.4 seconds: that's how long it takes before claude-focus can see whether you're [looking at the prompt](#no-alert-while-youre-looking-at-claude).
 - Approving a tool sends nothing until the tool is done. claude-focus sees that a Bash command has started, but another tool that you approve within the delay can still cause an alert if it runs longer than that.
-- When several agents of one session ask at the same time, you can get a second alert about 5 seconds after the first.
+- When several agents of one session ask at the same time, you can get a second alert about 5 seconds after the first, by default [only a banner](#when-many-alerts-come-at-once).
 - With `0`, you're also alerted for requests that are settled without you, such as those `claude -p` denies.
+
+## When many alerts come at once
+
+With several sessions, or one that asks for one thing after another, alerts can follow each other quickly. The first one does everything: it raises the window, shows the banner and plays the sound. For 10 seconds after that, other alerts of the same type only show their banner, so they don't pull you to another window while you answer the first. A permission prompt isn't held back by an alert that Claude has finished, or the other way around.
+
+Every alert still gives a sign. Where no banner would show, with `mode = "focus-only"`, Do Not Disturb or quiet hours, it raises the window as before (if `mode` includes focus).
+
+Change the time with `alert_interval_ms`, for example `claude-focus config set alert_interval_ms 30000`. With `0`, every alert does everything.
+
+After an update from a version without this, log out and back in. Until then the old extension can still raise the window each time.
 
 ## Which sessions are waiting
 
@@ -95,7 +105,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 - An approved tool that runs long, other than a Bash command, stays listed until it finishes.
 - Terminals like gnome-terminal run all windows in one process. If Claude is in a background *tab*, claude-focus goes to the window you last typed to that session in, but it can't switch to the tab.
 
-**What it stores.** One small file per session, with the pending command or question, in `$XDG_RUNTIME_DIR/claude-focus/`. Only you can read it, and it's gone when the session ends or you log out. With `waiting_details = false` the text is still kept there, but not shown. Nothing is sent anywhere.
+**What it stores.** One small file per session, with the pending command or question, in `$XDG_RUNTIME_DIR/claude-focus/`, and one with the time of the last alerts. Only you can read it, and it's gone when the session ends or you log out. With `waiting_details = false` the text is still kept there, but not shown. Nothing is sent anywhere.
 
 ## Turning it on/off and configuring it
 
@@ -140,9 +150,10 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
         → reads config from ~/.config/claude-focus/config.toml
         → checks if notification_type matches configured types
         → adds the mark to the terminal's title
-        → attempts auto-focus via GNOME Shell extension (D-Bus)
+        → attempts auto-focus via GNOME Shell extension (D-Bus), unless there was just another alert
         → sends desktop notification via notify-send, unless you're looking at that session
-        → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay)
+        → plays sound via the first available player (pw-play → paplay → canberra-gtk-play → ffplay),
+          unless there was just another alert
         → always exits 0 (never blocks Claude Code)
 ```
 
@@ -189,7 +200,7 @@ The extension listens on your **session bus**, and claude-focus assumes a single
 What the extension does limit is what a call can do:
 
 - **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`.
-- **By session marker** (`HighlightBySession`), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
+- **By session marker** (`HighlightBySession`, and `IsSessionFocused`, which only tells whether that window is focused), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
 
 These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
 
@@ -437,6 +448,9 @@ notification_timeout_ms = 5000
 # How long a permission prompt, question or plan may stay open before the alert (ms)
 alert_delay_ms = 1000
 
+# For this long after an alert, others of the same type only show a banner (ms)
+alert_interval_ms = 10000
+
 # Sound alert
 play_sound = true
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
@@ -458,6 +472,7 @@ debug_log = false
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
 | `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
 | `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
+| `alert_interval_ms` | Integer (ms), up to `600000` | `10000` | How long after an alert others of the same type [only show a banner](#when-many-alerts-come-at-once) |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
 | `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
@@ -548,6 +563,7 @@ To log a single session, or when the config file itself is broken, start Claude 
 
 **No sound?**
 - Check that `play_sound = true` in your config
+- Did another alert come just before? Then [only a banner](#when-many-alerts-come-at-once) is normal
 - Run `claude-focus doctor` — it reports which sound player was found
 - Test the player directly, e.g. `pw-play /usr/share/sounds/freedesktop/stereo/bell.oga` (or `paplay …`)
 - If no player is found, install one: `sudo apt install pipewire-bin` (PipeWire) or `sudo apt install pulseaudio-utils` (PulseAudio)
@@ -590,6 +606,7 @@ claude-focus/
 │   ├── focus.rs                # Picks how to raise the window; the shared PATH and desktop checks
 │   ├── dbus.rs                 # D-Bus calls to the GNOME Shell extension (zbus)
 │   ├── notify.rs               # notify-send + sound player fallback
+│   ├── throttle.rs             # which alerts come too soon after another to raise the window and ring
 │   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
 │   ├── output.rs               # printing that copes with a closed pipe
 │   ├── debug_log.rs            # the debug log: what alerts do and why
@@ -598,6 +615,7 @@ claude-focus/
 │   └── title.rs                # the mark in the terminal's title while Claude waits
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
+│   ├── burst.rs                # what alerts do that come right after another one
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── debug_log.rs            # what the debug log says about an alert
 │   ├── doctor.rs               # what `doctor` reports for a given setup

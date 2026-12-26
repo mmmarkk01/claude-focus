@@ -28,7 +28,8 @@ pub fn stub(dir: &Path, name: &str, body: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// What the extension answers to `HighlightBySession`; runs on every call.
+/// What the extension answers to `HighlightBySession`; runs on every call, and
+/// for `IsSessionFocused` too.
 type Answer = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
 
 /// The calls that came in, as `Method(arguments)`.
@@ -93,8 +94,30 @@ impl Extension {
         true
     }
 
+    fn is_session_focused(&self, marker: &str) -> bool {
+        self.calls.add(format!("IsSessionFocused({marker})"));
+        (self.answer)() == (true, true)
+    }
+
     fn extension_version(&self) -> u32 {
         7
+    }
+}
+
+/// An extension from before `IsSessionFocused`.
+struct PreviousExtension {
+    calls: Calls,
+    answer: Answer,
+}
+
+#[interface(name = "org.gnome.Shell.Extensions.FocusByPid")]
+impl PreviousExtension {
+    #[zbus(out_args("found", "already_focused"))]
+    fn highlight_by_session(&self, marker: &str, pid: u32, duration_ms: u32) -> (bool, bool) {
+        self.calls.add(format!(
+            "HighlightBySession({marker}, {pid}, {duration_ms})"
+        ));
+        (self.answer)()
     }
 }
 
@@ -163,6 +186,20 @@ pub fn with_extension(
     serve(dir, move |bus| {
         let (calls, answer) = (log.clone(), answer.clone());
         bus.serve_at(EXTENSION_PATH, Extension { calls, answer })
+    });
+    calls
+}
+
+/// The same, but the Shell still runs an extension without `IsSessionFocused`.
+pub fn with_previous_extension(
+    dir: &Path,
+    answer: impl Fn() -> (bool, bool) + Send + Sync + 'static,
+) -> Calls {
+    let calls = Calls::default();
+    let (log, answer): (_, Answer) = (calls.clone(), Arc::new(answer));
+    serve(dir, move |bus| {
+        let (calls, answer) = (log.clone(), answer.clone());
+        bus.serve_at(EXTENSION_PATH, PreviousExtension { calls, answer })
     });
     calls
 }

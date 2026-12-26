@@ -30,12 +30,13 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 12] = [
+pub const KEYS: [&str; 13] = [
     "enabled",
     "mode",
     "notify_types",
     "notification_timeout_ms",
     "alert_delay_ms",
+    "alert_interval_ms",
     "play_sound",
     "sound_file",
     "quiet_hours",
@@ -47,6 +48,7 @@ pub const KEYS: [&str; 12] = [
 
 const MAX_TIMEOUT_MS: u32 = 600_000;
 const MAX_ALERT_DELAY_MS: u32 = 60_000;
+const MAX_ALERT_INTERVAL_MS: u32 = 600_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigCmd {
@@ -271,6 +273,7 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
         }
         "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
         "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
+        "alert_interval_ms" => parse_ms("interval", value, MAX_ALERT_INTERVAL_MS)?.into(),
         "sound_file" => {
             ensure!(
                 !value.trim().is_empty(),
@@ -544,6 +547,15 @@ mod tests {
         assert!(delay("60001").is_err());
         // Configs written before this key existed get the default.
         assert_eq!(cfg("mode = \"both\"\n").alert_delay_ms, 1000);
+    }
+
+    #[test]
+    fn alert_interval_bounds() {
+        let interval = |v| apply_set("", "alert_interval_ms", v).map(|c| cfg(&c).alert_interval_ms);
+        assert_eq!(interval("0").unwrap(), 0);
+        assert_eq!(interval("600000").unwrap(), 600_000);
+        assert!(interval("600001").is_err());
+        assert_eq!(cfg("mode = \"both\"\n").alert_interval_ms, 10_000);
     }
 
     #[test]

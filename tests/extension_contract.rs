@@ -69,7 +69,7 @@ fn stand_in() -> String {
 fn the_extension_offers_what_the_binary_calls() {
     let real = methods(EXTENSION_JS);
     let stand_in = methods(&stand_in());
-    assert_eq!(stand_in.len(), 3, "{stand_in:?}");
+    assert_eq!(stand_in.len(), 4, "{stand_in:?}");
     for (method, args) in &stand_in {
         assert_eq!(real.get(method), Some(args), "{method}");
     }
