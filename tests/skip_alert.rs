@@ -181,7 +181,7 @@ fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
     let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
     assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd, NO_ID));
     // The hook stays until the window is asked for, though it has no PID.
-    assert_eq!(calls.list(), ["HighlightBySession(, 0, 5000)"]);
+    assert_eq!(calls.list(), ["RaiseSession(, 0, 5000, 3, 00ff41)"]);
 }
 
 /// Check that the banner is sent well within the second that `run`, which sends
@@ -274,9 +274,34 @@ fn an_extension_that_answers_is_asked_once() {
         assert_alerts_in_time(name, in_a_terminal(name, &cmd), payload);
         let calls = calls.list();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        let expected = format!("HighlightBySession({marker}, ");
+        let expected = format!("RaiseSession({marker}, ");
         assert!(calls[0].starts_with(&expected), "{calls:?}");
     }
+}
+
+#[test]
+fn the_border_is_as_set() {
+    let asked = |name: &str, extension: fn(&Path) -> common::Calls| {
+        let mut cmd = alerter(name, DND_OFF);
+        let config = root_dir(name).join("config/claude-focus/config.toml");
+        let settings =
+            "notification_timeout_ms = 2000\nborder_width = 5\nborder_color = \"#ff8800\"\n";
+        std::fs::write(config, settings).unwrap();
+        let calls = extension(&root_dir(name));
+        assert!(run(&mut cmd, PAYLOAD));
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        calls.list()
+    };
+    assert_eq!(
+        asked("border", |dir| common::with_extension(dir, RAISED)),
+        ["RaiseSession([cf:50613d2b], 0, 2000, 5, ff8800)"]
+    );
+    // One that can't do that still raises the window.
+    let old = |dir: &Path| common::with_previous_extension(dir, RAISED);
+    assert_eq!(
+        asked("border-old", old),
+        ["HighlightBySession([cf:50613d2b], 0, 2000)"]
+    );
 }
 
 #[test]
@@ -493,7 +518,7 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
         );
         stub(&root.join("bin"), "tmux", &tmux);
         assert!(run(&mut in_tmux, PAYLOAD));
-        // HighlightBySession(marker, pid, duration_ms)
+        // RaiseSession(marker, pid, …)
         let call = calls.list().pop().expect("the extension was asked");
         let by_hook = call.split(", ").nth(1).unwrap().to_string();
 

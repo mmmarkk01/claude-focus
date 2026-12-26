@@ -1,3 +1,4 @@
+use crate::border::{self, Color, Flash};
 use crate::dirs;
 use crate::notification::{NotificationType, Urgency};
 use crate::output::errln;
@@ -69,6 +70,9 @@ pub struct Config {
     pub mode: Mode,
     pub notify_types: Vec<NotificationType>,
     pub notification_timeout_ms: u32,
+    /// As the user wrote them. `flash` is what they mean.
+    pub border_width: u32,
+    pub border_color: String,
     /// How long a permission prompt, question or plan may stay open before we
     /// alert. Claude Code's own Notification comes about 6 s after it opened;
     /// with a longer delay than that, we alert on the Notification.
@@ -108,6 +112,8 @@ impl Default for Config {
                 NotificationType::ElicitationDialog,
             ],
             notification_timeout_ms: 5000,
+            border_width: 3,
+            border_color: Color::default().to_string(),
             alert_delay_ms: 1000,
             alert_interval_ms: 10_000,
             play_sound: false,
@@ -208,6 +214,31 @@ impl Config {
     /// must not silence alerts.
     pub fn quiet_window(&self) -> Option<QuietHours> {
         self.quiet_hours.as_deref()?.parse().ok()
+    }
+
+    /// The border that flashes around the window.
+    pub fn flash(&self) -> Flash {
+        Flash {
+            duration_ms: self.notification_timeout_ms,
+            width: self.border_width.min(border::MAX_WIDTH.into()) as u8,
+            color: self.border_color.parse().unwrap_or_default(),
+        }
+    }
+
+    /// Where the border isn't what the settings say.
+    pub fn border_errors(&self) -> Vec<Error> {
+        let mut errors = Vec::new();
+        let Flash { width, color, .. } = self.flash();
+        if self.border_width != u32::from(width) {
+            errors.push(anyhow!(
+                "border_width {} is too wide, so it is {width}",
+                self.border_width
+            ));
+        }
+        if let Err(e) = self.border_color.parse::<Color>() {
+            errors.push(anyhow!("border_color {e}, so it is \"{color}\""));
+        }
+        errors
     }
 
     /// Parse a config file's contents.
@@ -377,6 +408,40 @@ mod tests {
         let cfg = parse("quiet_hours = \"late\"\n");
         assert_eq!(cfg.quiet_window(), None);
         assert_eq!(cfg.quiet_hours.as_deref(), Some("late"));
+    }
+
+    #[test]
+    fn a_border_that_cannot_be_leaves_the_config_usable() {
+        let border = |contents: &str| {
+            let config = parse(&format!("enabled = false\n{contents}"));
+            assert!(!config.enabled);
+            let Flash { width, color, .. } = config.flash();
+            let errors = config.border_errors();
+            let errors = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
+            (width, color.to_string(), errors.join(", "))
+        };
+        let expected =
+            |width, color: &str, errors: &str| (width, color.to_string(), errors.to_string());
+        assert_eq!(border(""), expected(3, "#00ff41", ""));
+        assert_eq!(
+            border("border_width = 50\nborder_color = \"FF8800\"\n"),
+            expected(50, "#ff8800", "")
+        );
+        assert_eq!(
+            border("border_width = 0\nborder_color = \"orange\"\n"),
+            expected(
+                0,
+                "#00ff41",
+                "border_color \"orange\" isn't \"#rrggbb\", so it is \"#00ff41\""
+            )
+        );
+        for width in ["51", "259"] {
+            let error = format!("border_width {width} is too wide, so it is 50");
+            assert_eq!(
+                border(&format!("border_width = {width}\n")),
+                expected(50, "#00ff41", &error)
+            );
+        }
     }
 
     #[test]

@@ -550,15 +550,17 @@ fn x11_shows_a_border_that_goes_along_with_the_window() {
     let home = Home::new("x11-border");
     let config = home.0.join(".config/claude-focus");
     std::fs::create_dir_all(&config).unwrap();
-    let set_time = |ms| {
-        let text = format!("notification_timeout_ms = {ms}\n");
-        std::fs::write(config.join("config.toml"), text).unwrap();
-    };
+    let set = |text| std::fs::write(config.join("config.toml"), text).unwrap();
     let focus = || {
         let result = home.focus_with(&[("DISPLAY", &server.display)]);
         assert_eq!(result, (true, String::new()));
     };
     let set_active = |id| server.set(root, "_NET_ACTIVE_WINDOW", AtomEnum::WINDOW, &[id]);
+    // Blue, green and red.
+    let color_at_98 = || {
+        let image = x.get_image(ImageFormat::Z_PIXMAP, root, 98, 98, 1, 1, u32::MAX);
+        image.unwrap().reply().unwrap().data[..3].to_vec()
+    };
 
     let active = server.atom("_NET_ACTIVE_WINDOW");
     server.set(root, "_NET_SUPPORTED", AtomEnum::ATOM, &[active]);
@@ -580,11 +582,22 @@ fn x11_shows_a_border_that_goes_along_with_the_window() {
     };
     stack(&[session, other]);
 
-    // The border lasts for the time that is set, and the command doesn't wait.
+    // The border is as set, and the command doesn't wait until it's gone. The
+    // window with its title bar is at (100, 100), and 200 by 220.
     set_active(other);
-    set_time(700);
+    set("notification_timeout_ms = 1500\nborder_width = 5\nborder_color = \"#ff8800\"\n");
     focus();
-    // The window with its title bar is at (100, 100), and 200 by 220.
+    server.wait_for_border(&[
+        [95, 95, 5, 230],
+        [95, 95, 210, 5],
+        [95, 320, 210, 5],
+        [300, 95, 5, 230],
+    ]);
+    assert_eq!(color_at_98(), [0x00, 0x88, 0xff]);
+    server.wait_for_border(NO_BORDER);
+
+    set("notification_timeout_ms = 60000\n");
+    focus();
     let around = [
         [97, 97, 3, 226],
         [97, 97, 206, 3],
@@ -592,15 +605,8 @@ fn x11_shows_a_border_that_goes_along_with_the_window() {
         [300, 97, 3, 226],
     ];
     server.wait_for_border(&around);
-    server.wait_for_border(NO_BORDER);
-
-    set_time(60_000);
-    focus();
-    server.wait_for_border(&around);
     // It's green, and clicks go through it.
-    let image = x.get_image(ImageFormat::Z_PIXMAP, root, 98, 98, 1, 1, u32::MAX);
-    let image = image.unwrap().reply().unwrap();
-    assert_eq!(image.data[..3], [0x41, 0xff, 0x00]);
+    assert_eq!(color_at_98(), [0x41, 0xff, 0x00]);
     x.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 98, 98)
         .unwrap();
     let pointer = x.query_pointer(root).unwrap().reply().unwrap();

@@ -28,6 +28,15 @@ const IFACE_XML = `
       <arg type="u" direction="in" name="duration_ms"/>
       <arg type="b" direction="out" name="success"/>
     </method>
+    <method name="RaiseSession">
+      <arg type="s" direction="in" name="marker"/>
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="duration_ms"/>
+      <arg type="y" direction="in" name="border_width"/>
+      <arg type="u" direction="in" name="border_color"/>
+      <arg type="b" direction="out" name="found"/>
+      <arg type="b" direction="out" name="already_focused"/>
+    </method>
     <method name="HighlightBySession">
       <arg type="s" direction="in" name="marker"/>
       <arg type="u" direction="in" name="pid"/>
@@ -371,7 +380,14 @@ export default class FocusByPidExtension extends Extension {
         return this.metadata.version ?? 0;
     }
 
+    // For claude-focus binaries older than RaiseSession.
     HighlightBySession(marker, pid, duration_ms) {
+        return this.RaiseSession(marker, pid, duration_ms);
+    }
+
+    // Go to the session's window and flash a border around it: see `flash` in
+    // highlight.js for the look.
+    RaiseSession(marker, pid, duration_ms, border_width, border_color) {
         // PID 0 means "unknown" to resolveWindow, which then matches by title only.
         const {win, certain} = resolveWindow(
             this.windows(), marker, this.terminalPid(pid),
@@ -387,11 +403,11 @@ export default class FocusByPidExtension extends Extension {
         if (this._isInFront(win))
             return [true, certain];
 
-        this.raise(win, duration_ms);
+        this.raise(win, duration_ms, border_width, border_color);
         return [true, false];
     }
 
-    // Whether HighlightBySession would say "already focused", without raising
+    // Whether RaiseSession would say "already focused", without raising
     // the window if not. Without a PID, as a match by that is never certain.
     IsSessionFocused(marker) {
         const {win, certain} = resolveWindow(this.windows(), marker, 0);
@@ -416,7 +432,7 @@ export default class FocusByPidExtension extends Extension {
     }
 
     // Go to `win`, on whichever workspace it is, and flash its border.
-    raise(win, duration_ms) {
+    raise(win, duration_ms, border_width, border_color) {
         this._cancelRefocus();
         if (Main.overview.visible)
             this._refocusAfterOverview(win);
@@ -426,7 +442,7 @@ export default class FocusByPidExtension extends Extension {
             workspace.activate(global.get_current_time());
         }
         Main.activateWindow(win);
-        this._highlights.flash(win, duration_ms || 3000);
+        this._highlights.flash(win, duration_ms || 3000, border_width, border_color);
     }
 
     // Going to `win` closes the overview. If another window opened while that was

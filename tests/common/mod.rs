@@ -28,7 +28,7 @@ pub fn stub(dir: &Path, name: &str, body: &str) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// What the extension answers to `HighlightBySession`; runs on every call, and
+/// What the extension answers when it's to raise a window; runs on every call, and
 /// for `IsSessionFocused` too.
 type Answer = Arc<dyn Fn() -> (bool, bool) + Send + Sync>;
 
@@ -81,6 +81,21 @@ struct Extension {
 #[interface(name = "org.gnome.Shell.Extensions.FocusByPid")]
 impl Extension {
     #[zbus(out_args("found", "already_focused"))]
+    fn raise_session(
+        &self,
+        marker: &str,
+        pid: u32,
+        duration_ms: u32,
+        border_width: u8,
+        border_color: u32,
+    ) -> (bool, bool) {
+        self.calls.add(format!(
+            "RaiseSession({marker}, {pid}, {duration_ms}, {border_width}, {border_color:06x})"
+        ));
+        (self.answer)()
+    }
+
+    #[zbus(out_args("found", "already_focused"))]
     fn highlight_by_session(&self, marker: &str, pid: u32, duration_ms: u32) -> (bool, bool) {
         self.calls.add(format!(
             "HighlightBySession({marker}, {pid}, {duration_ms})"
@@ -104,7 +119,7 @@ impl Extension {
     }
 }
 
-/// An extension from before `IsSessionFocused`.
+/// An extension from before `RaiseSession` and `IsSessionFocused`.
 struct PreviousExtension {
     calls: Calls,
     answer: Answer,
@@ -190,7 +205,8 @@ pub fn with_extension(
     calls
 }
 
-/// The same, but the Shell still runs an extension without `IsSessionFocused`.
+/// The same, but the Shell still runs an extension without `RaiseSession` and
+/// `IsSessionFocused`.
 pub fn with_previous_extension(
     dir: &Path,
     answer: impl Fn() -> (bool, bool) + Send + Sync + 'static,

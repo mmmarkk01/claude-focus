@@ -6,6 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zbus::{block_on, connection, Connection, OwnedVariant, Type};
 
+use crate::border::Flash;
 use crate::debug_log::debug;
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 use crate::time_limit::{ask, within, DOCTOR_LIMIT};
@@ -67,7 +68,7 @@ pub(crate) fn is_unknown_object(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::UnknownObject(_)))
 }
 
-/// What the reply of `HighlightBySession` says.
+/// What the reply of `RaiseSession` says.
 fn session_outcome((found, already_focused): (bool, bool)) -> FocusOutcome {
     match (found, already_focused) {
         (true, true) => FocusOutcome::AlreadyFocused,
@@ -86,16 +87,30 @@ fn legacy_outcome(found: bool) -> FocusOutcome {
     }
 }
 
-/// Ask the extension to raise a window: `HighlightBySession(marker, pid,
-/// duration_ms)`, or `HighlightByPid(pid, duration_ms)` if it is too old for that.
-async fn highlight(
+/// Ask the extension to raise a window and flash a border around it. One that is
+/// too old for `RaiseSession` always draws the default border.
+async fn raise(
     bus: &Connection,
     marker: &str,
     pid: Option<u32>,
-    duration_ms: u32,
+    flash: Flash,
 ) -> zbus::Result<FocusOutcome> {
-    let args = (marker, pid.unwrap_or(0), duration_ms);
-    match (call(bus, IFACE, "HighlightBySession", &args).await, pid) {
+    let Flash {
+        duration_ms,
+        width,
+        color,
+    } = flash;
+    let id = pid.unwrap_or(0);
+    let args = (marker, id, duration_ms, width, color.0);
+    let mut reply = call(bus, IFACE, "RaiseSession", &args).await;
+    if let Err(e) = &reply {
+        if is_unknown_method(e) {
+            debug!("the extension is old or not loaded, so using its older method: {e}");
+            let args = (marker, id, duration_ms);
+            reply = call(bus, IFACE, "HighlightBySession", &args).await;
+        }
+    }
+    match (reply, pid) {
         (Ok(reply), _) => Ok(session_outcome(reply)),
         // Without a PID there is nothing to ask the old method.
         (Err(e), Some(pid)) if is_unknown_method(&e) => {
@@ -109,17 +124,17 @@ async fn highlight(
 }
 
 /// Ask the extension whether the window whose title has `marker` is focused:
-/// `IsSessionFocused(marker)`. If it is too old for that, `highlight` finds out.
+/// `IsSessionFocused(marker)`. If it is too old for that, `raise` finds out.
 async fn is_focused(
     bus: &Connection,
     marker: &str,
     pid: Option<u32>,
-    duration_ms: u32,
+    flash: Flash,
 ) -> zbus::Result<bool> {
     match call(bus, IFACE, "IsSessionFocused", &marker).await {
         Err(e) if is_unknown_method(&e) => {
             debug!("the extension is old or not loaded, so it can only raise the window: {e}");
-            let outcome = highlight(bus, marker, pid, duration_ms).await?;
+            let outcome = raise(bus, marker, pid, flash).await?;
             Ok(outcome == FocusOutcome::AlreadyFocused)
         }
         answer => answer,
@@ -129,31 +144,27 @@ async fn is_focused(
 /// Focus backend that drives the GNOME Shell extension over D-Bus.
 /// Works on GNOME under both Wayland and X11.
 ///
-/// It calls `HighlightBySession`, and falls back to the older `HighlightByPid`
-/// when the running extension doesn't have that method yet. That happens right
-/// after an update: the new binary is live at once, but on Wayland the Shell
-/// keeps running the old extension until the user logs out and back in.
+/// It calls `RaiseSession`, and falls back to the older `HighlightBySession` and
+/// `HighlightByPid` when the running extension doesn't have that method yet. That
+/// happens right after an update: the new binary is live at once, but on Wayland
+/// the Shell keeps running the old extension until the user logs out and back in.
 pub struct GnomeShellFocuser;
 
 impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
         let marker = target.session_marker.clone().unwrap_or_default();
-        let (pid, duration_ms) = (target.pid, target.duration_ms);
-        ask_extension(
-            async move { highlight(&session_bus().await?, &marker, pid, duration_ms).await },
-        )
-        .unwrap_or(FocusOutcome::Unavailable(EXTENSION))
+        let (pid, flash) = (target.pid, target.flash);
+        ask_extension(async move { raise(&session_bus().await?, &marker, pid, flash).await })
+            .unwrap_or(FocusOutcome::Unavailable(EXTENSION))
     }
 
     fn is_focused(&self, target: &FocusTarget) -> bool {
         let Some(marker) = target.session_marker.clone() else {
             return false;
         };
-        let (pid, duration_ms) = (target.pid, target.duration_ms);
-        ask_extension(
-            async move { is_focused(&session_bus().await?, &marker, pid, duration_ms).await },
-        )
-        .unwrap_or(false)
+        let (pid, flash) = (target.pid, target.flash);
+        ask_extension(async move { is_focused(&session_bus().await?, &marker, pid, flash).await })
+            .unwrap_or(false)
     }
 }
 

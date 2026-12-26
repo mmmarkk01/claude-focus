@@ -251,7 +251,7 @@ export class WaitingMenu {
         const win = resolveWindow(this._ext.windows(), target.marker,
             this._ext.terminalPid(target.pid), this._sessionWindows.get(id)?.windowId).win;
         if (win)
-            this._ext.raise(win, target.duration_ms);
+            this._ext.raise(win, target.duration_ms, target.border_width, target.border_color);
         else
             Main.notifyError('Claude Focus', "Couldn't find that session's terminal window");
     }

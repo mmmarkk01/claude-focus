@@ -13,6 +13,10 @@ notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 # banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
+# The border's width in pixels, up to 50, and its color. 0 = no border.
+border_width = 3
+border_color = "#00ff41"
+
 # How long a permission prompt, question or plan may stay open before the alert
 # (ms). Answer sooner and there is none. 10000 = wait for Claude Code's own
 # notification, about 6 seconds. Needs waiting_list = true.

@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 const RAISED: fn() -> (bool, bool) = || (true, false);
 /// The interval of most tests: longer than any of them takes.
 const LONG: &str = "alert_interval_ms = 600000\n";
-const RAISE: &str = "HighlightBySession([cf:50613d2b], 0, 5000)";
+const RAISE: &str = "RaiseSession([cf:50613d2b], 0, 5000, 3, 00ff41)";
 const LOOK: &str = "IsSessionFocused([cf:50613d2b])";
+/// What an extension from before `RaiseSession` is asked instead.
+const OLD_RAISE: &str = "HighlightBySession([cf:50613d2b], 0, 5000)";
 
 /// A home and runtime folder for one test, removed afterwards.
 struct Desktop(PathBuf);
@@ -145,9 +147,7 @@ fn sessions_that_ask_at_the_same_time_raise_one_window() {
     }
     d.assert_sent(4, 1);
     let calls = calls.list();
-    let raised = calls
-        .iter()
-        .filter(|c| c.starts_with("HighlightBySession("));
+    let raised = calls.iter().filter(|c| c.starts_with("RaiseSession("));
     assert_eq!(raised.count(), 1, "{calls:?}");
 }
 
@@ -226,7 +226,7 @@ fn an_extension_that_can_only_raise_still_drops_the_alert_while_looking() {
     looking.store(true, Ordering::SeqCst);
     d.prompt();
     d.assert_sent(2, 1);
-    assert_eq!(calls.list(), [RAISE, RAISE, RAISE]);
+    assert_eq!(calls.list(), [OLD_RAISE; 3]);
 }
 
 #[test]

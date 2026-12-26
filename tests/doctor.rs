@@ -583,6 +583,24 @@ fn quiet_hours_that_are_ignored_are_reported() {
 }
 
 #[test]
+fn a_border_that_cannot_be_is_reported() {
+    let dir = TestDir::new("border");
+    let report = |settings: &str| {
+        write_config(&dir, settings);
+        rows(&doctor(&dir), "border")
+    };
+    let good = "border_width = 0\nborder_color = \"#ff8800\"\n";
+    assert_eq!(report(good), [""; 0]);
+    assert_eq!(
+        report("border_width = 99\nborder_color = \"red\"\n"),
+        [
+            "[WARN] a border setting can't be used | border_width 99 is too wide, so it is 50",
+            "[WARN] a border setting can't be used | border_color \"red\" isn't \"#rrggbb\", so it is \"#00ff41\"",
+        ]
+    );
+}
+
+#[test]
 fn unknown_names_in_notify_types_are_reported() {
     let dir = TestDir::new("notify-types");
     let report = |types: &str| {

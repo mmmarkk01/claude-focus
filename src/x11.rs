@@ -3,8 +3,6 @@
 //! <https://specifications.freedesktop.org/wm-spec/latest/>. We draw the border
 //! around it ourselves.
 
-use std::time::Duration;
-
 use anyhow::{ensure, Context, Result};
 use x11rb::connection::Connection;
 use x11rb::cookie::Cookie;
@@ -15,7 +13,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::border::{self, Border, Rect};
+use crate::border::{self, Border, Flash, Rect};
 use crate::windows::{Desktop, Window};
 
 /// What `_NET_WM_DESKTOP` is for a window that is on all of them.
@@ -232,8 +230,8 @@ impl Desktop for X11 {
         self.send(*id, self.atoms._NET_ACTIVE_WINDOW, [SOURCE, NOW, 0, 0, 0])
     }
 
-    fn flash(&mut self, id: &xproto::Window, duration: Duration) -> Result<()> {
-        border::start(id, duration)
+    fn flash(&mut self, id: &xproto::Window, flash: Flash) -> Result<()> {
+        border::start(id, flash)
     }
 }
 
@@ -242,19 +240,20 @@ impl Desktop for X11 {
 pub struct X11Border {
     x11: X11,
     window: xproto::Window,
+    width: u8,
     lines: Vec<xproto::Window>,
     /// Its place, if it's on the screen.
     shown: Option<Rect>,
 }
 
 impl X11Border {
-    pub fn new(window: xproto::Window) -> Result<Self> {
+    pub fn new(window: xproto::Window, flash: Flash) -> Result<Self> {
         let x11 = X11::connect()?;
         let x = &x11.x;
         let screen = x.setup().roots.iter().find(|s| s.root == x11.root);
         let colormap = screen.context("no screen")?.default_colormap;
         // Each part is a byte there, and 2 here.
-        let [_, red, green, blue] = border::COLOR.to_be_bytes().map(|c| u16::from(c) * 0x101);
+        let [_, red, green, blue] = flash.color.0.to_be_bytes().map(|c| u16::from(c) * 0x101);
         let color = x.alloc_color(colormap, red, green, blue)?.reply()?.pixel;
         let values = CreateWindowAux::new()
             .override_redirect(1)
@@ -275,6 +274,7 @@ impl X11Border {
         Ok(Self {
             x11,
             window,
+            width: flash.width,
             lines,
             shown: None,
         })
@@ -319,7 +319,7 @@ impl X11Border {
             // i3 doesn't tell what its bar covers, so stay inside the window.
             None => frame,
         };
-        Ok(Some(border::around(frame, area)))
+        Ok(Some(border::around(frame, area, self.width)))
     }
 }
 
@@ -346,10 +346,10 @@ impl Border for X11Border {
             Some(frame) => frame,
             None => self.x11.frame_of(self.window)?,
         };
-        for (line, part) in self
-            .lines
-            .iter()
-            .zip(border::lines(rect.width, rect.height))
+        for (line, part) in
+            self.lines
+                .iter()
+                .zip(border::lines(rect.width, rect.height, self.width))
         {
             let values = ConfigureWindowAux::new()
                 .x(rect.x + part.x)
