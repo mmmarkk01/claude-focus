@@ -1,8 +1,9 @@
 //! `claude-focus doctor`: check everything an alert depends on, and say how to
-//! fix what's wrong.
+//! fix what's wrong. What alerts don't use in this mode or on this desktop is
+//! left out: it can't be why one didn't come.
 
 use crate::claude_settings::ClaudeSettings;
-use crate::config::{config_path, read_text, Config};
+use crate::config::{config_path, read_text, Config, Mode};
 use crate::dbus::{self, IFACE};
 use crate::dirs;
 use crate::focus::{current_desktop, is_gnome, needs_gnome, on_path};
@@ -84,11 +85,16 @@ pub fn run() {
     outln!("claude-focus doctor\n");
     // Group by group, because asking the extension can take a while.
     let (config, parses) = check_config_file();
+    let desktop = current_desktop();
     print(&[parses]);
-    print(&check_settings(&config));
-    print(&check_programs(&config));
-    print(&check_extension());
-    print(&[check_extension_enabled()]);
+    print(&check_settings(&config, desktop.as_deref()));
+    if config.mode.notifies() {
+        print(&check_programs(&config));
+    }
+    if config.mode.focuses() && is_gnome(desktop.as_deref()) {
+        print(&check_extension());
+        print(&[check_extension_enabled()]);
+    }
     print(&check_hooks(&config));
 }
 
@@ -120,14 +126,14 @@ fn check_config_file() -> (Config, Check) {
 }
 
 /// What the settings ask for, and whether that can work here.
-fn check_settings(config: &Config) -> Vec<Check> {
+fn check_settings(config: &Config, current_desktop: Option<&str>) -> Vec<Check> {
     // Master switch: off is a deliberate choice, so it's a warning, not a fail.
     let mut checks = vec![Check::warn_unless(
         config.enabled,
         "claude-focus is on",
         "it's switched off — notifications are ignored. Turn on: claude-focus on",
     )];
-    if config.play_sound {
+    if config.mode.notifies() && config.play_sound {
         checks.push(match &config.sound_file {
             Some(file) => Check::fail_unless(
                 Path::new(file).exists(),
@@ -151,21 +157,32 @@ fn check_settings(config: &Config) -> Vec<Check> {
     }
     // The desktop allows auto-focus, unless the user chose notifications only.
     if config.mode.focuses() {
-        checks.push(check_desktop(current_desktop().as_deref()));
+        checks.push(check_desktop(current_desktop, config.mode));
     }
     checks
 }
 
-/// On any other desktop than GNOME, alerts don't try to raise the window.
-fn check_desktop(current_desktop: Option<&str>) -> Check {
-    Check::warn_unless(
-        is_gnome(current_desktop),
-        "desktop is GNOME",
-        &format!("auto-focus is off: {}", needs_gnome(current_desktop)),
-    )
+/// On any other desktop than GNOME, alerts don't try to raise the window. That
+/// can be fine, unless raising it is all that `mode` has them do.
+fn check_desktop(current_desktop: Option<&str>, mode: Mode) -> Check {
+    const LABEL: &str = "desktop is GNOME";
+    if is_gnome(current_desktop) {
+        return Check::pass(LABEL);
+    }
+    let off = format!("auto-focus is off: {}", needs_gnome(current_desktop));
+    if mode.notifies() {
+        Check::warn(LABEL, off)
+    } else {
+        Check::fail(
+            LABEL,
+            format!(
+                "claude-focus config set mode notify-only — alerts do nothing now, because {off}"
+            ),
+        )
+    }
 }
 
-/// The programs that alerts run.
+/// The programs that show the banner and play the sound.
 fn check_programs(config: &Config) -> Vec<Check> {
     let mut checks = vec![Check::fail_unless(
         on_path("notify-send"),

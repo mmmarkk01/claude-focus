@@ -363,22 +363,33 @@ fn desktop_rows(home: &Path, mode: &str, desktop: Option<&str>) -> Vec<String> {
 #[test]
 fn another_desktop_warns_that_auto_focus_is_off() {
     let dir = TestDir::new("desktop-other");
-    for mode in ["both", "focus-only"] {
+    assert_eq!(
+        desktop_rows(&dir, "both", Some("KDE")),
+        ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+    );
+    assert_eq!(
+        desktop_rows(&dir, "both", Some("Budgie:GNOME")),
+        ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"Budgie:GNOME\""]
+    );
+    for unset in [None, Some("")] {
         assert_eq!(
-            desktop_rows(&dir, mode, Some("KDE")),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+            desktop_rows(&dir, "both", unset),
+            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP isn't set"]
         );
-        assert_eq!(
-            desktop_rows(&dir, mode, Some("Budgie:GNOME")),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"Budgie:GNOME\""]
-        );
-        for unset in [None, Some("")] {
-            assert_eq!(
-                desktop_rows(&dir, mode, unset),
-                ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP isn't set"]
-            );
-        }
     }
+}
+
+#[test]
+fn focus_only_fails_where_it_makes_alerts_do_nothing() {
+    let dir = TestDir::new("desktop-focus-only");
+    assert_eq!(
+        desktop_rows(&dir, "focus-only", Some("KDE")),
+        ["[FAIL] desktop is GNOME | fix: claude-focus config set mode notify-only — alerts do nothing now, because auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+    );
+    assert_eq!(
+        desktop_rows(&dir, "focus-only", Some("GNOME")),
+        ["[PASS] desktop is GNOME"]
+    );
 }
 
 #[test]
@@ -396,6 +407,48 @@ fn gnome_gets_no_desktop_warning() {
 fn notifications_only_gets_no_desktop_warning() {
     let dir = TestDir::new("desktop-notify-only");
     assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
+}
+
+#[test]
+fn the_extension_is_only_checked_where_alerts_use_it() {
+    let dir = TestDir::new("extension-unused");
+    let extension_rows = |mode: &str, desktop: &str| {
+        write_config(&dir, &format!("mode = \"{mode}\"\n"));
+        let out = claude_focus(&dir, &[&dir], Some(desktop), &["doctor"]);
+        rows(&out, "extension")
+    };
+    for mode in ["both", "focus-only"] {
+        // Neither answering nor enabled.
+        assert_eq!(extension_rows(mode, "GNOME").len(), 2, "{mode}");
+        assert_eq!(extension_rows(mode, "KDE"), [""; 0], "{mode}");
+    }
+    assert_eq!(extension_rows("notify-only", "GNOME"), [""; 0]);
+    assert_eq!(extension_rows("notify-only", "KDE"), [""; 0]);
+}
+
+#[test]
+fn notifications_and_sound_are_not_checked_with_focus_only() {
+    let dir = TestDir::new("notify-unused");
+    // Everything they need is missing.
+    let missing = |mode: &str| {
+        write_config(
+            &dir,
+            &format!("mode = \"{mode}\"\nplay_sound = true\nsound_file = \"/no/such/file\"\n"),
+        );
+        let out = doctor(&dir);
+        let mut found = rows(&out, "notify-send");
+        found.extend(rows(&out, "sound"));
+        found
+    };
+    for mode in ["both", "notify-only"] {
+        let found = missing(mode);
+        assert_eq!(found.len(), 3, "{mode}: {found:?}");
+        assert!(
+            found.iter().all(|row| row.starts_with("[FAIL]")),
+            "{found:?}"
+        );
+    }
+    assert_eq!(missing("focus-only"), [""; 0]);
 }
 
 /// Doctor's rows about the running extension, with `installed` as the version in

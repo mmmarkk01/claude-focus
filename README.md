@@ -515,7 +515,7 @@ This removes the binary, GNOME extension, update-check cache, debug log, and all
 
 ## Troubleshooting
 
-Start with `claude-focus doctor`. If that finds nothing, the debug log tells what happened.
+Start with `claude-focus doctor`. It checks what alerts use in your `mode` and on your desktop: nothing about notifications and sound with `focus-only`, and nothing about the GNOME extension with `notify-only` or outside GNOME. If it finds nothing, the debug log tells what happened.
 
 ### Debug log
 
@@ -558,7 +558,7 @@ To log a single session, or when the config file itself is broken, start Claude 
 - Verify the extension is enabled: `gnome-extensions info focus-by-pid@claude.local`
 - Check extension logs: `journalctl /usr/bin/gnome-shell -f`
 - Stopped after a distro upgrade? GNOME Shell doesn't load an extension that isn't made for its version, and doesn't say so. `claude-focus doctor` names the running version and tells you to update claude-focus if the installed extension doesn't support it
-- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`
+- Auto-focus only works on GNOME (Wayland or X11). `claude-focus doctor` warns when `XDG_CURRENT_DESKTOP` names a desktop without GNOME Shell (Budgie and GNOME Flashback included) or isn't set, unless `mode` is `notify-only`. With `focus-only` it's a failure, because alerts then do nothing at all
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
