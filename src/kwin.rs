@@ -9,7 +9,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -17,9 +16,10 @@ use zbus::export::futures_core::Stream;
 use zbus::message::Type;
 use zbus::{block_on, Connection, Message, MessageStream};
 
+use crate::border::Flash;
 use crate::dbus::{is_unknown_object, session_bus};
 use crate::windows::{Desktop, Window};
-use crate::{border, dirs, sessions};
+use crate::{dirs, sessions};
 
 const DEST: &str = "org.kde.KWin";
 const SCRIPTING: &str = "org.kde.kwin.Scripting";
@@ -60,7 +60,7 @@ fn new_name() -> String {
 }
 
 /// The script for a border around the window `id`.
-fn border_script(name: &str, id: &str, duration: Duration, is_plasma_5: bool) -> Result<String> {
+fn border_script(name: &str, id: &str, flash: Flash, is_plasma_5: bool) -> Result<String> {
     let imports = if is_plasma_5 {
         "import QtQuick 2.15; import QtQuick.Window 2.15; import org.kde.kwin 2.0"
     } else {
@@ -69,9 +69,9 @@ fn border_script(name: &str, id: &str, duration: Duration, is_plasma_5: bool) ->
     // JSON is also how QML writes a text.
     let script = BORDER
         .replace("$IS_PLASMA_5", &is_plasma_5.to_string())
-        .replace("$WIDTH", &border::WIDTH.to_string())
-        .replace("$COLOR", &format!("\"#{:06x}\"", border::COLOR))
-        .replace("$DURATION", &duration.as_millis().to_string())
+        .replace("$WIDTH", &flash.width.to_string())
+        .replace("$COLOR", &format!("\"{}\"", flash.color))
+        .replace("$DURATION", &flash.duration().as_millis().to_string())
         .replace("$SCRIPT", &serde_json::to_string(name)?)
         .replace("$WINDOW", &serde_json::to_string(id)?);
     Ok(format!("{imports}\n{script}"))
@@ -228,9 +228,9 @@ impl Desktop for KWin {
         Ok(())
     }
 
-    fn flash(&mut self, id: &String, duration: Duration) -> Result<()> {
+    fn flash(&mut self, id: &String, flash: Flash) -> Result<()> {
         let name = new_name();
-        let script = border_script(&name, id, duration, self.is_plasma_5)?;
+        let script = border_script(&name, id, flash, self.is_plasma_5)?;
         block_on(self.start(QML, &name, &script))?;
         Ok(())
     }
@@ -239,15 +239,20 @@ impl Desktop for KWin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::border::Color;
 
     #[test]
     fn the_border_script_is_filled_in() {
-        let duration = Duration::from_millis(1500);
-        let script = |is_plasma_5| border_script("a-1", "{b-2}", duration, is_plasma_5).unwrap();
+        let flash = Flash {
+            duration_ms: 1500,
+            width: 5,
+            color: Color(0xff_88_00),
+        };
+        let script = |is_plasma_5| border_script("a-1", "{b-2}", flash, is_plasma_5).unwrap();
         for part in [
             "isPlasma5: false",
-            "size: 3\n",
-            "\"#00ff41\"",
+            "size: 5\n",
+            "\"#ff8800\"",
             "interval: 1500\n",
             "[\"a-1\"]",
             "=== \"{b-2}\"",

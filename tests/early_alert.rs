@@ -317,7 +317,7 @@ fn the_terminal_is_found_after_the_hook_has_exited() {
     terminal.wait().unwrap();
     assert_eq!(
         call,
-        format!("HighlightBySession([cf:50613d2b], {pid}, 5000)")
+        format!("RaiseSession([cf:50613d2b], {pid}, 5000, 3, 00ff41)")
     );
 }
 

@@ -8,6 +8,7 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
+use crate::border::{Color, Flash, MAX_WIDTH};
 use crate::config::{config_path, describe_toml_error, read_text, Config, Mode, TYPE_KEYS};
 use crate::debug_log;
 use crate::files::{resolve_symlinks, write_atomic};
@@ -32,11 +33,13 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 13] = [
+pub const KEYS: [&str; 15] = [
     "enabled",
     "mode",
     "notify_types",
     "notification_timeout_ms",
+    "border_width",
+    "border_color",
     "alert_delay_ms",
     "alert_interval_ms",
     "play_sound",
@@ -70,6 +73,8 @@ pub fn parse(args: &[String]) -> Result<ConfigCmd> {
             key: key.to_string(),
             value: value.to_string(),
         }),
+        // As with an unquoted #ff8800, which the shell leaves out.
+        ["set", key] => bail!("no value for {key} (one that starts with # needs quotes)"),
         ["unset", key] => Ok(ConfigCmd::Unset {
             key: key.to_string(),
         }),
@@ -192,6 +197,10 @@ impl Report {
             warnings.push(format!("quiet_hours {e}, so it is ignored"));
             config.quiet_hours = None;
         }
+        warnings.extend(config.border_errors().iter().map(ToString::to_string));
+        let Flash { width, color, .. } = config.flash();
+        config.border_width = width.into();
+        config.border_color = color.to_string();
         let mut watch_paths = vec![path.display().to_string()];
         if target != path {
             watch_paths.push(target.display().to_string());
@@ -293,6 +302,19 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
         "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
         "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
         "alert_interval_ms" => parse_ms("interval", value, MAX_ALERT_INTERVAL_MS)?.into(),
+        "border_width" => {
+            let width: Option<u8> = value.trim().parse().ok();
+            let width = width.filter(|n| *n <= MAX_WIDTH).with_context(|| {
+                format!("invalid width {value:?}: expected pixels, from 0 to {MAX_WIDTH}")
+            })?;
+            i64::from(width).into()
+        }
+        "border_color" => {
+            let color: Color = value
+                .parse()
+                .map_err(|e| anyhow!("invalid color: {e}, e.g. \"#ff8800\""))?;
+            color.to_string().into()
+        }
         "sound_file" => {
             ensure!(
                 !value.trim().is_empty(),
@@ -673,6 +695,27 @@ mod tests {
     }
 
     #[test]
+    fn the_border_is_checked() {
+        let width = |v| apply_set("", "border_width", v).map(|c| cfg(&c).border_width);
+        assert_eq!(width("0").unwrap(), 0);
+        assert_eq!(width("50").unwrap(), 50);
+        for bad in ["51", "300", "-1", "2.5", "wide"] {
+            let error = width(bad).unwrap_err().to_string();
+            assert!(error.ends_with("from 0 to 50"), "{error}");
+        }
+        let color = |v| apply_set("", "border_color", v);
+        assert_eq!(
+            color("FF8800").unwrap().trim(),
+            "border_color = \"#ff8800\""
+        );
+        let error = color("orange").unwrap_err().to_string();
+        assert!(error.contains("\"orange\" isn't \"#rrggbb\""), "{error}");
+        // What the shell makes of `config set border_color #ff8800`.
+        let error = parse(&s(&["set", "border_color"])).unwrap_err().to_string();
+        assert!(error.contains("needs quotes"), "{error}");
+    }
+
+    #[test]
     fn quiet_hours_validated_and_unsettable() {
         let out = apply_set("", "quiet_hours", "22:00-08:00").unwrap();
         assert_eq!(cfg(&out).quiet_hours.as_deref(), Some("22:00-08:00"));
@@ -888,6 +931,12 @@ mod tests {
         assert!(bad_quiet["config"]["quiet_hours"].is_null());
         assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
         assert!(bad_quiet["error"].is_null());
+
+        // The same goes for a border that can't be.
+        let bad_border = get_json(p, p, ok("border_width = 99\nborder_color = \"red\"\n"));
+        assert_eq!(bad_border["config"]["border_width"], 50);
+        assert_eq!(bad_border["config"]["border_color"], "#00ff41");
+        assert_eq!(bad_border["warnings"].as_array().unwrap().len(), 2);
 
         // A misspelled type is kept in the list, but said to be unknown.
         let typo = get_json(p, p, ok("notify_types = [\"idle_promt\"]\n"));

@@ -96,7 +96,7 @@ fn run(command: Command) -> Result<()> {
         }
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
         Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
-        Command::Border { window, duration } => border::show(&window, duration)?,
+        Command::Border { window, flash } => border::show(&window, flash)?,
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
         Command::Hooks(cmd) => hooks_cmd::run(&cmd)?,
@@ -126,7 +126,7 @@ enum Command {
     /// Internal too: see `border::start`.
     Border {
         window: String,
-        duration: Duration,
+        flash: border::Flash,
     },
     Config(config_cmd::ConfigCmd),
     Enable(bool),
@@ -152,12 +152,15 @@ fn parse_args(args: &[String]) -> Result<Command> {
     };
     Ok(match name.as_str() {
         "hook" => Command::Hook,
-        "alert-if-open" => match text_and_time(rest) {
-            Some((session, delay)) => Command::AlertIfOpen { session, delay },
-            None => Command::Help,
+        "alert-if-open" => match (rest.first(), rest.get(1).and_then(|d| d.parse().ok())) {
+            (Some(session), Some(ms)) => Command::AlertIfOpen {
+                session: session.clone(),
+                delay: Duration::from_millis(ms),
+            },
+            _ => Command::Help,
         },
-        "border" => match text_and_time(rest) {
-            Some((window, duration)) => Command::Border { window, duration },
+        "border" => match border::parse_args(rest) {
+            Some((window, flash)) => Command::Border { window, flash },
             None => Command::Help,
         },
         "alert-once-marked" => match rest.first().map(|pid| pid.parse()).transpose() {
@@ -178,12 +181,6 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "test" => Command::Test(rest.first().map(|t| t.as_str().into())),
         _ => Command::Help, // `--help` and `-h` too
     })
-}
-
-/// The two arguments of some internal commands. The time is in milliseconds.
-fn text_and_time(args: &[String]) -> Option<(String, Duration)> {
-    let ms = args.get(1)?.parse().ok()?;
-    Some((args[0].clone(), Duration::from_millis(ms)))
 }
 
 fn print_help() {
@@ -471,7 +468,7 @@ fn dispatch(
         // Asks tmux, which can be slow to answer.
         pid: process_tree::terminal_pid_from(pid),
         session_marker: session_marker.clone(),
-        duration_ms: config.notification_timeout_ms,
+        flash: config.flash(),
     };
     let raise = || {
         let target = target();
@@ -574,13 +571,17 @@ mod tests {
             ),
             (&["alert-once-marked", "x"], Command::Help),
             (
-                &["border", "42", "3000"],
+                &["border", "42", "3000", "5", "#ff8800"],
                 Command::Border {
                     window: "42".into(),
-                    duration: Duration::from_secs(3),
+                    flash: border::Flash {
+                        duration_ms: 3000,
+                        width: 5,
+                        color: border::Color(0xff_88_00),
+                    },
                 },
             ),
-            (&["border", "42"], Command::Help),
+            (&["border", "42", "3000"], Command::Help),
         ] {
             assert_eq!(parse(args).unwrap(), expected, "{args:?}");
         }

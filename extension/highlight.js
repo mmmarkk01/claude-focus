@@ -2,8 +2,6 @@
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
-const WIDTH = 3;
-const COLOR = '#00ff41';
 const FADE_MS = 300;
 
 // The borders on screen, at most one per window.
@@ -12,15 +10,17 @@ export class Highlights {
 
     // Show a border around `win` for `durationMs`, and then fade it out. It is a
     // child of the window's actor. So it goes where the window goes, is covered
-    // or hidden along with it, and is destroyed when the window closes.
-    flash(win, durationMs) {
+    // or hidden along with it, and is destroyed when the window closes. `width` is
+    // in pixels, and `color` is 0xRRGGBB. The defaults are for callers from before
+    // those were settings.
+    flash(win, durationMs, width = 3, color = 0x00ff41) {
         this._borders.get(win)?.destroy();
         const actor = win.get_compositor_private();
-        if (!actor)
-            return; // the window is closing
+        if (!actor || !width)
+            return; // the window is closing, or the user wants no border
 
         const border = new St.Widget({
-            style: `border: ${WIDTH}px solid ${COLOR};`,
+            style: `border: ${width}px solid #${color.toString(16).padStart(6, '0')};`,
             reactive: false,
         });
         let timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, durationMs, () => {
@@ -43,7 +43,7 @@ export class Highlights {
         this._borders.set(win, border);
 
         actor.add_child(border);
-        const update = () => place(border, win, actor);
+        const update = () => place(border, width, win, actor);
         update();
         win.connectObject('size-changed', update, 'position-changed', update, border);
     }
@@ -55,14 +55,15 @@ export class Highlights {
     }
 }
 
-// Put `border` around the frame of `win`. On a side without room for it, at the
-// edge of the screen or against the top bar or a dock, it goes just inside.
-function place(border, win, actor) {
+// Put `border`, which is this wide, around the frame of `win`. On a side without
+// room for it, at the edge of the screen or against the top bar or a dock, it goes
+// just inside.
+function place(border, borderWidth, win, actor) {
     if (win.get_monitor() < 0)
         return; // no screen connected: asking for the work area would crash GNOME
 
     // St draws the border this much wider on a HiDPI screen.
-    const width = WIDTH * St.ThemeContext.get_for_stage(global.stage).scale_factor;
+    const width = borderWidth * St.ThemeContext.get_for_stage(global.stage).scale_factor;
     const frame = win.get_frame_rect();
     const area = win.get_work_area_current_monitor();
     const margin = room => room < width ? 0 : width;

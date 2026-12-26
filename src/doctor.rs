@@ -177,6 +177,9 @@ fn check_settings(config: &Config) -> Vec<Check> {
     for e in config.notify_errors() {
         checks.push(Check::warn("a [notify] setting is ignored", e.to_string()));
     }
+    for e in config.border_errors() {
+        checks.push(Check::warn("a border setting can't be used", e.to_string()));
+    }
     if let Some(e) = config.quiet_hours_error() {
         checks.push(Check::warn(
             "quiet_hours is ignored",

@@ -778,13 +778,15 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     let target = FocusTarget {
         pid,
         session_marker: session_marker(&s.id),
-        duration_ms: Config::load().notification_timeout_ms,
+        flash: Config::load().flash(),
     };
     if cmd.target_only {
         let v = serde_json::json!({
             "pid": target.pid.unwrap_or(0),
             "marker": target.session_marker.unwrap_or_default(),
-            "duration_ms": target.duration_ms,
+            "duration_ms": target.flash.duration_ms,
+            "border_width": target.flash.width,
+            "border_color": target.flash.color.0,
         });
         outln!("{v}");
         return Ok(());

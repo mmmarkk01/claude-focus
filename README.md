@@ -8,7 +8,7 @@ When Claude Code needs input — a permission prompt, a question, or it's waitin
 
 1. **Send a desktop notification** with a contextual title that includes the project directory (e.g. "Claude Code — Permission Required · my-project"), so you can tell which session needs attention when several are running
 2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere. This is off by default: turn it on with `claude-focus config set play_sound true`
-3. **Bring the terminal to the foreground** (auto-focus) on GNOME, KDE Plasma, Sway and any desktop on X11, and flash a green border around it (see [Supported desktops](#supported-desktops))
+3. **Bring the terminal to the foreground** (auto-focus) on GNOME, KDE Plasma, Sway and any desktop on X11, and flash a border around it, green or [any other color](#options) (see [Supported desktops](#supported-desktops))
 
 ![An alert: a banner says that Claude Code needs permission in my-project, the session's terminal is in front with a green border around it, and the top bar shows that one session waits](https://raw.githubusercontent.com/mmmarkk01/claude-focus/staging/docs/images/alert.png)
 
@@ -128,6 +128,7 @@ claude-focus config                   # show the effective settings
 claude-focus config set mode notify-only
 claude-focus config set notify_types permission_prompt,idle_prompt
 claude-focus config set quiet_hours 22:00-08:00
+claude-focus config set border_color ff8800
 claude-focus config unset quiet_hours # back to the default
 claude-focus config get --json        # machine-readable (what the UI reads)
 claude-focus config set debug_log true # log what alerts do (see Troubleshooting)
@@ -208,6 +209,7 @@ claude-focus picks the way to raise a window by the desktop it runs on. There is
 - Budgie and GNOME Flashback name GNOME too, but can't run the extension. They count as other desktops.
 - The X11 support is built in: you don't need `wmctrl` or `xdotool`.
 - The border goes along with the window, and clicks go through it. It's gone when the window closes, and hidden while that is minimized or on another workspace. On GNOME, a window in front of the terminal covers the border too. Elsewhere the border is on top of all windows, so it hides when you go to a window in front of the terminal.
+- Change its look with `border_color` and `border_width`, or in the settings window. The width follows the scaling of your display, except on X11 without GNOME. After an update from a version without these settings, GNOME shows the default border until you log out and back in.
 
 ### Process Tree Walking (tmux-aware)
 
@@ -223,8 +225,8 @@ The extension listens on your **session bus**, and claude-focus assumes a single
 
 What the extension does limit is what a call can do:
 
-- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `HighlightBySession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`.
-- **By session marker** (`HighlightBySession`, and `IsSessionFocused`, which only tells whether that window is focused), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
+- **By PID** (`ActivateByPid`, `HighlightByPid`, and the PID fallback in `RaiseSession`), it only raises windows whose process name is a known terminal. Any other PID returns `false`. claude-focus itself never calls `ActivateByPid`, which is there for trying things out by hand. `HighlightByPid` is also kept for claude-focus versions from before `HighlightBySession`, and that one for versions from before `RaiseSession`.
+- **By session marker** (`RaiseSession`, `HighlightBySession`, and `IsSessionFocused`, which only tells whether that window is focused), it only accepts a complete `[cf:<id8>]` tag, not arbitrary title text.
 
 These limits prevent misuse, but they are not a security boundary. Another program in your session can still raise one of your terminals, give itself a terminal's process name, or put a marker in its own window title.
 
@@ -470,6 +472,10 @@ notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 # banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
+# The border's width in pixels, up to 50, and its color. 0 = no border.
+border_width = 3
+border_color = "#00ff41"
+
 # How long a permission prompt, question or plan may stay open before the alert
 # (ms). Answer sooner and there is none. 10000 = wait for Claude Code's own
 # notification, about 6 seconds. Needs waiting_list = true.
@@ -528,6 +534,8 @@ debug_log = false
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
 | `notification_timeout_ms` | Integer (ms), up to `600000` | `5000` | How long the border around the window flashes. Also the timeout of the banner, but GNOME decides that by itself |
+| `border_width` | Integer (pixels), up to `50` | `3` | How wide that border is. `0` = no border: the window still comes to the front |
+| `border_color` | `"#rrggbb"` | `"#00ff41"` | Its color. In a shell, put it in quotes or leave out the `#` |
 | `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
 | `alert_interval_ms` | Integer (ms), up to `600000` | `10000` | How long after an alert others of the same type [only show a banner](#when-many-alerts-come-at-once) |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |

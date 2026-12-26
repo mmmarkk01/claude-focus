@@ -7,6 +7,7 @@ use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use crate::border::Flash;
 use crate::dbus::GnomeShellFocuser;
 use crate::kwin::KWin;
 use crate::sway::{self, Sway};
@@ -17,12 +18,12 @@ use crate::x11::X11;
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is what the hooks put in the title (see `title.rs`). The extension also uses it to
 /// look up the window that the session was last typed in. A border flashes
-/// around the window for `duration_ms`.
+/// around the window.
 #[derive(Debug, Clone)]
 pub struct FocusTarget {
     pub pid: Option<u32>,
     pub session_marker: Option<String>,
-    pub duration_ms: u32,
+    pub flash: Flash,
 }
 
 /// The result of a focus attempt. Drives 4.3b notify-suppression.
@@ -334,7 +335,7 @@ mod tests {
         let t = FocusTarget {
             pid: Some(1),
             session_marker: None,
-            duration_ms: 0,
+            flash: crate::config::Config::default().flash(),
         };
         let noop = NoopFocuser("no GNOME".into());
         assert_eq!(noop.focus(&t), FocusOutcome::NotAsked("no GNOME".into()));

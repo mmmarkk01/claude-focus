@@ -4,6 +4,7 @@
 // binary (`config set`), which validates it and keeps the file's comments.
 
 import Adw from 'gi://Adw';
+import Gdk from 'gi://Gdk';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
@@ -71,16 +72,16 @@ class PrefsUi {
         this._unwatch?.();
         this._unwatch = null;
         // Closing right after changing a number must still save it.
-        for (const [key, {timer, ms}] of this._pending) {
+        for (const [key, {timer, number}] of this._pending) {
             GLib.source_remove(timer);
-            Cli.setValue(key, ms);
+            Cli.setValue(key, number);
         }
         this._pending.clear();
     }
 
-    // A row for the setting `key`, which is in milliseconds. `range` is the
-    // lowest and highest number of seconds, and the step.
-    _secondsRow(key, range, title, subtitle) {
+    // A row for the setting `key`, a number. `range` is the lowest and highest
+    // one that the row shows, and the step. The setting is `unit` times that.
+    _numberRow(key, unit, range, title, subtitle) {
         const row = Adw.SpinRow.new_with_range(...range);
         row.title = title;
         row.subtitle = subtitle;
@@ -93,14 +94,19 @@ class PrefsUi {
             if (this._pending.has(key))
                 GLib.source_remove(this._pending.get(key).timer);
             const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 400, () => {
-                const {ms} = this._pending.get(key);
+                const {number} = this._pending.get(key);
                 this._pending.delete(key);
-                this._set(key, ms);
+                this._set(key, number);
                 return GLib.SOURCE_REMOVE;
             });
-            this._pending.set(key, {timer, ms: Math.round(row.value * 1000)});
+            this._pending.set(key, {timer, number: Math.round(row.value * unit)});
         });
         return row;
+    }
+
+    // The same for a time, which is in milliseconds and shown in seconds.
+    _secondsRow(key, ...args) {
+        return this._numberRow(key, 1000, ...args);
     }
 
     // The buttons to play and to pick a sound file. `file` returns the current
@@ -299,6 +305,31 @@ class PrefsUi {
         this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1], 'Flash the border for',
             'Seconds. How long the banner stays is up to GNOME.');
         alerts.add(this._timeoutRow);
+        this._widthRow = this._numberRow('border_width', 1, [0, 50, 1], 'Border width',
+            'Pixels. With 0 there is no border.');
+        alerts.add(this._widthRow);
+        this._colorRow = new Adw.ActionRow({title: 'Border color'});
+        const resetColor = new Gtk.Button({
+            icon_name: 'edit-undo-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Default color',
+            css_classes: ['flat'],
+        });
+        resetColor.connect('clicked', () => this._write(() => Cli.unsetValue('border_color')));
+        this._colorButton = new Gtk.ColorDialogButton({
+            valign: Gtk.Align.CENTER,
+            dialog: new Gtk.ColorDialog({title: 'Border color', with_alpha: false}),
+        });
+        this._colorButton.connect('notify::rgba', () => {
+            const {red, green, blue} = this._colorButton.rgba;
+            const hex = [red, green, blue].map(part =>
+                Math.round(part * 255).toString(16).padStart(2, '0'));
+            this._set('border_color', `#${hex.join('')}`);
+        });
+        this._colorRow.add_suffix(resetColor);
+        this._colorRow.add_suffix(this._colorButton);
+        this._colorRow.activatable_widget = this._colorButton;
+        alerts.add(this._colorRow);
 
         this._soundRow = new Adw.SwitchRow({title: 'Play sound'});
         this._soundRow.connect('notify::active', () => this._set('play_sound', this._soundRow.active));
@@ -570,6 +601,13 @@ class PrefsUi {
             if (!this._pending.has('notification_timeout_ms'))
                 this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
             // Older binaries don't have these keys: nothing to switch.
+            if (!this._pending.has('border_width'))
+                this._widthRow.value = c.border_width ?? 3;
+            this._widthRow.sensitive = c.border_width !== undefined;
+            const color = new Gdk.RGBA();
+            color.parse(c.border_color ?? '#00ff41');
+            this._colorButton.rgba = color;
+            this._colorRow.sensitive = c.border_width !== undefined;
             if (!this._pending.has('alert_delay_ms'))
                 this._delayRow.value = (c.alert_delay_ms ?? 0) / 1000;
             this._delayRow.sensitive = c.alert_delay_ms !== undefined && c.waiting_list;

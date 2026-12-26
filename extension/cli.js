@@ -108,8 +108,9 @@ export async function listWaiting(cancellable = null) {
     return r.ok && data.api === 1 ? data : null;
 }
 
-// Show the session's tmux pane, if it has one. {pid, marker, duration_ms} of
-// the window to raise, or {error}.
+// Show the session's tmux pane, if it has one. {pid, marker, duration_ms,
+// border_width, border_color} for the window to raise, or {error}. Older binaries
+// leave out the last two.
 export async function focusTarget(id) {
     const r = await run(['focus', id, '--target']);
     if (!r.ok)

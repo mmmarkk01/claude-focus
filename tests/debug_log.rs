@@ -106,7 +106,7 @@ fn it_tells_what_became_of_an_alert() {
         "on desktop Some(\"GNOME\"), session type Some(\"wayland\")",
         "looking for the terminal: process ",
         "asking the GNOME extension failed: ",
-        "session_marker: Some(\"[cf:50613d2b]\"), duration_ms: 5000 }: Unavailable(\"the GNOME extension\")",
+        "session_marker: Some(\"[cf:50613d2b]\"), flash: Flash { duration_ms: 5000, width: 3, color: Color(65345) } }: Unavailable(\"the GNOME extension\")",
         "gsettings: show-banners is \"true\"",
         "started notify-send [",
         "can't start pw-play: No such file or directory",

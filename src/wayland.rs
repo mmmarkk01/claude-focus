@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use rustix::fs::{memfd_create, MemfdFlags};
 use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 
-use crate::border::{self, Rect};
+use crate::border::{self, Flash, Rect};
 use crate::dirs;
 
 /// Where the compositor listens: a path, or a name in `XDG_RUNTIME_DIR`.
@@ -174,7 +174,7 @@ impl Overlay {
 
     /// Show a border here instead of where it was. The place is from the corner
     /// of the screen with this name.
-    pub fn show(&mut self, screen: &str, place: Rect) -> Result<()> {
+    pub fn show(&mut self, screen: &str, place: Rect, flash: Flash) -> Result<()> {
         const OVERLAY: u32 = 3;
         const TOP_LEFT: u32 = 1 | 4;
         // Also over the space that a bar keeps for itself.
@@ -220,7 +220,7 @@ impl Overlay {
         };
         self.send(layer, request::LAYER_ACK_CONFIGURE, &[Uint(serial)])?;
 
-        let (file, len) = picture(width, height)?;
+        let (file, len) = picture(width, height, flash)?;
         let pool = self.new_id();
         let args = [Uint(pool), Int(len)];
         self.send_with(
@@ -360,14 +360,14 @@ fn put(body: &mut Vec<u8>, args: &[Arg]) {
 }
 
 /// A picture of a border, in a file that is only in memory, and its length.
-fn picture(width: i32, height: i32) -> Result<(File, i32)> {
+fn picture(width: i32, height: i32, flash: Flash) -> Result<(File, i32)> {
     let row = usize::try_from(width)?;
     let mut pixels = vec![0; row * usize::try_from(height)?];
-    for line in border::lines(width, height) {
+    for line in border::lines(width, height, flash.width) {
         let (left, right) = (usize::try_from(line.x)?, usize::try_from(line.right())?);
         let (top, bottom) = (usize::try_from(line.y)?, usize::try_from(line.bottom())?);
         for row in pixels.chunks_exact_mut(row).take(bottom).skip(top) {
-            row[left..right].fill(0xff00_0000 | border::COLOR);
+            row[left..right].fill(0xff00_0000 | flash.color.0);
         }
     }
     let mut file = File::from(memfd_create("claude-focus", MemfdFlags::CLOEXEC)?);
@@ -381,6 +381,13 @@ mod tests {
     use std::io::Seek;
 
     use super::*;
+    use crate::border::Color;
+
+    const FLASH: Flash = Flash {
+        duration_ms: 3000,
+        width: 2,
+        color: Color(0xff_88_00),
+    };
 
     /// A compositor with two screens, which gives the least answer that will do.
     /// Returns the requests once the client is gone: the kind of object, the
@@ -468,10 +475,10 @@ mod tests {
             width: 20,
             height: 10,
         };
-        assert!(overlay.show("DP-9", place).is_err());
-        overlay.show("HDMI-A-1", place).unwrap();
+        assert!(overlay.show("DP-9", place, FLASH).is_err());
+        overlay.show("HDMI-A-1", place, FLASH).unwrap();
         place.x = 200;
-        overlay.show("DP-1", place).unwrap();
+        overlay.show("DP-1", place, FLASH).unwrap();
         overlay.hide().unwrap();
         overlay.hide().unwrap();
         drop(overlay);
@@ -529,7 +536,7 @@ mod tests {
 
     #[test]
     fn the_picture_has_only_the_lines() {
-        let (mut file, len) = picture(8, 9).unwrap();
+        let (mut file, len) = picture(8, 9, FLASH).unwrap();
         file.rewind().unwrap();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).unwrap();
@@ -542,7 +549,7 @@ mod tests {
             .collect();
         let row = |y: usize| -> String {
             let pixel = |p: &u32| {
-                if *p == 0xff00_ff41 {
+                if *p == 0xffff_8800 {
                     '#'
                 } else if *p == 0 {
                     '.'
@@ -553,10 +560,10 @@ mod tests {
             pixels[y * 8..][..8].iter().map(pixel).collect()
         };
         let rows: Vec<_> = (0..9).map(row).collect();
-        let (full, sides) = ("########", "###..###");
+        let (full, sides) = ("########", "##....##");
         assert_eq!(
             rows,
-            [full, full, full, sides, sides, sides, full, full, full]
+            [full, full, sides, sides, sides, sides, sides, full, full]
         );
     }
 }

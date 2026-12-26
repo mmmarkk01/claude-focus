@@ -3,12 +3,11 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
-use crate::border::{self, Border, Rect};
+use crate::border::{self, Border, Flash, Rect};
 use crate::dirs;
 use crate::wayland::Overlay;
 use crate::windows::{Desktop, Window};
@@ -76,8 +75,8 @@ impl Desktop for Sway {
         Ok(())
     }
 
-    fn flash(&mut self, id: &i64, duration: Duration) -> Result<()> {
-        border::start(id, duration)
+    fn flash(&mut self, id: &i64, flash: Flash) -> Result<()> {
+        border::start(id, flash)
     }
 }
 
@@ -86,16 +85,18 @@ pub struct SwayBorder {
     sway: Sway,
     overlay: Overlay,
     window: i64,
+    flash: Flash,
     /// Where it is now, if it's on the screen.
     shown: Option<Place>,
 }
 
 impl SwayBorder {
-    pub fn new(window: i64) -> Result<Self> {
+    pub fn new(window: i64, flash: Flash) -> Result<Self> {
         Ok(Self {
             sway: Sway::connect()?,
             overlay: Overlay::connect()?,
             window,
+            flash,
             shown: None,
         })
     }
@@ -104,10 +105,10 @@ impl SwayBorder {
 impl Border for SwayBorder {
     fn follow(&mut self) -> Result<()> {
         let tree = self.sway.ask(GET_TREE, "")?;
-        let place = border_in(&tree, self.window)?;
+        let place = border_in(&tree, self.window, self.flash.width)?;
         if place != self.shown {
             match &place {
-                Some(place) => self.overlay.show(&place.screen, place.rect)?,
+                Some(place) => self.overlay.show(&place.screen, place.rect, self.flash)?,
                 None => self.overlay.hide()?,
             }
             self.shown = place;
@@ -182,7 +183,7 @@ struct Place {
 
 /// The place of the border around the window `id`. `None` when that is out of
 /// sight. Fails when it has closed.
-fn border_in(tree: &[u8], id: i64) -> Result<Option<Place>> {
+fn border_in(tree: &[u8], id: i64, width: u8) -> Result<Option<Place>> {
     /// The nodes from the root down to the first one that `is_it`.
     fn path<'a>(node: &'a Node, is_it: &impl Fn(&Node) -> bool) -> Option<Vec<&'a Node>> {
         if is_it(node) {
@@ -218,7 +219,7 @@ fn border_in(tree: &[u8], id: i64) -> Result<Option<Place>> {
             .and_then(|path| window_in(&path))
             .is_some_and(|(other, place)| other.id != id && place.overlaps(&frame));
         let corner = screen.rect?;
-        let rect = border::around(frame, area);
+        let rect = border::around(frame, area, width);
         (window.visible && !is_behind).then(|| Place {
             screen: screen.name.clone().unwrap_or_default(),
             rect: Rect {
@@ -285,7 +286,7 @@ mod tests {
     }
 
     fn place_in(tree: &Value, id: i64) -> Option<Place> {
-        border_in(tree.to_string().as_bytes(), id).unwrap()
+        border_in(tree.to_string().as_bytes(), id, 3).unwrap()
     }
 
     fn place(screen: &str, x: i32, y: i32, width: i32, height: i32) -> Place {
@@ -315,7 +316,7 @@ mod tests {
     #[test]
     fn the_border_hides_with_the_window() {
         let mut tree = two_screens();
-        assert!(border_in(tree.to_string().as_bytes(), 42).is_err());
+        assert!(border_in(tree.to_string().as_bytes(), 42, 3).is_err());
 
         tree["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = false.into();
         let windows = &mut tree["nodes"][1]["nodes"][0]["floating_nodes"];
