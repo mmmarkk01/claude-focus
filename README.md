@@ -476,8 +476,8 @@ mode = "both"
 # Available: permission_prompt, idle_prompt, auth_success, elicitation_dialog
 notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 
-# How long the border around the window flashes (ms). Also the timeout of the
-# banner, but GNOME decides that by itself.
+# How long the border around the window flashes (ms), up to a minute. Also the
+# timeout of the banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
 # The border's width in pixels, up to 50, and its color. 0 = no border.
@@ -541,7 +541,7 @@ debug_log = false
 | `enabled` | `true` / `false` | `true` | Master switch. `false` = ignore notifications (the hook stays installed) |
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
-| `notification_timeout_ms` | Integer (ms), up to `600000` | `5000` | How long the border around the window flashes. Also the timeout of the banner, but GNOME decides that by itself |
+| `notification_timeout_ms` | Integer (ms), up to `600000` | `5000` | How long the border around the window flashes, but never more than `60000`. Also the timeout of the banner, but GNOME decides that by itself |
 | `border_width` | Integer (pixels), up to `50` | `3` | How wide that border is. `0` = no border: the window still comes to the front |
 | `border_color` | `"#rrggbb"` | `"#00ff41"` | Its color. In a shell, put it in quotes or leave out the `#` |
 | `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
@@ -661,8 +661,9 @@ To log a single session, or when the config file itself is broken, start Claude 
 - Check it isn't switched off: `claude-focus config` should show `enabled = true` (turn it on with `claude-focus on` or the Quick Settings tile). `claude-focus doctor` warns when it's off.
 
 **Your settings are ignored?**
-- A mistake anywhere in `config.toml` puts every setting back to its default until you fix it, so that you don't miss alerts. Each alert says so, and the Quick Settings tile shows *Config error*
-- `claude-focus doctor` and the settings window name the line and what's wrong with it
+- If `config.toml` can't be read, for example because of a missing quote or a `mode` that doesn't exist, every setting goes back to its default until you fix it, so that you don't miss alerts. Each alert says so, and the Quick Settings tile shows *Config error*
+- A misspelled name, or a number that is too high, only affects that setting
+- `claude-focus doctor` and the settings window say what's wrong in both cases
 
 **No Claude Focus tile in Quick Settings?**
 - Log out and back in after installing or updating the extension

@@ -59,6 +59,29 @@ pub const TYPE_KEYS: [&str; 4] = ["urgency", "title", "sound", "ignore_dnd"];
 /// The `sound` of a type that is to have none.
 pub const NO_SOUND: &str = "none";
 
+/// All settings but `[notify]`, in the order that `config` shows them.
+pub const KEYS: [&str; 15] = [
+    "enabled",
+    "mode",
+    "notify_types",
+    "notification_timeout_ms",
+    "border_width",
+    "border_color",
+    "alert_delay_ms",
+    "alert_interval_ms",
+    "play_sound",
+    "sound_file",
+    "quiet_hours",
+    "waiting_list",
+    "waiting_details",
+    "check_for_updates",
+    "debug_log",
+];
+
+pub const MAX_TIMEOUT_MS: u32 = 600_000;
+pub const MAX_ALERT_DELAY_MS: u32 = 60_000;
+pub const MAX_ALERT_INTERVAL_MS: u32 = 600_000;
+
 /// The settings. A key that the file leaves out has its value from `default`,
 /// so a config from before the key existed keeps working.
 #[derive(Debug, Deserialize, Serialize)]
@@ -70,7 +93,6 @@ pub struct Config {
     pub mode: Mode,
     pub notify_types: Vec<NotificationType>,
     pub notification_timeout_ms: u32,
-    /// As the user wrote them. `flash` is what they mean.
     pub border_width: u32,
     pub border_color: String,
     /// How long a permission prompt, question or plan may stay open before we
@@ -81,7 +103,6 @@ pub struct Config {
     pub alert_interval_ms: u32,
     pub play_sound: bool,
     pub sound_file: Option<String>,
-    /// As the user wrote it. `quiet_window` is what it means.
     pub quiet_hours: Option<String>,
     /// Track which sessions are waiting and list them in the GNOME top bar.
     pub waiting_list: bool,
@@ -99,6 +120,10 @@ pub struct Config {
     /// can't be used. Alerts then say so.
     #[serde(skip)]
     pub file_ignored: bool,
+    /// Not a setting either: what the file has that can't be used, and what
+    /// happens instead.
+    #[serde(skip)]
+    pub problems: Vec<String>,
 }
 
 impl Default for Config {
@@ -125,6 +150,7 @@ impl Default for Config {
             debug_log: false,
             notify: BTreeMap::new(),
             file_ignored: false,
+            problems: Vec::new(),
         }
     }
 }
@@ -170,48 +196,7 @@ impl Config {
             && self.urgency_for(notification_type) == Urgency::Critical
     }
 
-    /// What is ignored in the `[notify.<type>]` tables: types and settings that
-    /// we don't know.
-    pub fn notify_errors(&self) -> Vec<Error> {
-        let mut errors = Vec::new();
-        for (notification_type, own) in &self.notify {
-            if let NotificationType::Other(name) = notification_type {
-                if !name.is_empty() {
-                    errors.push(NotificationType::unknown_error(name));
-                }
-            }
-            errors.extend(own.unknown.keys().map(|key| {
-                anyhow!(
-                    "unknown setting {key:?} below [notify.{notification_type}]: expected any of {} (settings for all types go above the first [notify] line)",
-                    TYPE_KEYS.join(", ")
-                )
-            }));
-        }
-        errors
-    }
-
-    /// What's wrong with each name in `notify_types` that isn't a type we know,
-    /// so most likely a typo that never matches. An empty name is no mistake:
-    /// it stands for a notification without a type.
-    pub fn notify_types_errors(&self) -> Vec<Error> {
-        self.notify_types
-            .iter()
-            .filter_map(|t| match t {
-                NotificationType::Other(name) if !name.is_empty() => {
-                    Some(NotificationType::unknown_error(name))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Why `quiet_hours` is ignored, if it is.
-    pub fn quiet_hours_error(&self) -> Option<Error> {
-        self.quiet_hours.as_deref()?.parse::<QuietHours>().err()
-    }
-
-    /// The quiet hours. `None` when unset, and for a malformed value: a typo
-    /// must not silence alerts.
+    /// `quiet_hours`, if set.
     pub fn quiet_window(&self) -> Option<QuietHours> {
         self.quiet_hours.as_deref()?.parse().ok()
     }
@@ -219,32 +204,89 @@ impl Config {
     /// The border that flashes around the window.
     pub fn flash(&self) -> Flash {
         Flash {
-            duration_ms: self.notification_timeout_ms,
+            duration_ms: self.notification_timeout_ms.min(border::MAX_DURATION_MS),
             width: self.border_width.min(border::MAX_WIDTH.into()) as u8,
             color: self.border_color.parse().unwrap_or_default(),
         }
     }
 
-    /// Where the border isn't what the settings say.
-    pub fn border_errors(&self) -> Vec<Error> {
-        let mut errors = Vec::new();
-        let Flash { width, color, .. } = self.flash();
-        if self.border_width != u32::from(width) {
-            errors.push(anyhow!(
-                "border_width {} is too wide, so it is {width}",
-                self.border_width
-            ));
-        }
-        if let Err(e) = self.border_color.parse::<Color>() {
-            errors.push(anyhow!("border_color {e}, so it is \"{color}\""));
-        }
-        errors
+    /// Parse a config file's contents. The result only has values that can be used:
+    /// see `problems` for the others.
+    pub fn parse(contents: &str) -> Result<Self> {
+        let describe =
+            |e: toml::de::Error| anyhow!(describe_toml_error(e.message(), &e.to_string()));
+        let mut config: Self = toml::from_str(contents).map_err(describe)?;
+        // Not a flattened field in `Config`: errors would lose their position.
+        let keys: BTreeMap<String, IgnoredAny> = toml::from_str(contents).map_err(describe)?;
+        config.problems = keys
+            .keys()
+            .filter(|key| !KEYS.contains(&key.as_str()) && *key != "notify")
+            .map(|key| {
+                format!("unknown setting {key:?}: `claude-focus config` shows the ones there are")
+            })
+            .collect();
+        config.replace_unusable();
+        Ok(config)
     }
 
-    /// Parse a config file's contents.
-    pub fn parse(contents: &str) -> Result<Self> {
-        toml::from_str(contents)
-            .map_err(|e| anyhow!(describe_toml_error(e.message(), &e.to_string())))
+    /// Replace each value that can't be used, and add what's wrong with it to
+    /// `problems`.
+    fn replace_unusable(&mut self) {
+        let problems = &mut self.problems;
+        // Kept, as they do no harm. An empty name is no mistake: it stands for a
+        // notification without a type.
+        for notification_type in &self.notify_types {
+            if let Some(e) = unknown_type(notification_type) {
+                problems.push(format!("notify_types has an {e}"));
+            }
+        }
+        for (key, value, max) in [
+            (
+                "notification_timeout_ms",
+                &mut self.notification_timeout_ms,
+                MAX_TIMEOUT_MS,
+            ),
+            (
+                "border_width",
+                &mut self.border_width,
+                border::MAX_WIDTH.into(),
+            ),
+            (
+                "alert_delay_ms",
+                &mut self.alert_delay_ms,
+                MAX_ALERT_DELAY_MS,
+            ),
+            (
+                "alert_interval_ms",
+                &mut self.alert_interval_ms,
+                MAX_ALERT_INTERVAL_MS,
+            ),
+        ] {
+            if *value > max {
+                problems.push(format!("{key} {value} is too high, so it is {max}"));
+                *value = max;
+            }
+        }
+        let color = self.border_color.parse().unwrap_or_else(|e| {
+            let default = Color::default();
+            problems.push(format!("border_color {e}, so it is \"{default}\""));
+            default
+        });
+        self.border_color = color.to_string();
+        // A typo must not silence alerts.
+        if let Some(Err(e)) = self.quiet_hours.as_deref().map(str::parse::<QuietHours>) {
+            problems.push(format!("quiet_hours {e}, so it is ignored"));
+            self.quiet_hours = None;
+        }
+        for (notification_type, own) in &self.notify {
+            problems.extend(unknown_type(notification_type).map(|e| e.to_string()));
+            problems.extend(own.unknown.keys().map(|key| {
+                format!(
+                    "unknown setting {key:?} below [notify.{notification_type}]: expected any of {} (settings for all types go above the first [notify] line)",
+                    TYPE_KEYS.join(", ")
+                )
+            }));
+        }
     }
 
     /// The user's settings, or the defaults when there are none. Also the
@@ -268,6 +310,17 @@ impl Config {
                 .with_context(|| format!("invalid config at {}", path.display())),
             None => Ok(Self::default()),
         }
+    }
+}
+
+/// The error for a type that we don't know, so most likely a typo that never
+/// matches.
+fn unknown_type(notification_type: &NotificationType) -> Option<Error> {
+    match notification_type {
+        NotificationType::Other(name) if !name.is_empty() => {
+            Some(NotificationType::unknown_error(name))
+        }
+        _ => None,
     }
 }
 
@@ -378,26 +431,81 @@ mod tests {
     }
 
     #[test]
-    fn a_name_that_is_no_type_is_an_error() {
-        let errors = |types: &str| -> Vec<String> {
-            parse(&format!("notify_types = [{types}]\n"))
-                .notify_types_errors()
-                .iter()
-                .map(ToString::to_string)
-                .collect()
-        };
+    fn a_name_that_is_no_type_is_a_problem() {
+        let config = parse("notify_types = [\"permision_prompt\", \"Idle_Prompt\"]\n");
         let expected =
             "expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success";
         assert_eq!(
-            errors(r#""permision_prompt", "idle_prompt", "Idle_Prompt""#),
+            config.problems,
             [
-                format!("unknown notification type \"permision_prompt\": {expected}"),
-                format!("unknown notification type \"Idle_Prompt\": {expected}"),
+                format!(
+                    "notify_types has an unknown notification type \"permision_prompt\": {expected}"
+                ),
+                format!(
+                    "notify_types has an unknown notification type \"Idle_Prompt\": {expected}"
+                ),
             ]
         );
         // These can alert: a type that `config set` doesn't take, and no type.
-        assert_eq!(errors(r#""elicitation_complete", """#), [""; 0]);
-        assert!(Config::default().notify_types_errors().is_empty());
+        let config = parse("notify_types = [\"elicitation_complete\", \"\"]\n");
+        assert_eq!(config.problems, [""; 0]);
+    }
+
+    #[test]
+    fn every_setting_is_a_known_one() {
+        let config = serde_json::to_value(Config::default()).unwrap();
+        let mut expected = KEYS.to_vec();
+        expected.push("notify");
+        expected.sort_unstable();
+        let mut settings: Vec<_> = config.as_object().unwrap().keys().collect();
+        settings.sort_unstable();
+        assert_eq!(settings, expected);
+    }
+
+    #[test]
+    fn an_unknown_setting_is_a_problem_and_nothing_more() {
+        let config = parse("play_sounds = true\nenabled = false\n[notfy.idle_prompt]\n");
+        assert!(!config.enabled);
+        let problem = |name: &str| {
+            format!("unknown setting \"{name}\": `claude-focus config` shows the ones there are")
+        };
+        assert_eq!(config.problems, [problem("notfy"), problem("play_sounds")]);
+    }
+
+    #[test]
+    fn a_number_that_is_too_high_becomes_the_highest() {
+        for (key, max) in [
+            ("notification_timeout_ms", 600_000),
+            ("border_width", 50),
+            ("alert_delay_ms", 60_000),
+            ("alert_interval_ms", 600_000),
+        ] {
+            let value = |n: u32| {
+                let config = parse(&format!("enabled = false\n{key} = {n}\n"));
+                assert!(!config.enabled);
+                let value = serde_json::to_value(&config).unwrap()[key].clone();
+                (value, config.problems.join(", "))
+            };
+            assert_eq!(value(max), (max.into(), String::new()));
+            for n in [max + 1, 4_000_000_000] {
+                let problem = format!("{key} {n} is too high, so it is {max}");
+                assert_eq!(value(n), (max.into(), problem));
+            }
+        }
+    }
+
+    #[test]
+    fn a_border_flashes_for_a_minute_at_most() {
+        let duration = |ms: u32| {
+            let config = parse(&format!("notification_timeout_ms = {ms}\n"));
+            // The banner may stay longer.
+            assert_eq!(config.notification_timeout_ms, ms);
+            assert_eq!(config.problems, [""; 0]);
+            config.flash().duration_ms
+        };
+        assert_eq!(duration(8000), 8000);
+        assert_eq!(duration(60_000), 60_000);
+        assert_eq!(duration(600_000), 60_000);
     }
 
     #[test]
@@ -407,41 +515,23 @@ mod tests {
             .is_some());
         let cfg = parse("quiet_hours = \"late\"\n");
         assert_eq!(cfg.quiet_window(), None);
-        assert_eq!(cfg.quiet_hours.as_deref(), Some("late"));
+        assert_eq!(
+            cfg.problems,
+            ["quiet_hours \"late\" isn't \"HH:MM-HH:MM\", so it is ignored"]
+        );
     }
 
     #[test]
-    fn a_border_that_cannot_be_leaves_the_config_usable() {
-        let border = |contents: &str| {
-            let config = parse(&format!("enabled = false\n{contents}"));
+    fn a_color_that_cannot_be_is_the_default() {
+        let color = |color: &str| {
+            let config = parse(&format!("enabled = false\nborder_color = \"{color}\"\n"));
             assert!(!config.enabled);
-            let Flash { width, color, .. } = config.flash();
-            let errors = config.border_errors();
-            let errors = errors.iter().map(ToString::to_string).collect::<Vec<_>>();
-            (width, color.to_string(), errors.join(", "))
+            assert_eq!(config.flash().color.to_string(), config.border_color);
+            (config.border_color, config.problems.join(", "))
         };
-        let expected =
-            |width, color: &str, errors: &str| (width, color.to_string(), errors.to_string());
-        assert_eq!(border(""), expected(3, "#00ff41", ""));
-        assert_eq!(
-            border("border_width = 50\nborder_color = \"FF8800\"\n"),
-            expected(50, "#ff8800", "")
-        );
-        assert_eq!(
-            border("border_width = 0\nborder_color = \"orange\"\n"),
-            expected(
-                0,
-                "#00ff41",
-                "border_color \"orange\" isn't \"#rrggbb\", so it is \"#00ff41\""
-            )
-        );
-        for width in ["51", "259"] {
-            let error = format!("border_width {width} is too wide, so it is 50");
-            assert_eq!(
-                border(&format!("border_width = {width}\n")),
-                expected(50, "#00ff41", &error)
-            );
-        }
+        assert_eq!(color("FF8800"), ("#ff8800".into(), String::new()));
+        let problem = "border_color \"orange\" isn't \"#rrggbb\", so it is \"#00ff41\"";
+        assert_eq!(color("orange"), ("#00ff41".into(), problem.into()));
     }
 
     #[test]

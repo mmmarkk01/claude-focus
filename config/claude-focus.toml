@@ -9,8 +9,8 @@ mode = "both"
 # Available: permission_prompt, idle_prompt, auth_success, elicitation_dialog
 notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 
-# How long the border around the window flashes (ms). Also the timeout of the
-# banner, but GNOME decides that by itself.
+# How long the border around the window flashes (ms), up to a minute. Also the
+# timeout of the banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
 # The border's width in pixels, up to 50, and its color. 0 = no border.

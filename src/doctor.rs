@@ -196,23 +196,8 @@ fn check_settings(config: &Config) -> Vec<Check> {
             }
         }
     }
-    for e in config.notify_types_errors() {
-        checks.push(Check::warn(
-            "notify_types has an unknown name",
-            e.to_string(),
-        ));
-    }
-    for e in config.notify_errors() {
-        checks.push(Check::warn("a [notify] setting is ignored", e.to_string()));
-    }
-    for e in config.border_errors() {
-        checks.push(Check::warn("a border setting can't be used", e.to_string()));
-    }
-    if let Some(e) = config.quiet_hours_error() {
-        checks.push(Check::warn(
-            "quiet_hours is ignored",
-            format!("{e}. Set it, for example: claude-focus config set quiet_hours 22:00-08:00"),
-        ));
+    for problem in &config.problems {
+        checks.push(Check::warn("a setting can't be used", problem));
     }
     checks
 }

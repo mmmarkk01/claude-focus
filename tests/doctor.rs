@@ -529,7 +529,7 @@ fn settings_per_type_are_checked() {
             "[FAIL] sound file for permission_prompt exists | fix: set notify.permission_prompt.sound to a real path or \"none\"",
         ]
     );
-    let ignored = rows(&out, "is ignored");
+    let ignored = rows(&out, "can't be used");
     assert_eq!(ignored.len(), 1, "{ignored:?}");
     assert!(ignored[0].contains("\"debug_log\" below [notify.idle_prompt]"));
 }
@@ -615,48 +615,30 @@ fn a_missing_or_hung_bus_does_not_answer() {
 }
 
 #[test]
-fn quiet_hours_that_are_ignored_are_reported() {
-    let dir = TestDir::new("quiet-hours");
-    let report = |value: &str| {
-        write_config(&dir, &format!("quiet_hours = \"{value}\"\n"));
-        rows(&doctor(&dir), "quiet_hours")
-    };
-    assert_eq!(report("22:00-08:00"), [""; 0]);
-    assert_eq!(
-        report("22:00-24:00"),
-        ["[WARN] quiet_hours is ignored | \"22:00-24:00\" isn't \"HH:MM-HH:MM\". Set it, for example: claude-focus config set quiet_hours 22:00-08:00"]
-    );
-}
-
-#[test]
-fn a_border_that_cannot_be_is_reported() {
-    let dir = TestDir::new("border");
+fn settings_that_cannot_be_used_are_reported() {
+    let dir = TestDir::new("unusable");
     let report = |settings: &str| {
         write_config(&dir, settings);
-        rows(&doctor(&dir), "border")
+        rows(&doctor(&dir), "a setting can't be used")
     };
-    let good = "border_width = 0\nborder_color = \"#ff8800\"\n";
+    let row = |problem: &str| format!("[WARN] a setting can't be used | {problem}");
+    // The last type alerts when it's in the file, though `config set` refuses it.
+    let good = "quiet_hours = \"22:00-08:00\"\nborder_width = 0\nborder_color = \"#ff8800\"\n\
+                notify_types = [\"idle_prompt\", \"elicitation_complete\"]\n";
     assert_eq!(report(good), [""; 0]);
+    let bad = "play_sounds = true\nnotify_types = [\"permision_prompt\", \"idle_prompt\"]\n\
+               notification_timeout_ms = 4000000000\nborder_width = 99\nborder_color = \"red\"\n\
+               quiet_hours = \"22:00-24:00\"\n";
     assert_eq!(
-        report("border_width = 99\nborder_color = \"red\"\n"),
+        report(bad),
         [
-            "[WARN] a border setting can't be used | border_width 99 is too wide, so it is 50",
-            "[WARN] a border setting can't be used | border_color \"red\" isn't \"#rrggbb\", so it is \"#00ff41\"",
+            "unknown setting \"play_sounds\": `claude-focus config` shows the ones there are",
+            "notify_types has an unknown notification type \"permision_prompt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success",
+            "notification_timeout_ms 4000000000 is too high, so it is 600000",
+            "border_width 99 is too high, so it is 50",
+            "border_color \"red\" isn't \"#rrggbb\", so it is \"#00ff41\"",
+            "quiet_hours \"22:00-24:00\" isn't \"HH:MM-HH:MM\", so it is ignored",
         ]
-    );
-}
-
-#[test]
-fn unknown_names_in_notify_types_are_reported() {
-    let dir = TestDir::new("notify-types");
-    let report = |types: &str| {
-        write_config(&dir, &format!("notify_types = [{types}]\n"));
-        rows(&doctor(&dir), "notify_types")
-    };
-    // The second alerts when it's in the file, though `config set` refuses it.
-    assert_eq!(report(r#""idle_prompt", "elicitation_complete""#), [""; 0]);
-    assert_eq!(
-        report(r#""permision_prompt", "idle_prompt""#),
-        ["[WARN] notify_types has an unknown name | unknown notification type \"permision_prompt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success"]
+        .map(row)
     );
 }
