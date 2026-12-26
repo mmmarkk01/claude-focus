@@ -83,6 +83,11 @@ export async function checkUpdate(refresh = false, cancellable = null) {
     return parseJson(await run(args, cancellable), 'Update checks need a newer claude-focus');
 }
 
+// {checks: [{level, label, note or fix}]} or {error}: see `doctorRows`.
+export async function doctor() {
+    return parseJson(await run(['doctor', '--json']), 'The health check needs a newer claude-focus');
+}
+
 // {updated, from, to, relogin_needed} or {error}.
 export async function installUpdate() {
     return parseJson(await serialWrite(['update', '--json']), 'Updating needs a newer claude-focus');

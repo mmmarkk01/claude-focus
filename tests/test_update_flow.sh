@@ -25,6 +25,12 @@ assert_present()      { if [ -e "$2" ]; then ok "$1"; else bad "$1 ($2 missing)"
 assert_absent()       { if [ ! -e "$2" ]; then ok "$1"; else bad "$1 ($2 exists)"; fi; }
 assert_eq()           { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2' want '$3')"; fi; }
 
+# What `claude-focus update` reads: the sentence up to 0.5.0, the line since then.
+assert_relogin()    { assert_contains     "$1" "$OUT" "Log out/in to load"
+                      assert_contains     "$1 (update)" "$OUT" $'\nrelogin_needed=true'; }
+assert_no_relogin() { assert_not_contains "$1" "$OUT" "Log out/in"
+                      assert_contains     "$1 (update)" "$OUT" $'\nrelogin_needed=false'; }
+
 make_sandbox() {
   SB="$(mktemp -d)"
   PROJECT_DIR="$SB/project"; BIN_DIR="$SB/bin"; EXT_DIR="$SB/ext"
@@ -34,14 +40,15 @@ make_sandbox() {
   cp "$REPO/config/claude-focus.toml" "$PROJECT_DIR/config/"
   mkdir -p "$SB/fakebin"
   # Fake cargo writes an executable stub binary that answers `doctor` (so the
-  # end-of-install doctor run is observable) and otherwise exits 0.
+  # end-of-install doctor run is observable, and fails, as before the log-out)
+  # and otherwise exits 0.
   cat > "$SB/fakebin/cargo" <<'CARGO'
 #!/usr/bin/env bash
 mkdir -p target/release
 cat > target/release/claude-focus <<'BIN'
 #!/usr/bin/env bash
 [ "$1" = hooks ] && exec "$REAL_BIN" "$@"
-[ "$1" = doctor ] && echo "claude-focus doctor (stub) — DOCTOR RAN"
+[ "$1" = doctor ] && { echo "claude-focus doctor (stub) — DOCTOR RAN"; exit 1; }
 exit 0
 BIN
 chmod +x target/release/claude-focus
@@ -133,62 +140,63 @@ rm -rf "$SB"
 echo "== install.sh: --ext smart notice =="
 make_sandbox
 run_install --ext                                   # first install: files are new
-assert_contains "first --ext says relogin"   "$OUT" "Log out/in to load"
+assert_relogin    "first --ext says relogin"
 assert_eq "first --ext installs every file"  "$(cd "$EXT_DIR" && ls -A)" "$(ls -A "$REPO/extension")"
 run_install --ext                                   # second install: identical
+assert_no_relogin "unchanged --ext skips relogin"
 assert_contains "unchanged --ext says nothing to reload" "$OUT" "nothing to reload"
 echo "// changed" >> "$PROJECT_DIR/extension/extension.js"
 run_install --ext                                   # now the source differs
-assert_contains "changed --ext says relogin" "$OUT" "Log out/in to load"
+assert_relogin    "changed --ext says relogin"
 echo "// prefs only" >> "$PROJECT_DIR/extension/prefs.js"
 run_install --ext                                   # only the settings window changed
 assert_contains     "prefs-only --ext says reopen"      "$OUT" "reopen it"
-assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
+assert_no_relogin "prefs-only --ext skips relogin"
 echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
 run_install --ext                                   # cli.js is loaded by the Shell too
-assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
+assert_relogin    "cli.js change says relogin"
 echo "// new" > "$PROJECT_DIR/extension/new.js"
 run_install --ext                                   # nobody told install.sh about it
 assert_present  "a new file is installed"           "$EXT_DIR/new.js"
-assert_contains "a new file says relogin"           "$OUT" "Log out/in to load"
+assert_relogin    "a new file says relogin"
 # Every extension change raises the version, so metadata.json changes along.
 META="$PROJECT_DIR/extension/metadata.json"
 set_version() { sed -i -E "s/\"version\": [0-9]+/\"version\": $1/" "$META"; }
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 901
 run_install --ext
 assert_contains     "prefs + version says reopen"       "$OUT" "reopen it"
-assert_not_contains "prefs + version skips relogin"     "$OUT" "Log out/in"
+assert_no_relogin "prefs + version skips relogin"
 assert_contains     "prefs + version installs the new version" "$(cat "$EXT_DIR/metadata.json")" '"version": 901'
 set_version 902
 run_install --ext
-assert_contains "version alone says relogin"            "$OUT" "Log out/in to load"
+assert_relogin    "version alone says relogin"
 # Every release has a new version-name, also when nothing in the extension changed.
 set_name() { sed -i -E "s/\"version-name\": \"[^\"]*\"/\"version-name\": \"$1\"/" "$META"; }
 set_name 9.0.1
 run_install --ext
-assert_not_contains "version-name alone skips relogin"  "$OUT" "Log out/in"
+assert_no_relogin "version-name alone skips relogin"
 assert_contains     "version-name alone is installed"   "$(cat "$EXT_DIR/metadata.json")" '"version-name": "9.0.1"'
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 9021; set_name 9.0.2
 run_install --ext
 assert_contains     "prefs + version + version-name says reopen"   "$OUT" "reopen it"
-assert_not_contains "prefs + version + version-name skips relogin" "$OUT" "Log out/in"
+assert_no_relogin "prefs + version + version-name skips relogin"
 set_version 9022; set_name 9.0.3
 run_install --ext
-assert_contains "version + version-name says relogin"   "$OUT" "Log out/in to load"
+assert_relogin    "version + version-name says relogin"
 echo "// ext" >> "$PROJECT_DIR/extension/extension.js"
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 903
 run_install --ext
-assert_contains "extension.js + prefs + version says relogin" "$OUT" "Log out/in to load"
+assert_relogin    "extension.js + prefs + version says relogin"
 sed -i 's/"shell-version": \[/"shell-version": ["98", /' "$META"
 run_install --ext
-assert_contains "shell-version alone says relogin"      "$OUT" "Log out/in to load"
+assert_relogin    "shell-version alone says relogin"
 sed -i 's/"shell-version": \[/"shell-version": ["99", /' "$META"
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 904
 run_install --ext
-assert_contains "shell-version + prefs + version says relogin" "$OUT" "Log out/in to load"
+assert_relogin    "shell-version + prefs + version says relogin"
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; rm "$EXT_DIR/metadata.json"
 run_install --ext
-assert_contains "metadata.json not installed says relogin" "$OUT" "Log out/in to load"
+assert_relogin    "metadata.json not installed says relogin"
 # Without grep the version can't be set aside when comparing, so it must not promise "no log-out".
 NOGREP="$SB/nogrep"; mkdir -p "$NOGREP"
 for t in bash env dirname cp mkdir chmod cmp cat; do ln -sf "$(type -P "$t")" "$NOGREP/$t"; done
@@ -196,7 +204,7 @@ sed -i 's/"shell-version": \[/"shell-version": ["100", /' "$META"
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 905
 OUT="$(PATH="$NOGREP" PROJECT_DIR="$PROJECT_DIR" EXT_DIR="$EXT_DIR" bash "$INSTALL" --ext </dev/null 2>&1)"; RC=$?
 assert_eq       "no grep: --ext exits 0"                "$RC" "0"
-assert_contains "no grep: says relogin"                 "$OUT" "Log out/in to load"
+assert_relogin    "no grep: says relogin"
 rm -rf "$SB"
 
 echo "== check-extension-version.sh: any extension/ file counts =="
@@ -525,7 +533,7 @@ cat > "$RB/fake-bin" <<'BIN'
 #!/usr/bin/env bash
 case "$1" in
   --version) echo "claude-focus fake" ;;
-  doctor) echo "claude-focus doctor (stub) — DOCTOR RAN" ;;
+  doctor) echo "claude-focus doctor (stub) — DOCTOR RAN"; exit 1 ;;
   hooks) exec "$REAL_BIN" "$@" ;;
 esac
 exit 0
@@ -664,16 +672,16 @@ for desktop in KDE Hyprland Budgie:GNOME GNOME; do
     XDG_CURRENT_DESKTOP="$desktop" run_install --ext
     assert_present "$desktop: installs extension.js" "$EXT_DIR/extension.js"
     if [ "$desktop" = GNOME ]; then
-        assert_contains     "$desktop: says relogin" "$OUT" "Log out/in to load"
+        assert_relogin    "$desktop: says relogin"
     else
-        assert_not_contains "$desktop: no log-out"   "$OUT" "Log out/in"
+        assert_no_relogin "$desktop: no log-out"
         assert_contains     "$desktop: says why"     "$OUT" "Only GNOME uses it"
     fi
     rm -rf "$SB"
 done
 make_sandbox
 SWAYSOCK=/run/sway.sock run_install --ext
-assert_not_contains "Sway: no log-out" "$OUT" "Log out/in"
+assert_no_relogin "Sway: no log-out"
 rm -rf "$SB"
 
 echo "== Makefile: targets map to the right commands =="

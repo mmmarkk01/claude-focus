@@ -46,16 +46,20 @@ impl Fake {
             "{}",
             String::from_utf8_lossy(&status.stderr)
         );
-        let sums = Command::new("sh")
-            .arg("-c")
-            .arg("sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS")
-            .current_dir(&dl)
-            .status()
-            .unwrap();
-        assert!(sums.success());
         let f = Fake { root };
+        f.sh(tag, "sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS");
         f.set_latest(tag);
         f
+    }
+
+    /// Run this in the folder with the downloads of release `tag`.
+    fn sh(&self, tag: &str, script: &str) {
+        let status = Command::new("sh")
+            .args(["-ec", script])
+            .current_dir(self.root.join("dl").join(tag))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
     }
 
     fn set_latest(&self, tag: &str) {
@@ -144,6 +148,22 @@ fn force_update_installs_the_release() {
         .home()
         .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local/prefs.js")
         .exists());
+}
+
+#[test]
+fn a_release_that_says_it_in_other_words_still_needs_a_relogin() {
+    let f = Fake::new("words", "v9.9.9", "9.9.9");
+    f.sh(
+        "v9.9.9",
+        "tar xzf *.tar.gz
+         grep -q 'Log out/in to load' claude-focus/scripts/install.sh
+         sed -i 's|Log out/in to load|Sign in again for|' claude-focus/scripts/install.sh
+         tar czf *.tar.gz claude-focus
+         sha256sum *.tar.gz > SHA256SUMS",
+    );
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["relogin_needed"], true, "{v}");
 }
 
 #[test]

@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import * as Cli from './cli.js';
-import {parseDoctor} from './cliOutput.js';
+import {doctorRows} from './cliOutput.js';
 
 Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 
@@ -522,24 +522,20 @@ class PrefsUi {
     }
 
     async runDoctor() {
-        const r = await Cli.run(['doctor']);
+        const rows = doctorRows(await Cli.doctor());
         for (const row of this._doctorRows)
             this._doctorGroup.remove(row);
         this._doctorRows = [];
 
-        const results = r.missing ? [] : parseDoctor(r.stdout);
-        if (results.length === 0) {
-            results.push({level: 'FAIL', label: 'Could not run claude-focus doctor', note: r.stderr});
-        }
-        for (const {level, label, note} of results) {
+        for (const {level, label, note} of rows) {
             const row = new Adw.ActionRow({title: GLib.markup_escape_text(label, -1), subtitle: GLib.markup_escape_text(note, -1)});
             const icon = {
-                PASS: 'emblem-ok-symbolic',
-                WARN: 'dialog-warning-symbolic',
-                FAIL: 'dialog-error-symbolic',
+                pass: 'emblem-ok-symbolic',
+                warn: 'dialog-warning-symbolic',
+                fail: 'dialog-error-symbolic',
             }[level];
             const image = new Gtk.Image({icon_name: icon});
-            image.add_css_class({PASS: 'success', WARN: 'warning', FAIL: 'error'}[level]);
+            image.add_css_class({pass: 'success', warn: 'warning', fail: 'error'}[level]);
             row.add_prefix(image);
             this._doctorGroup.add(row);
             this._doctorRows.push(row);
