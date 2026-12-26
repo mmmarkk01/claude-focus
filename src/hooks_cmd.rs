@@ -206,18 +206,13 @@ fn remove(settings: &mut Map<String, Value>, command: &str) -> Vec<String> {
     }
 
     // Older versions of install.sh could turn off Claude's own terminal title
-    // (they asked first); give it back.
+    // (they asked first), but nothing tells whether it was them or the user.
     const NO_TITLE: &str = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE";
-    if let Some(env) = settings.get_mut("env").and_then(Value::as_object_mut) {
-        if env.get(NO_TITLE).is_some_and(|v| v == "1") {
-            env.shift_remove(NO_TITLE);
-            if env.is_empty() {
-                settings.shift_remove("env");
-            }
-            report.push(format!(
-                "Removed {NO_TITLE} (Claude's own terminal title is back)"
-            ));
-        }
+    if settings.get("env").is_some_and(|env| env[NO_TITLE] == "1") {
+        report.push(format!(
+            "Kept {NO_TITLE} in \"env\": an older claude-focus or you set it."
+        ));
+        report.push("Remove it if you want Claude's own terminal title back.".to_string());
     }
     report
 }
@@ -354,21 +349,19 @@ mod tests {
 
     #[test]
     fn uninstall_leaves_nothing_empty_behind() {
-        let old = json!({"env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"},
-            "hooks": {"Stop": [entry(&[BIN])]}});
+        let old = json!({"hooks": {"Stop": [entry(&[BIN])]}});
         assert_eq!(run(&old.to_string(), &["uninstall"]).0, json!({}));
         let (_, report) = run(r#"{"hooks": {}}"#, &["uninstall"]);
         assert_eq!(report, "Hook not found, skipping");
     }
 
     #[test]
-    fn uninstall_gives_only_our_own_title_setting_back() {
-        for (value, kept) in [("1", false), ("0", true)] {
-            let old = json!({"env": {"A": "b", "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": value}});
+    fn uninstall_keeps_the_title_setting_and_tells_about_it() {
+        for (value, told) in [("1", true), ("0", false)] {
+            let old = json!({"env": {"CLAUDE_CODE_DISABLE_TERMINAL_TITLE": value}});
             let (new, report) = run(&old.to_string(), &["uninstall"]);
-            assert_eq!(new == old, kept);
-            assert_eq!(new["env"]["A"], "b");
-            assert_eq!(report.contains("terminal title is back"), !kept);
+            assert_eq!(new, old);
+            assert_eq!(report.contains("own terminal title back"), told);
         }
     }
 

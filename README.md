@@ -647,7 +647,9 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This takes its hooks out of Claude Code settings first, and stops if it can't. Then it removes the binary, GNOME extension, update-check cache, debug log and list of waiting sessions. Other tools' hooks are left alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This takes its hooks out of Claude Code settings first, and stops if it can't. Then it removes the binary, GNOME extension, update-check cache, debug log and list of waiting sessions. Other tools' hooks are left alone. So is `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which you or an older version can have set: the script tells you if it's there, and removing it gives Claude's own terminal title back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+
+Did you set `BIN_DIR`, `EXT_DIR`, `CONFIG_DIR` or `SETTINGS_FILE` for `install.sh`? Then set the same ones for this script.
 
 ## Troubleshooting
 
