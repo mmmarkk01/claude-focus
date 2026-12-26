@@ -57,6 +57,7 @@ class PrefsUi {
         // Changed numbers that aren't saved yet: key -> {timer, ms}.
         this._pending = new Map();
         this._doctorRows = [];
+        this._savedTerminals = '';
 
         window.set_default_size(640, 860);
         window.search_enabled = false;
@@ -365,6 +366,20 @@ class PrefsUi {
         page.add(quiet);
         this._settingsGroups.push(quiet);
 
+        const terminals = new Adw.PreferencesGroup({
+            title: 'Terminals',
+            description: 'claude-focus knows the usual ones. To check yours, run “claude-focus doctor” in it: that also shows which name to add, such as “code” for VS Code.',
+        });
+        this._terminalsRow = new Adw.EntryRow({
+            title: 'Other terminals, separated by commas',
+            show_apply_button: true,
+        });
+        this._terminalsRow.connect('apply', () =>
+            this._set('extra_terminals', this._terminalsRow.text));
+        terminals.add(this._terminalsRow);
+        page.add(terminals);
+        this._settingsGroups.push(terminals);
+
         const file = new Adw.PreferencesGroup();
         this._fileRow = new Adw.ActionRow({title: 'Config file', subtitle_selectable: true});
         const open = new Gtk.Button({label: 'Open', valign: Gtk.Align.CENTER});
@@ -627,6 +642,13 @@ class PrefsUi {
             this._quietTo.text = to;
             this._quietFrom.remove_css_class('error');
             this._quietTo.remove_css_class('error');
+
+            // Leave alone what is being typed.
+            const terminals = c.extra_terminals?.join(', ') ?? '';
+            if (this._savedTerminals !== terminals)
+                setText(this._terminalsRow, terminals);
+            this._savedTerminals = terminals;
+            this._terminalsRow.sensitive = c.extra_terminals !== undefined;
 
             this._fileRow.subtitle = GLib.markup_escape_text(state.path, -1);
             // Older binaries don't report the key: treat as on (the default).

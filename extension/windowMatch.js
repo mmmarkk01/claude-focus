@@ -7,8 +7,8 @@
 
 // Terminal emulators we agree to raise by PID. Must list the same names as
 // KNOWN_TERMINALS in src/process_tree.rs (a Rust test compares the two): the
-// binary only ever sends the PID of one of these, so refusing every other PID
-// costs it nothing.
+// binary only ever sends the PID of one of these or of the user's own additions,
+// so refusing every other PID costs it nothing.
 const KNOWN_TERMINALS = [
     'gnome-terminal-server',
     'gnome-terminal',
@@ -28,13 +28,17 @@ const KNOWN_TERMINALS = [
     'st',
     'urxvt',
     'rxvt',
+    'kgx',
+    'ptyxis',
+    'ghostty',
 ];
 
-// Whether a /proc/<pid>/comm name is a known terminal. The kernel cuts comm to
+// Whether a /proc/<pid>/comm name is a known terminal, or one of `extra`: the
+// user's own additions, `extra_terminals` in the config. The kernel cuts comm to
 // 15 chars, so a 15-char name also matches a terminal that starts with it.
-// Same rule as is_known_terminal in src/process_tree.rs.
-export function isKnownTerminal(comm) {
-    return KNOWN_TERMINALS.some(t =>
+// Same rule as is_name_of in src/process_tree.rs.
+export function isKnownTerminal(comm, extra = []) {
+    return [...KNOWN_TERMINALS, ...extra].some(t =>
         comm === t || (comm.length === 15 && t.startsWith(comm)));
 }
 

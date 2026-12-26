@@ -13,9 +13,10 @@ import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 // Trust model: everything on the session bus is trusted as the logged-in user.
 // The bus only admits that user's processes, and those can already do far worse
 // than raise a window, so callers aren't authenticated (the real one is a
-// short-lived `gdbus`, with nothing about it to verify). What we do limit is
-// what a call can reach: by PID, only windows of known terminals; by marker,
-// only windows titled with a full `[cf:<id8>]` tag. See README "Security".
+// short-lived `claude-focus`, with nothing about it to verify). What we do limit
+// is what a call can reach: by PID, only windows of known terminals and of the
+// user's `extra_terminals`; by marker, only windows titled with a full
+// `[cf:<id8>]` tag. See README "Security".
 const IFACE_XML = `
 <node>
   <interface name="org.gnome.Shell.Extensions.FocusByPid">
@@ -476,7 +477,9 @@ export default class FocusByPidExtension extends Extension {
     _isTerminalPid(pid) {
         try {
             const [, bytes] = GLib.file_get_contents(`/proc/${pid}/comm`);
-            return isKnownTerminal(new TextDecoder().decode(bytes).trimEnd());
+            const comm = new TextDecoder().decode(bytes).trimEnd();
+            // Binaries from before that setting don't have it.
+            return isKnownTerminal(comm, this._state.config?.extra_terminals);
         } catch {
             return false; // no such process
         }

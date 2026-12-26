@@ -10,8 +10,8 @@
 
 use crate::border::{Color, MAX_WIDTH};
 use crate::config::{
-    config_path, describe_toml_error, read_text, Config, Mode, KEYS, MAX_ALERT_DELAY_MS,
-    MAX_ALERT_INTERVAL_MS, MAX_TIMEOUT_MS, TYPE_KEYS,
+    can_be_process_name, config_path, describe_toml_error, read_text, Config, Mode, KEYS,
+    MAX_ALERT_DELAY_MS, MAX_ALERT_INTERVAL_MS, MAX_TIMEOUT_MS, TYPE_KEYS,
 };
 use crate::debug_log;
 use crate::files::{resolve_symlinks, write_atomic};
@@ -248,21 +248,20 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
                 .map_err(|e: serde::de::value::Error| anyhow!("invalid mode: {e}"))?;
             value.into()
         }
-        "notify_types" => {
-            let mut arr = toml_edit::Array::new();
-            let mut seen: Vec<&str> = Vec::new();
-            for t in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                ensure!(
-                    NotificationType::CONFIGURABLE.contains(&t.into()),
-                    NotificationType::unknown_error(t)
-                );
-                if !seen.contains(&t) {
-                    seen.push(t);
-                    arr.push(t);
-                }
-            }
-            Value::Array(arr)
-        }
+        "notify_types" => parse_list(value, |t| {
+            ensure!(
+                NotificationType::CONFIGURABLE.contains(&t.into()),
+                NotificationType::unknown_error(t)
+            );
+            Ok(())
+        })?,
+        "extra_terminals" => parse_list(value, |name| {
+            ensure!(
+                can_be_process_name(name),
+                "leave out the folder of {name:?}"
+            );
+            Ok(())
+        })?,
         "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
         "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
         "alert_interval_ms" => parse_ms("interval", value, MAX_ALERT_INTERVAL_MS)?.into(),
@@ -296,6 +295,18 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
     };
     set_preserving_decor(doc.as_table_mut(), key, new);
     finish(&doc)
+}
+
+/// What is between the commas in `value`, each once. `check` is for each of them.
+fn parse_list(value: &str, check: impl Fn(&str) -> Result<()>) -> Result<Value> {
+    let mut list: Vec<&str> = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        check(item)?;
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+    Ok(list.into_iter().collect())
 }
 
 /// A number of milliseconds from 0 to `max`; `what` names it in the error.
@@ -627,6 +638,19 @@ mod tests {
         assert!(cfg(&apply_set("", "notify_types", "").unwrap())
             .notify_types
             .is_empty());
+    }
+
+    #[test]
+    fn extra_terminals_are_names_of_programs() {
+        let set = |value: &str| apply_set("", "extra_terminals", value);
+        let out = set("code, my terminal,code").unwrap();
+        assert_eq!(out, "extra_terminals = [\"code\", \"my terminal\"]\n");
+        assert_eq!(cfg(&out).extra_terminals, ["code", "my terminal"]);
+        assert_eq!(set("").unwrap(), "extra_terminals = []\n");
+        assert_eq!(
+            set("code,/usr/bin/rio").unwrap_err().to_string(),
+            "leave out the folder of \"/usr/bin/rio\""
+        );
     }
 
     #[test]

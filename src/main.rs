@@ -510,7 +510,7 @@ fn dispatch(
     let may_drop_alert = should_notify && session_marker.is_some();
     let target = || focus::FocusTarget {
         // Asks tmux, which can be slow to answer.
-        pid: process_tree::terminal_pid_from(pid),
+        pid: process_tree::terminal_pid_from(pid, &config.extra_terminals),
         session_marker: session_marker.clone(),
         flash: config.flash(),
     };
