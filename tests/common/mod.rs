@@ -229,7 +229,7 @@ pub fn without_extension(dir: &Path) {
 pub struct KWinWindow {
     pub id: &'static str,
     pub title: &'static str,
-    pub pid: u32,
+    pub pid: i32,
     pub focused: bool,
 }
 
@@ -249,10 +249,7 @@ impl Scripting {
         name: &str,
         #[zbus(object_server)] server: &ObjectServer,
     ) -> i32 {
-        assert!(name.starts_with("claude-focus-"), "{name}");
-        let mode = std::fs::metadata(path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-        let script = std::fs::read_to_string(path).unwrap();
+        let script = read_script(path, name);
         let constants = script.lines().next().unwrap();
         let wanted = constants.strip_prefix("const caller = \":1.1\"; const wanted = ");
         let wanted = wanted.expect(constants).trim_end_matches(';').to_string();
@@ -266,6 +263,25 @@ impl Scripting {
         3
     }
 
+    /// Loads the border, which unloads itself.
+    #[zbus(name = "loadDeclarativeScript")]
+    async fn load_declarative_script(
+        &self,
+        path: &str,
+        name: &str,
+        #[zbus(object_server)] server: &ObjectServer,
+    ) -> i32 {
+        let script = read_script(path, name);
+        assert!(script.contains(&format!("arguments: [\"{name}\"]")));
+        let (_, window) = script.split_once("w.internalId) === ").unwrap();
+        let border = LoadedBorder {
+            calls: self.calls.clone(),
+            window: window.split(')').next().unwrap().to_string(),
+        };
+        server.at("/Scripting/Script4", border).await.unwrap();
+        4
+    }
+
     #[zbus(name = "unloadScript")]
     async fn unload_script(
         &self,
@@ -274,6 +290,27 @@ impl Scripting {
     ) -> bool {
         let path = "/Scripting/Script3";
         server.remove::<LoadedScript, _>(path).await.unwrap()
+    }
+}
+
+/// The script that KWin is asked to load.
+fn read_script(path: &str, name: &str) -> String {
+    assert!(name.starts_with("claude-focus-"), "{name}");
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    std::fs::read_to_string(path).unwrap()
+}
+
+struct LoadedBorder {
+    calls: Calls,
+    window: String,
+}
+
+#[interface(name = "org.kde.kwin.Script")]
+impl LoadedBorder {
+    #[zbus(name = "run")]
+    fn run(&self) {
+        self.calls.add(format!("border {}", self.window));
     }
 }
 
@@ -308,7 +345,8 @@ impl LoadedScript {
     }
 }
 
-/// A bus for `dir` with a KWin that has these windows. Returns which it raised.
+/// A bus for `dir` with a KWin that has these windows. Returns which it raised,
+/// and where it showed a border.
 pub fn with_kwin(dir: &Path, windows: &[KWinWindow]) -> Calls {
     let calls = Calls::default();
     let (log, windows) = (calls.clone(), windows.to_vec());

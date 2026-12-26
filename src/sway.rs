@@ -1,12 +1,16 @@
-//! Raising windows in Sway, through its IPC socket (`man 7 sway-ipc`).
+//! Raising windows in Sway, through its IPC socket (`man 7 sway-ipc`), and the
+//! border around them.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
+use crate::border::{self, Border, Rect};
 use crate::dirs;
+use crate::wayland::Overlay;
 use crate::windows::{Desktop, Window};
 
 /// Where Sway says its socket is. It sets this for every program it starts.
@@ -71,6 +75,45 @@ impl Desktop for Sway {
         );
         Ok(())
     }
+
+    fn flash(&mut self, id: &i64, duration: Duration) -> Result<()> {
+        border::start(id, duration)
+    }
+}
+
+/// The border around the window with this id.
+pub struct SwayBorder {
+    sway: Sway,
+    overlay: Overlay,
+    window: i64,
+    /// Where it is now, if it's on the screen.
+    shown: Option<Place>,
+}
+
+impl SwayBorder {
+    pub fn new(window: i64) -> Result<Self> {
+        Ok(Self {
+            sway: Sway::connect()?,
+            overlay: Overlay::connect()?,
+            window,
+            shown: None,
+        })
+    }
+}
+
+impl Border for SwayBorder {
+    fn follow(&mut self) -> Result<()> {
+        let tree = self.sway.ask(GET_TREE, "")?;
+        let place = border_in(&tree, self.window)?;
+        if place != self.shown {
+            match &place {
+                Some(place) => self.overlay.show(&place.screen, place.rect)?,
+                None => self.overlay.hide()?,
+            }
+            self.shown = place;
+        }
+        Ok(())
+    }
 }
 
 /// A part of the tree that Sway keeps: an output, a workspace, a group of
@@ -78,6 +121,16 @@ impl Desktop for Sway {
 #[derive(Deserialize)]
 struct Node {
     id: i64,
+    #[serde(rename = "type", default)]
+    kind: String,
+    rect: Option<Rect>,
+    /// Its title bar.
+    deco_rect: Option<Rect>,
+    /// What is around it: "normal" has a title bar.
+    border: Option<String>,
+    /// Only a window has this one: whether any of it is on a screen.
+    #[serde(default)]
+    visible: bool,
     name: Option<String>,
     /// Only a window has one.
     pid: Option<u32>,
@@ -119,8 +172,69 @@ fn collect(node: Node, windows: &mut Vec<Window<i64>>) {
     }
 }
 
+/// Where a border goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    screen: String,
+    /// From the corner of the screen.
+    rect: Rect,
+}
+
+/// The place of the border around the window `id`. `None` when that is out of
+/// sight. Fails when it has closed.
+fn border_in(tree: &[u8], id: i64) -> Result<Option<Place>> {
+    /// The nodes from the root down to the first one that `is_it`.
+    fn path<'a>(node: &'a Node, is_it: &impl Fn(&Node) -> bool) -> Option<Vec<&'a Node>> {
+        if is_it(node) {
+            return Some(vec![node]);
+        }
+        let mut inside = node.nodes.iter().chain(&node.floating_nodes);
+        let mut path = inside.find_map(|n| path(n, is_it))?;
+        path.insert(0, node);
+        Some(path)
+    }
+    fn window_in<'a>(path: &[&'a Node]) -> Option<(&'a Node, Rect)> {
+        let window = *path.last()?;
+        let mut frame = window.rect?;
+        // Its title bar isn't in there.
+        if window.border.as_deref() == Some("normal") {
+            let bar = window.deco_rect?.height;
+            frame.y -= bar;
+            frame.height += bar;
+        }
+        Some((window, frame))
+    }
+
+    let root: Node = serde_json::from_slice(tree)?;
+    let path_to_it = path(&root, &|n| n.id == id).context("the window has closed")?;
+    let place = || {
+        let above = |kind| path_to_it.iter().find(|n| n.kind == kind);
+        let (screen, area) = (above("output")?, above("workspace")?.rect?);
+        let (window, frame) = window_in(&path_to_it)?;
+        // The border is on top of everything. So not when the user goes to a
+        // window in front of this one.
+        let focused = path(&root, &|n| n.focused && n.pid.is_some());
+        let is_behind = focused
+            .and_then(|path| window_in(&path))
+            .is_some_and(|(other, place)| other.id != id && place.overlaps(&frame));
+        let corner = screen.rect?;
+        let rect = border::around(frame, area);
+        (window.visible && !is_behind).then(|| Place {
+            screen: screen.name.clone().unwrap_or_default(),
+            rect: Rect {
+                x: rect.x - corner.x,
+                y: rect.y - corner.y,
+                ..rect
+            },
+        })
+    };
+    Ok(place())
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::{json, Value};
+
     use super::*;
 
     #[test]
@@ -150,5 +264,69 @@ mod tests {
                 (5, "a".to_string(), Some(50), false),
             ]
         );
+    }
+
+    /// A tree with a floating terminal, 8, on the second of two screens. That
+    /// has a bar of 20. A window on the first one, 5, has the focus.
+    fn two_screens() -> Value {
+        let rect = |x, y, width, height| json!({"x": x, "y": y, "width": width, "height": height});
+        json!({"id": 1, "type": "root", "nodes": [
+            {"id": 2, "name": "DP-1", "type": "output", "rect": rect(0, 0, 1000, 800), "nodes": [
+                {"id": 3, "type": "workspace", "rect": rect(0, 0, 1000, 800), "nodes": [
+                    {"id": 5, "type": "con", "pid": 50, "focused": true, "visible": true,
+                        "border": "none", "rect": rect(0, 0, 1000, 800)}]}]},
+            {"id": 6, "name": "DP-2", "type": "output", "rect": rect(1000, 0, 1000, 800), "nodes": [
+                {"id": 7, "type": "workspace", "rect": rect(1000, 20, 1000, 780), "floating_nodes": [
+                    {"id": 8, "type": "floating_con", "pid": 80, "visible": true,
+                        "border": "pixel", "rect": rect(1100, 100, 300, 200),
+                        "deco_rect": rect(0, 0, 0, 0)},
+                    {"id": 9, "type": "floating_con", "pid": 90, "visible": true,
+                        "border": "pixel", "rect": rect(1300, 200, 300, 200)}]}]}]})
+    }
+
+    fn place_in(tree: &Value, id: i64) -> Option<Place> {
+        border_in(tree.to_string().as_bytes(), id).unwrap()
+    }
+
+    fn place(screen: &str, x: i32, y: i32, width: i32, height: i32) -> Place {
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let screen = screen.to_string();
+        Place { screen, rect }
+    }
+
+    #[test]
+    fn the_border_is_around_the_window_on_its_screen() {
+        let mut tree = two_screens();
+        assert_eq!(place_in(&tree, 8), Some(place("DP-2", 97, 97, 306, 206)));
+        // There is no room around this one.
+        assert_eq!(place_in(&tree, 5), Some(place("DP-1", 0, 0, 1000, 800)));
+
+        let window = &mut tree["nodes"][1]["nodes"][0]["floating_nodes"][0];
+        window["border"] = "normal".into();
+        window["deco_rect"]["height"] = 25.into();
+        assert_eq!(place_in(&tree, 8), Some(place("DP-2", 97, 72, 306, 231)));
+    }
+
+    #[test]
+    fn the_border_hides_with_the_window() {
+        let mut tree = two_screens();
+        assert!(border_in(tree.to_string().as_bytes(), 42).is_err());
+
+        tree["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = false.into();
+        let windows = &mut tree["nodes"][1]["nodes"][0]["floating_nodes"];
+        // The other one is partly in front of it.
+        windows[1]["focused"] = true.into();
+        assert_eq!(place_in(&tree, 8), None);
+        let windows = &mut tree["nodes"][1]["nodes"][0]["floating_nodes"];
+        windows[1]["rect"]["x"] = 1400.into();
+        assert_eq!(place_in(&tree, 8), Some(place("DP-2", 97, 97, 306, 206)));
+
+        tree["nodes"][1]["nodes"][0]["floating_nodes"][0]["visible"] = false.into();
+        assert_eq!(place_in(&tree, 8), None);
     }
 }

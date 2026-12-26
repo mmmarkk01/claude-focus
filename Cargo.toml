@@ -12,6 +12,8 @@ rust-version = "1.89"
 
 [dependencies]
 anyhow = "1"
+# x11rb uses it too, so it adds next to nothing.
+rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: `hooks` rewrites the user's settings.json.
@@ -19,7 +21,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1.2"
 toml_edit = "0.25"
 # Pure Rust, so the static release builds need no C library for it.
-x11rb = { version = "0.14", default-features = false }
+x11rb = { version = "0.14", default-features = false, features = ["shape"] }
 zbus = { version = "6.8", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]

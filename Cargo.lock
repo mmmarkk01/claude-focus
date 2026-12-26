@@ -48,6 +48,7 @@ name = "claude-focus"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

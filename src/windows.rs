@@ -3,9 +3,11 @@
 //! neither, hence the extension.
 
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
+use crate::debug_log::debug;
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 use crate::time_limit::{ask, within, DOCTOR_LIMIT};
 
@@ -36,6 +38,10 @@ pub trait Desktop: Sized + 'static {
     /// Bring a window in front and focus it, also if it's minimized or on
     /// another workspace.
     fn raise(&mut self, id: &Self::Id) -> Result<()>;
+
+    /// Show a border around a window, and remove it after `duration`. Doesn't
+    /// wait for that.
+    fn flash(&mut self, id: &Self::Id, duration: Duration) -> Result<()>;
 }
 
 /// The window that the target is in, and whether that's certain: only a title
@@ -64,10 +70,23 @@ fn raise_target<D: Desktop>(desktop: &mut D, target: &FocusTarget) -> Result<Foc
         Some((window, _)) => {
             if !window.focused {
                 desktop.raise(&window.id)?;
+                // The window is what matters.
+                if let Err(e) = desktop.flash(&window.id, duration(target)) {
+                    debug!("can't show a border around the window: {e:#}");
+                }
             }
             FocusOutcome::Raised
         }
     })
+}
+
+/// How long to show the border. The extension has the same default.
+fn duration(target: &FocusTarget) -> Duration {
+    let ms = match target.duration_ms {
+        0 => 3000,
+        ms => ms,
+    };
+    Duration::from_millis(ms.into())
 }
 
 /// Focus backend for a `Desktop`.
@@ -106,10 +125,12 @@ pub fn check<D: Desktop>() -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A desktop with these windows, which notes what it raises.
+    /// A desktop with these windows, which notes what it raises, and where it
+    /// shows a border.
     struct Fake {
         windows: Vec<(&'static str, u32, bool)>,
         raised: Vec<usize>,
+        flashed: Vec<(usize, Duration)>,
     }
 
     impl Desktop for Fake {
@@ -134,6 +155,11 @@ mod tests {
             self.raised.push(*id);
             Ok(())
         }
+
+        fn flash(&mut self, id: &usize, duration: Duration) -> Result<()> {
+            self.flashed.push((*id, duration));
+            anyhow::bail!("which doesn't matter")
+        }
     }
 
     /// What asking for session `[cf:a]` in process 7 does with these windows:
@@ -142,14 +168,19 @@ mod tests {
         let mut desktop = Fake {
             windows: windows.to_vec(),
             raised: Vec::new(),
+            flashed: Vec::new(),
         };
         let target = FocusTarget {
             pid: Some(7),
             session_marker: Some("[cf:a]".into()),
-            duration_ms: 0,
+            duration_ms: 500,
         };
         let outcome = raise_target(&mut desktop, &target).unwrap();
         assert!(desktop.raised.len() <= 1);
+        // The border is only for a window that wasn't in front yet.
+        let raised = desktop.raised.iter();
+        let expected: Vec<_> = raised.map(|id| (*id, Duration::from_millis(500))).collect();
+        assert_eq!(desktop.flashed, expected);
         (outcome, desktop.raised.pop())
     }
 
