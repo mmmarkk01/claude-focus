@@ -517,7 +517,7 @@ fn dispatch(
     let raise = || {
         let target = target();
         let outcome = focus::detect_focuser().focus(&target);
-        debug!("asked for the window of {target:?}: {outcome:?}");
+        debug!("looked for the window of {target:?}: {outcome:?}");
         outcome
     };
 

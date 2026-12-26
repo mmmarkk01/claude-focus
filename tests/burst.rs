@@ -233,7 +233,12 @@ fn an_extension_that_can_only_raise_still_drops_the_alert_while_looking() {
 fn a_test_notification_always_does_everything() {
     let d = Desktop::new("test", LONG);
     let calls = common::with_extension(&d.0, RAISED);
-    let test = || d.command(&["test", "permission_prompt"]).status().unwrap();
+    let test = || {
+        let mut cmd = d.command(&["test", "permission_prompt"]);
+        // As inside Claude Code. It's what the window is found by.
+        cmd.env("CLAUDE_CODE_SESSION_ID", "50613d2b-7490");
+        cmd.status().unwrap()
+    };
     d.prompt();
     assert!(test().success());
     assert!(test().success());

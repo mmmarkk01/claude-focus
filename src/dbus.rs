@@ -160,6 +160,9 @@ pub struct GnomeShellFocuser {
 
 impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
+        if !target.is_known() {
+            return FocusOutcome::NotFound;
+        }
         let marker = target.session_marker.clone().unwrap_or_default();
         let (pid, flash, target) = (target.pid, target.flash, target.clone());
         self.ask_extension(
