@@ -451,6 +451,30 @@ fn notifications_and_sound_are_not_checked_with_focus_only() {
     assert_eq!(missing("focus-only"), [""; 0]);
 }
 
+#[test]
+fn settings_per_type_are_checked() {
+    let dir = TestDir::new("per-type");
+    write_config(
+        &dir,
+        "mode = \"notify-only\"\nplay_sound = true\nsound_file = \"/dev/null\"\n\
+         [notify.permission_prompt]\nsound = \"/no/such/file\"\n\
+         [notify.idle_prompt]\nsound = \"none\"\ndebug_log = true\n\
+         [notify.elicitation_dialog]\nurgency = \"low\"\n\
+         [notify.auth_success]\nsound = \"/not/used\"\n",
+    );
+    let out = doctor(&dir);
+    assert_eq!(
+        rows(&out, "sound file"),
+        [
+            "[PASS] sound file exists",
+            "[FAIL] sound file for permission_prompt exists | fix: set notify.permission_prompt.sound to a real path or \"none\"",
+        ]
+    );
+    let ignored = rows(&out, "is ignored");
+    assert_eq!(ignored.len(), 1, "{ignored:?}");
+    assert!(ignored[0].contains("\"debug_log\" below [notify.idle_prompt]"));
+}
+
 /// Doctor's rows about the running extension, with `installed` as the version in
 /// the installed metadata.json.
 fn extension_rows(home: &Path, installed: u32) -> Vec<String> {

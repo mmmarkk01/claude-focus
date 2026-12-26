@@ -15,6 +15,26 @@ Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 
 const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+// What GNOME does with each urgency.
+const URGENCIES = [
+    ['low', 'Low', 'No banner, only in GNOME’s list of notifications'],
+    ['normal', 'Normal', 'A banner, but not over fullscreen windows'],
+    ['critical', 'Critical', 'Stays until you close it, also over fullscreen windows'],
+];
+
+// The choices for the sound of one type. NO_SOUND is what the config calls none.
+const SOUNDS = ['Default', 'None', 'Custom'];
+const [SOUND_DEFAULT, SOUND_NONE, SOUND_CUSTOM] = SOUNDS.keys();
+const NO_SOUND = 'none';
+
+// Put a saved text in an entry row. Setting it like that counts as an edit,
+// which shows the apply button, so do without that button meanwhile.
+function setText(row, text) {
+    row.show_apply_button = false;
+    row.text = text;
+    row.show_apply_button = true;
+}
+
 export default class ClaudeFocusPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
         const ui = new PrefsUi(window, this.metadata);
@@ -83,6 +103,125 @@ class PrefsUi {
         return row;
     }
 
+    // The buttons to play and to pick a sound file. `file` returns the current
+    // one, `key` is its setting.
+    _soundButtons(key, file) {
+        const preview = new Gtk.Button({
+            icon_name: 'media-playback-start-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Preview sound',
+            css_classes: ['flat'],
+        });
+        preview.connect('clicked', () => this._previewSound(file()));
+        const choose = new Gtk.Button({
+            icon_name: 'document-open-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Choose sound file',
+            css_classes: ['flat'],
+        });
+        choose.connect('clicked', () => this._chooseSound(key, file()));
+        return [preview, choose];
+    }
+
+    // The row for a type of notification: whether it alerts, and inside it what
+    // is different for that type. `_showType` fills it in.
+    _typeRow(id, title, subtitle) {
+        const key = setting => `notify.${id}.${setting}`;
+        const row = new Adw.ExpanderRow({title, subtitle});
+        const check = new Gtk.CheckButton({valign: Gtk.Align.CENTER});
+        check.update_property([Gtk.AccessibleProperty.LABEL], [title]);
+        check.connect('notify::active', () => this._set('notify_types', this._selectedTypes()));
+        row.add_prefix(check);
+
+        const urgency = new Adw.ComboRow({
+            title: 'Urgency',
+            model: Gtk.StringList.new(['Default', ...URGENCIES.map(([, label]) => label)]),
+        });
+        urgency.connect('notify::selected', () =>
+            this._setOrUnset(key('urgency'), URGENCIES[urgency.selected - 1]?.[0]));
+        row.add_row(urgency);
+
+        const text = new Adw.EntryRow({title: 'Title', show_apply_button: true});
+        text.connect('apply', () => this._setOrUnset(key('title'), text.text.trim()));
+        row.add_row(text);
+
+        const sound = new Adw.ComboRow({
+            title: 'Sound',
+            subtitle_lines: 1,
+            model: Gtk.StringList.new(SOUNDS),
+        });
+        const ownFile = () => {
+            const own = this._state.config?.notify?.[id]?.sound;
+            return own === NO_SOUND ? undefined : own;
+        };
+        sound.connect('notify::selected', () => {
+            if (this._loading)
+                return;
+            if (sound.selected === SOUND_CUSTOM)
+                this._chooseSound(key('sound'), ownFile());
+            else
+                this._setOrUnset(key('sound'), sound.selected === SOUND_NONE ? NO_SOUND : null);
+        });
+        const soundButtons = this._soundButtons(key('sound'), ownFile);
+        for (const button of soundButtons)
+            sound.add_suffix(button);
+        row.add_row(sound);
+
+        const dnd = new Adw.SwitchRow({title: 'Alert during Do Not Disturb'});
+        dnd.connect('notify::active', () => this._setOrUnset(key('ignore_dnd'), dnd.active));
+        row.add_row(dnd);
+
+        return {row, check, urgency, text, savedText: '', sound, soundButtons, dnd};
+    }
+
+    // Show the settings of type `id` in its row. Only while `_loading`.
+    _showType(id, {config, type_defaults: allDefaults}) {
+        const type = this._types.get(id);
+        const alerts = config.notify_types.includes(id);
+        type.check.active = alerts;
+        // Older binaries have no settings per type: nothing to change.
+        const defaults = allDefaults?.[id];
+        if (!defaults) {
+            for (const option of [type.urgency, type.text, type.sound, type.dnd])
+                option.sensitive = false;
+            return;
+        }
+
+        const own = config.notify[id] ?? {};
+        const urgency = URGENCIES.find(([name]) => name === (own.urgency ?? defaults.urgency));
+        const defaultLabel = `Default (${URGENCIES.find(([name]) => name === defaults.urgency)[1]})`;
+        if (type.urgency.model.get_string(0) !== defaultLabel)
+            type.urgency.model.splice(0, 1, [defaultLabel]); // also makes it sensitive
+        type.urgency.selected = own.urgency ? URGENCIES.indexOf(urgency) + 1 : 0;
+        type.urgency.subtitle = urgency[2];
+        type.urgency.sensitive = alerts;
+
+        type.text.title = GLib.markup_escape_text(`Title (default: ${defaults.title})`, -1);
+        // Leave alone what is being typed.
+        const text = own.title ?? '';
+        if (type.savedText !== text)
+            setText(type.text, text);
+        type.savedText = text;
+        type.text.sensitive = alerts;
+
+        const hasFile = Boolean(own.sound) && own.sound !== NO_SOUND;
+        if (own.sound)
+            type.sound.selected = hasFile ? SOUND_CUSTOM : SOUND_NONE;
+        else
+            type.sound.selected = SOUND_DEFAULT;
+        type.sound.sensitive = alerts && config.play_sound;
+        type.sound.subtitle = config.play_sound
+            ? GLib.markup_escape_text(hasFile ? own.sound : '', -1)
+            : 'Needs “Play sound”';
+        for (const button of type.soundButtons)
+            button.visible = hasFile;
+
+        const isCritical = urgency[0] === 'critical';
+        type.dnd.active = own.ignore_dnd ?? false;
+        type.dnd.sensitive = alerts && isCritical;
+        type.dnd.subtitle = isCritical ? 'Quiet hours still count' : 'Needs urgency “Critical”';
+    }
+
     // ---- General page -------------------------------------------------------
 
     _buildGeneral() {
@@ -138,16 +277,13 @@ class PrefsUi {
 
         const types = new Adw.PreferencesGroup({
             title: 'Alert me for',
-            description: 'Which Claude Code events trigger an alert',
+            description: 'Which events alert you. Open one to change its banner and sound.',
         });
-        this._typeChecks = new Map();
+        this._types = new Map();
         for (const [id, title, subtitle] of Cli.TYPES) {
-            const check = new Gtk.CheckButton({valign: Gtk.Align.CENTER});
-            const row = new Adw.ActionRow({title, subtitle, activatable_widget: check});
-            row.add_prefix(check);
-            check.connect('notify::active', () => this._set('notify_types', this._selectedTypes()));
+            const {row, ...type} = this._typeRow(id, title, subtitle);
             types.add(row);
-            this._typeChecks.set(id, check);
+            this._types.set(id, type);
         }
         page.add(types);
         this._settingsGroups.push(types);
@@ -169,22 +305,8 @@ class PrefsUi {
         alerts.add(this._soundRow);
 
         this._soundFileRow = new Adw.ActionRow({title: 'Sound file', subtitle_lines: 1});
-        const preview = new Gtk.Button({
-            icon_name: 'media-playback-start-symbolic',
-            valign: Gtk.Align.CENTER,
-            tooltip_text: 'Preview sound',
-            css_classes: ['flat'],
-        });
-        preview.connect('clicked', () => this._previewSound());
-        const choose = new Gtk.Button({
-            icon_name: 'document-open-symbolic',
-            valign: Gtk.Align.CENTER,
-            tooltip_text: 'Choose sound file',
-            css_classes: ['flat'],
-        });
-        choose.connect('clicked', () => this._chooseSound());
-        this._soundFileRow.add_suffix(preview);
-        this._soundFileRow.add_suffix(choose);
+        for (const button of this._soundButtons('sound_file', () => this._state.config?.sound_file))
+            this._soundFileRow.add_suffix(button);
         alerts.add(this._soundFileRow);
         page.add(alerts);
         this._settingsGroups.push(alerts);
@@ -442,8 +564,8 @@ class PrefsUi {
                 g.opacity = c.enabled ? 1 : 0.55;
 
             this._modeRow.selected = Math.max(0, Cli.MODES.findIndex(([m]) => m === c.mode));
-            for (const [id, check] of this._typeChecks)
-                check.active = c.notify_types.includes(id);
+            for (const id of this._types.keys())
+                this._showType(id, state);
             // Don't overwrite a change that's still waiting to be saved.
             if (!this._pending.has('notification_timeout_ms'))
                 this._timeoutRow.value = Math.round(c.notification_timeout_ms / 1000);
@@ -495,6 +617,11 @@ class PrefsUi {
         this._write(() => Cli.setValue(key, value));
     }
 
+    // Without a value (or with `false`), go back to the default.
+    _setOrUnset(key, value) {
+        this._write(() => value ? Cli.setValue(key, value) : Cli.unsetValue(key));
+    }
+
     // `command` is a function so nothing runs while reload() is pushing saved
     // values into the widgets (which fires their change signals).
     async _write(command) {
@@ -508,7 +635,7 @@ class PrefsUi {
 
     _selectedTypes() {
         return Cli.TYPES.map(([id]) => id)
-            .filter(id => this._typeChecks.get(id).active)
+            .filter(id => this._types.get(id).check.active)
             .join(',');
     }
 
@@ -560,8 +687,7 @@ class PrefsUi {
         this._toast(message);
     }
 
-    _previewSound() {
-        const file = this._state.config?.sound_file;
+    _previewSound(file) {
         if (!file)
             return;
         // Same order as the hook's SOUND_PLAYERS in src/notify.rs: use the
@@ -584,22 +710,24 @@ class PrefsUi {
         }
     }
 
-    async _chooseSound() {
+    async _chooseSound(key, current) {
         const filter = new Gtk.FileFilter({name: 'Audio files'});
         filter.add_mime_type('audio/*');
         const filters = new Gio.ListStore({item_type: Gtk.FileFilter});
         filters.append(filter);
         const dialog = new Gtk.FileDialog({title: 'Choose sound file', filters});
-        const current = this._state.config?.sound_file;
         if (current)
             dialog.initial_file = Gio.File.new_for_path(current);
+        let path = null;
         try {
-            const file = await dialog.open(this._window, null);
-            if (file?.get_path())
-                this._set('sound_file', file.get_path());
+            path = (await dialog.open(this._window, null))?.get_path();
         } catch {
             // Dismissed.
         }
+        if (path)
+            this._set(key, path);
+        else
+            this.reload(); // “Custom” may be selected without a file
     }
 
     _toast(text) {

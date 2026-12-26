@@ -1,9 +1,11 @@
 use crate::dirs;
-use crate::notification::NotificationType;
+use crate::notification::{NotificationType, Urgency};
 use crate::output::errln;
 use crate::quiet_hours::QuietHours;
 use anyhow::{anyhow, Context, Error, Result};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,34 @@ impl Mode {
         matches!(self, Self::Both | Self::NotifyOnly)
     }
 }
+
+/// Settings for one type of notification: `[notify.<type>]` in the file. What it
+/// leaves out is as for the other types.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct TypeConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub urgency: Option<Urgency>,
+    /// The banner's title. The project's name still follows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// A sound file, or `NO_SOUND`. `play_sound` is the switch for this one too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    /// Alert during Do Not Disturb too, if the urgency is critical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ignore_dnd: Option<bool>,
+    /// Whatever else is there: a typo, or a setting for all types that ended up
+    /// below the `[notify.<type>]` line.
+    #[serde(flatten, skip_serializing)]
+    unknown: BTreeMap<String, IgnoredAny>,
+}
+
+/// The settings in a `TypeConfig`.
+pub const TYPE_KEYS: [&str; 4] = ["urgency", "title", "sound", "ignore_dnd"];
+
+/// The `sound` of a type that is to have none.
+pub const NO_SOUND: &str = "none";
 
 /// The settings. A key that the file leaves out has its value from `default`,
 /// so a config from before the key existed keeps working.
@@ -58,6 +88,9 @@ pub struct Config {
     pub check_for_updates: bool,
     /// Write down what alerts do (see `debug_log.rs`).
     pub debug_log: bool,
+    /// What is different for some types. Whether they alert at all is up to
+    /// `notify_types`.
+    pub notify: BTreeMap<NotificationType, TypeConfig>,
     /// Not a setting: whether these are the defaults because the user's file
     /// can't be used. Alerts then say so.
     #[serde(skip)]
@@ -84,6 +117,7 @@ impl Default for Config {
             waiting_details: true,
             check_for_updates: true,
             debug_log: false,
+            notify: BTreeMap::new(),
             file_ignored: false,
         }
     }
@@ -94,6 +128,60 @@ impl Config {
     /// Code sent none) only counts when it's listed, like any other.
     pub fn alerts_for(&self, notification_type: &NotificationType) -> bool {
         self.notify_types.contains(notification_type)
+    }
+
+    fn own<'a, T>(
+        &'a self,
+        notification_type: &NotificationType,
+        setting: impl Fn(&'a TypeConfig) -> Option<T>,
+    ) -> Option<T> {
+        self.notify.get(notification_type).and_then(setting)
+    }
+
+    pub fn urgency_for(&self, notification_type: &NotificationType) -> Urgency {
+        self.own(notification_type, |own| own.urgency)
+            .unwrap_or_else(|| notification_type.banner().urgency)
+    }
+
+    /// The banner's title, without the project's name.
+    pub fn title_for(&self, notification_type: &NotificationType) -> &str {
+        self.own(notification_type, |own| own.title.as_deref())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| notification_type.banner().title)
+    }
+
+    /// The file to play, if any.
+    pub fn sound_for(&self, notification_type: &NotificationType) -> Option<&str> {
+        let own = self.own(notification_type, |own| own.sound.as_deref());
+        own.or(self.sound_file.as_deref())
+            .filter(|_| self.play_sound && own != Some(NO_SOUND))
+    }
+
+    /// Whether to alert during Do Not Disturb. GNOME then shows no banner that
+    /// isn't critical, so for any other the answer is no.
+    pub fn ignores_dnd(&self, notification_type: &NotificationType) -> bool {
+        self.own(notification_type, |own| own.ignore_dnd) == Some(true)
+            && self.urgency_for(notification_type) == Urgency::Critical
+    }
+
+    /// What is ignored in the `[notify.<type>]` tables: types and settings that
+    /// we don't know.
+    pub fn notify_errors(&self) -> Vec<Error> {
+        let mut errors = Vec::new();
+        for (notification_type, own) in &self.notify {
+            if let NotificationType::Other(name) = notification_type {
+                if !name.is_empty() {
+                    errors.push(NotificationType::unknown_error(name));
+                }
+            }
+            errors.extend(own.unknown.keys().map(|key| {
+                anyhow!(
+                    "unknown setting {key:?} below [notify.{notification_type}]: expected any of {} (settings for all types go above the first [notify] line)",
+                    TYPE_KEYS.join(", ")
+                )
+            }));
+        }
+        errors
     }
 
     /// What's wrong with each name in `notify_types` that isn't a type we know,
@@ -187,6 +275,22 @@ mod tests {
 
     fn parse(contents: &str) -> Config {
         Config::parse(contents).unwrap()
+    }
+
+    #[test]
+    fn a_type_has_its_own_sound_only_if_sound_is_on() {
+        let sounds = |play_sound: bool| {
+            let config = parse(&format!(
+                "play_sound = {play_sound}\nsound_file = \"/all.oga\"\n\
+                 [notify.permission_prompt]\nsound = \"/own.oga\"\n\
+                 [notify.idle_prompt]\nsound = \"none\"\n"
+            ));
+            ["permission_prompt", "idle_prompt", "elicitation_dialog"]
+                .map(|t| config.sound_for(&t.into()).map(str::to_string))
+        };
+        let file = |name: &str| Some(name.to_string());
+        assert_eq!(sounds(true), [file("/own.oga"), None, file("/all.oga")]);
+        assert_eq!(sounds(false), [None, None, None]);
     }
 
     #[test]

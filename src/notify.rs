@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::debug_log::{self, debug};
-use crate::notification::NotificationType;
+use crate::notification::{NotificationType, Urgency};
 use crate::quiet_hours::parse_time;
 use crate::subprocess::{kill, output_by, output_within, start_detached};
 use crate::text::project_name;
@@ -25,7 +25,7 @@ const DND_LIMIT: Duration = Duration::from_secs(1);
 /// A running check of GNOME's Do Not Disturb, so the caller can do other work
 /// before it needs the answer. Dropping it stops the check.
 pub struct DndCheck {
-    /// `None` when gsettings couldn't be started.
+    /// `None` when gsettings couldn't be started, or needn't be.
     child: Option<Child>,
     deadline: Instant,
 }
@@ -42,6 +42,14 @@ impl DndCheck {
         Self {
             child: child.ok(),
             deadline: Instant::now() + DND_LIMIT,
+        }
+    }
+
+    /// The check for an alert that Do Not Disturb doesn't stop.
+    pub fn skipped() -> Self {
+        Self {
+            child: None,
+            deadline: Instant::now(),
         }
     }
 
@@ -103,9 +111,8 @@ fn banner_args(
     cwd: Option<&str>,
     config: &Config,
 ) -> [String; 9] {
-    let banner = notification_type.banner();
     let mut body = if message.is_empty() {
-        banner.message
+        notification_type.banner().message
     } else {
         message
     }
@@ -115,20 +122,20 @@ fn banner_args(
     }
     [
         "--urgency".into(),
-        banner.urgency.into(),
+        config.urgency_for(notification_type).name().into(),
         "--expire-time".into(),
         config.notification_timeout_ms.to_string(),
         "--app-name".into(),
         "Claude Code".into(),
         "--".into(),
-        title_with_project(banner.title, cwd),
+        title_with_project(config.title_for(notification_type), cwd),
         body,
     ]
 }
 
 /// Show the banner and play the sound (if `may_ring`), unless DND (as `dnd`
 /// finds) or quiet hours silence them. `dnd` is `None` for `test`, which always
-/// alerts. Returns whether the banner is shown, as far as we can tell.
+/// alerts. Returns whether a banner is shown, as far as we can tell.
 pub fn send_notification(
     notification_type: &NotificationType,
     message: &str,
@@ -144,14 +151,14 @@ pub fn send_notification(
     }
 
     let args = banner_args(notification_type, message, cwd, config);
-    let shown = start_detached(Command::new("notify-send").args(args)).is_ok();
+    let sent = start_detached(Command::new("notify-send").args(args)).is_ok();
 
-    if config.play_sound && may_ring {
-        if let Some(sound_file) = &config.sound_file {
+    if may_ring {
+        if let Some(sound_file) = config.sound_for(notification_type) {
             play_sound(sound_file);
         }
     }
-    shown
+    sent && config.urgency_for(notification_type) != Urgency::Low
 }
 
 /// Sound players to try, in order, as (program, leading args). Keep in sync
@@ -268,6 +275,26 @@ mod tests {
             // What Claude says goes before our own words.
             assert_eq!(banner("a message"), [urgency, title, "a message"]);
         }
+    }
+
+    #[test]
+    fn a_type_can_have_its_own_title_and_urgency() {
+        let config = Config::parse(
+            "[notify.idle_prompt]\nurgency = \"critical\"\ntitle = \"Your turn\"\n\
+             [notify.auth_success]\nurgency = \"low\"\ntitle = \" \"\n",
+        )
+        .unwrap();
+        let banner = |name: &str| {
+            let args = banner_args(&name.into(), "", Some("/home/u/proj"), &config);
+            let [_, urgency, _, _, _, _, _, title, _] = args;
+            [urgency, title]
+        };
+        assert_eq!(banner("idle_prompt"), ["critical", "Your turn · proj"]);
+        // A banner needs a title.
+        let title = "Claude Code — Authenticated · proj";
+        assert_eq!(banner("auth_success"), ["low", title]);
+        let title = "Claude Code — Question · proj";
+        assert_eq!(banner("elicitation_dialog"), ["normal", title]);
     }
 
     #[test]

@@ -425,7 +425,13 @@ fn dispatch(
 
     // Runs alongside the search for the window below, which can take a while.
     // `test` always alerts, so it doesn't ask.
-    let dnd = (should_notify && !force).then(notify::DndCheck::start);
+    let dnd = (should_notify && !force).then(|| {
+        if config.ignores_dnd(notification_type) {
+            notify::DndCheck::skipped()
+        } else {
+            notify::DndCheck::start()
+        }
+    });
     // Returns whether there is a banner now.
     let alert = || {
         should_notify

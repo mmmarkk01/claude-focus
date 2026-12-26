@@ -8,18 +8,19 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
-use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
+use crate::config::{config_path, describe_toml_error, read_text, Config, Mode, TYPE_KEYS};
 use crate::debug_log;
 use crate::files::{resolve_symlinks, write_atomic};
-use crate::notification::NotificationType;
+use crate::notification::{Banner, NotificationType, Urgency};
 use crate::output::outln;
 use crate::quiet_hours::QuietHours;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 /// Bumped whenever the JSON shape of `config get --json` or the meaning of a
 /// `config set` key changes incompatibly. The UI refuses to drive a binary
@@ -84,8 +85,16 @@ fn usage() -> String {
          claude-focus config set <key> <value>\n  \
          claude-focus config unset <key>\n  \
          claude-focus config path\n\n\
+         keys: {}\n\n\
+         For one type of notification: notify.<type>.<key>\n\
+         types: {}\n\
          keys: {}",
-        KEYS.join(", ")
+        KEYS.join(", "),
+        NotificationType::CONFIGURABLE
+            .each_ref()
+            .map(NotificationType::name)
+            .join(", "),
+        TYPE_KEYS.join(", ")
     )
 }
 
@@ -108,6 +117,9 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
         ConfigCmd::Set { key, value } => {
             update(&path, |c| apply_set(c, &key, &value))?;
             outln!("{key} updated");
+            if let Some(why) = why_no_effect(&Config::load_file()?, &key) {
+                outln!("note: {why}");
+            }
         }
         ConfigCmd::Unset { key } => {
             update(&path, |c| apply_unset(c, &key))?;
@@ -145,6 +157,14 @@ struct Report {
     /// Always there (defaults when the file is missing or broken), so the UI
     /// can render.
     config: Config,
+    /// What a type has without settings of its own in `config`.
+    type_defaults: BTreeMap<&'static str, TypeDefaults>,
+}
+
+#[derive(Debug, Serialize)]
+struct TypeDefaults {
+    urgency: Urgency,
+    title: &'static str,
 }
 
 impl Report {
@@ -165,6 +185,7 @@ impl Report {
             .iter()
             .map(|e| format!("notify_types has an {e}"))
             .collect();
+        warnings.extend(config.notify_errors().iter().map(ToString::to_string));
         // The hook treats a malformed window as "never quiet"; report what it
         // actually does rather than echoing the bad string back.
         if let Some(e) = config.quiet_hours_error() {
@@ -185,6 +206,13 @@ impl Report {
             warnings,
             debug_log_path: debug_log::path().map(|p| p.display().to_string()),
             config,
+            type_defaults: NotificationType::CONFIGURABLE
+                .iter()
+                .map(|notification_type| {
+                    let Banner { title, urgency, .. } = notification_type.banner();
+                    (notification_type.name(), TypeDefaults { urgency, title })
+                })
+                .collect(),
         }
     }
 }
@@ -210,6 +238,11 @@ impl fmt::Display for Report {
                 value => write!(f, "\n{key} = {value}")?,
             }
         }
+        for (name, own) in config["notify"].as_object().into_iter().flatten() {
+            for (setting, value) in own.as_object().into_iter().flatten() {
+                write!(f, "\nnotify.{name}.{setting} = {value}")?;
+            }
+        }
         Ok(())
     }
 }
@@ -228,6 +261,12 @@ fn update(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
 /// Pure: return `contents` with `key` set from the user-supplied `value`.
 fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
     let mut doc = parse_doc(contents)?;
+    if let Some((notification_type, setting)) = type_key(key)? {
+        let new = type_value(setting, value)?;
+        let own = own_table(&mut doc, &notification_type)?;
+        set_preserving_decor(own, setting, new);
+        return finish(&doc);
+    }
     let new: Value = match key {
         "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates"
         | "debug_log" => parse_bool(value)?.into(),
@@ -269,7 +308,7 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
         }
         _ => bail!(unknown_key(key)),
     };
-    set_preserving_decor(&mut doc, key, new);
+    set_preserving_decor(doc.as_table_mut(), key, new);
     finish(&doc)
 }
 
@@ -285,42 +324,151 @@ fn parse_ms(what: &str, value: &str, max: u32) -> Result<i64> {
 
 /// Pure: return `contents` with `key` removed (so its default applies).
 fn apply_unset(contents: &str, key: &str) -> Result<String> {
-    ensure!(KEYS.contains(&key), unknown_key(key));
+    /// Stands in for the value, to find its line by.
+    const REMOVED: &str = "claude-focus config unset: this line goes";
     let mut doc = parse_doc(contents)?;
-    // Comments above a key live in that key's decor and would vanish with it;
-    // hand them to the next key (or the end of the file) instead.
-    let keys: Vec<String> = doc.as_table().iter().map(|(k, _)| k.to_string()).collect();
-    let Some(pos) = keys.iter().position(|k| k == key) else {
-        return finish(&doc); // already unset
-    };
-    let prefix = doc
-        .as_table()
-        .key(key)
-        .and_then(|k| k.leaf_decor().prefix())
-        .and_then(|r| r.as_str())
-        .unwrap_or("")
-        .to_string();
-    doc.remove(key);
-    if !prefix.trim().is_empty() {
-        match keys.get(pos + 1) {
-            Some(next) => {
-                if let Some(mut k) = doc.as_table_mut().key_mut(next) {
-                    let old = k
-                        .leaf_decor()
-                        .prefix()
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    k.leaf_decor_mut().set_prefix(format!("{prefix}{old}"));
-                }
-            }
-            None => {
-                let old = doc.trailing().as_str().unwrap_or("").to_string();
-                doc.set_trailing(format!("{prefix}{old}"));
-            }
+    let own = type_key(key)?;
+    ensure!(own.is_some() || KEYS.contains(&key), unknown_key(key));
+    // The tables that `key` is in, one in the other.
+    let mut path = Vec::new();
+    if let Some((notification_type, _)) = &own {
+        path = vec!["notify", notification_type.name()];
+    }
+    let key = own.as_ref().map_or(key, |(_, setting)| setting);
+
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    let mut is_inline = false;
+    for name in path {
+        let item = table.get_mut(name);
+        is_inline |= item.as_ref().is_some_and(|i| i.is_inline_table());
+        match item.and_then(Item::as_table_like_mut) {
+            Some(inner) => table = inner,
+            None => return finish(&parse_doc(contents)?), // already unset
         }
     }
+    if !table.contains_key(key) {
+        return finish(&doc);
+    }
+    if is_inline {
+        table.remove(key);
+        return finish(&doc);
+    }
+    // Comments above a key belong to it, and would vanish with it. So remove no
+    // more than its line.
+    set_value(table, key, REMOVED.into());
+    let kept: String = doc
+        .to_string()
+        .split_inclusive('\n')
+        .filter(|line| !line.contains(REMOVED))
+        .collect();
+    let mut doc = parse_doc(&kept)?;
+    if let Some((notification_type, _)) = own {
+        remove_if_empty(&mut doc, &notification_type);
+    }
     finish(&doc)
+}
+
+/// Remove the `[notify.<type>]` line if nothing is left below it, unless it has
+/// a comment.
+fn remove_if_empty(doc: &mut DocumentMut, notification_type: &NotificationType) {
+    let name = notification_type.name();
+    let Some(types) = doc.get_mut("notify").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let is_spare = types.get(name).and_then(Item::as_table).is_some_and(|own| {
+        let decor = own.decor();
+        let is_blank = |raw: Option<&RawString>| {
+            raw.is_none_or(|raw| raw.as_str().is_some_and(|text| text.trim().is_empty()))
+        };
+        own.is_empty() && is_blank(decor.prefix()) && is_blank(decor.suffix())
+    });
+    if is_spare {
+        types.remove(name);
+    }
+}
+
+/// The type and the setting in a `key` for one type, `notify.<type>.<setting>`.
+/// `None` for any other key.
+fn type_key(key: &str) -> Result<Option<(NotificationType, &str)>> {
+    let Some(rest) = key.strip_prefix("notify.") else {
+        return Ok(None);
+    };
+    let (name, setting) = rest.split_once('.').unwrap_or((rest, ""));
+    let notification_type = name.into();
+    ensure!(
+        NotificationType::CONFIGURABLE.contains(&notification_type),
+        NotificationType::unknown_error(name)
+    );
+    ensure!(
+        TYPE_KEYS.contains(&setting),
+        "unknown setting {setting:?} for {name}: expected one of {}",
+        TYPE_KEYS.join(", ")
+    );
+    Ok(Some((notification_type, setting)))
+}
+
+/// The table with a type's own settings, made if it isn't there.
+fn own_table<'a>(
+    doc: &'a mut DocumentMut,
+    notification_type: &NotificationType,
+) -> Result<&'a mut dyn TableLike> {
+    let types = doc.entry("notify").or_insert_with(|| {
+        let mut types = Table::new();
+        types.set_implicit(true); // no line with only `[notify]`
+        Item::Table(types)
+    });
+    let is_inline = types.is_inline_table();
+    types
+        .as_table_like_mut()
+        .context("notify isn't a table")?
+        .entry(notification_type.name())
+        .or_insert_with(|| {
+            if is_inline {
+                toml_edit::value(InlineTable::new())
+            } else {
+                Item::Table(Table::new())
+            }
+        })
+        .as_table_like_mut()
+        .with_context(|| format!("notify.{notification_type} isn't a table"))
+}
+
+/// The value for the `setting` of a type, one of `TYPE_KEYS`.
+fn type_value(setting: &str, value: &str) -> Result<Value> {
+    Ok(match setting {
+        "urgency" => {
+            Urgency::deserialize(value.into_deserializer())
+                .map_err(|e: serde::de::value::Error| anyhow!("invalid urgency: {e}"))?;
+            value.into()
+        }
+        "ignore_dnd" => parse_bool(value)?.into(),
+        _ => {
+            ensure!(
+                !value.trim().is_empty(),
+                "{setting} can't be empty (use `config unset` for the default)"
+            );
+            value.into()
+        }
+    })
+}
+
+/// Why the setting that was just changed does nothing yet, if it's for one type.
+fn why_no_effect(config: &Config, key: &str) -> Option<String> {
+    let (notification_type, setting) = type_key(key).ok()??;
+    if !config.alerts_for(&notification_type) {
+        return Some(format!(
+            "{notification_type} isn't in notify_types, so it doesn't alert"
+        ));
+    }
+    let own = config.notify.get(&notification_type)?;
+    match setting {
+        "sound" if !config.play_sound => Some("play_sound is off, so there is no sound".into()),
+        "ignore_dnd" if own.ignore_dnd? && !config.ignores_dnd(&notification_type) => Some(
+            "this needs urgency \"critical\": GNOME shows no other banners during Do Not Disturb"
+                .into(),
+        ),
+        _ => None,
+    }
 }
 
 fn parse_doc(contents: &str) -> Result<DocumentMut> {
@@ -343,13 +491,18 @@ fn finish(doc: &DocumentMut) -> Result<String> {
 }
 
 /// Replace a value but keep the comment/whitespace around it.
-fn set_preserving_decor(doc: &mut DocumentMut, key: &str, mut new: Value) {
-    if let Some(old) = doc.get(key).and_then(Item::as_value) {
+fn set_preserving_decor(table: &mut dyn TableLike, key: &str, mut new: Value) {
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
         *new.decor_mut() = old.decor().clone();
     } else {
         new.decor_mut().set_prefix(" ");
     }
-    doc[key] = Item::Value(new);
+    set_value(table, key, new);
+}
+
+/// Unlike `insert`, this keeps the comments above the key.
+fn set_value(table: &mut dyn TableLike, key: &str, value: Value) {
+    *table.entry(key).or_insert(Item::None) = Item::Value(value);
 }
 
 pub fn parse_bool(v: &str) -> Result<bool> {
@@ -361,7 +514,10 @@ pub fn parse_bool(v: &str) -> Result<bool> {
 }
 
 fn unknown_key(key: &str) -> String {
-    format!("unknown key {key:?}: expected one of {}", KEYS.join(", "))
+    format!(
+        "unknown key {key:?}: expected one of {}, or notify.<type>.<key>",
+        KEYS.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -547,6 +703,129 @@ mod tests {
     }
 
     #[test]
+    fn unset_keeps_the_comments_when_a_table_follows() {
+        let text = "mode = \"both\"\n\n# my notes\ndebug_log = true # on\n\n# loud\n[notify.idle_prompt]\n# why\ntitle = \"x\"\n# end\n";
+        assert_eq!(
+            apply_unset(text, "debug_log").unwrap(),
+            text.replace("debug_log = true # on\n", "")
+        );
+        assert_eq!(
+            apply_unset(text, "notify.idle_prompt.title").unwrap(),
+            text.replace("title = \"x\"\n", "")
+        );
+        let list = "notify_types = [\n  \"idle_prompt\", # a\n]\n# b\nmode = \"both\"\n";
+        let out = apply_unset(list, "notify_types").unwrap();
+        assert_eq!(out, "# b\nmode = \"both\"\n");
+    }
+
+    /// The settings of `idle_prompt` as `config get` prints them.
+    fn idle(contents: &str) -> String {
+        let p = Path::new("/x");
+        let report = Report::new(p, p, Ok(Some(contents.to_string()))).to_string();
+        let own = report.lines().filter(|l| l.starts_with("notify.idle"));
+        own.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_type_has_settings_of_its_own() {
+        let mut text = TEMPLATE.to_string();
+        for (key, value) in [
+            ("urgency", "critical"),
+            ("title", "Your turn"),
+            ("sound", "/x.oga"),
+            ("ignore_dnd", "on"),
+        ] {
+            text = apply_set(&text, &format!("notify.idle_prompt.{key}"), value).unwrap();
+        }
+        assert!(
+            text.contains(
+                "\n\n[notify.idle_prompt]\nurgency = \"critical\"\ntitle = \"Your turn\"\nsound = \"/x.oga\"\nignore_dnd = true\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            idle(&text),
+            "notify.idle_prompt.urgency = \"critical\"\nnotify.idle_prompt.title = \"Your turn\"\nnotify.idle_prompt.sound = \"/x.oga\"\nnotify.idle_prompt.ignore_dnd = true"
+        );
+        // The settings for all types can still be changed.
+        text = apply_unset(&text, "debug_log").unwrap();
+        let config = cfg(&apply_set(&text, "debug_log", "true").unwrap());
+        assert!(config.debug_log);
+        assert!(config.notify_errors().is_empty());
+    }
+
+    #[test]
+    fn unsetting_the_last_setting_of_a_type_removes_its_line() {
+        let key = "notify.idle_prompt.title";
+        for text in [
+            "",
+            TEMPLATE,
+            "mode = \"both\"\n\n[notify.auth_success]\nurgency = \"low\"\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert!(set.contains("[notify.idle_prompt]"), "{set}");
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+        for text in [
+            "# loud\n[notify.idle_prompt]\n",
+            "[notify.idle_prompt] # a\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_type_can_be_written_in_any_way_toml_allows() {
+        for text in [
+            "[notify.idle_prompt]\ntitle = \"x\"\n",
+            "[notify]\nidle_prompt.title = \"x\"\n",
+            "[notify]\nidle_prompt = { title = \"x\" }\n",
+            "notify.idle_prompt.title = \"x\"\n",
+            "notify = { idle_prompt = { title = \"x\" } }\n",
+            "notify = { auth_success = { urgency = \"low\" } }\n",
+        ] {
+            let set = apply_set(text, "notify.idle_prompt.urgency", "low").unwrap();
+            assert!(idle(&set).starts_with("notify.idle_prompt.urgency = \"low\""));
+            let unset = apply_unset(&set, "notify.idle_prompt.urgency").unwrap();
+            assert_eq!(idle(&unset), idle(text), "{unset}");
+        }
+        assert_eq!(apply_unset("", "notify.idle_prompt.title").unwrap(), "");
+        assert!(apply_unset("mode = 1", "notify.idle_prompt.title").is_err());
+    }
+
+    #[test]
+    fn settings_of_a_type_are_checked() {
+        let error = |key: &str, value: &str| {
+            let error = apply_set("", &format!("notify.{key}"), value).unwrap_err();
+            error.to_string()
+        };
+        assert!(error("idle_prompt.urgency", "loud").contains("`critical`"));
+        assert!(error("idle_prompt.title", " ").contains("title can't be empty"));
+        assert!(error("idle_prompt.sound", "").contains("sound can't be empty"));
+        assert!(error("idle_prompt.ignore_dnd", "maybe").contains("true or false"));
+        assert!(error("idle_prompt.mode", "both").contains("expected one of urgency,"));
+        assert!(error("idle_prompt", "x").contains("expected one of urgency,"));
+        assert!(error("idle_promt.title", "x").contains("unknown notification type"));
+        assert!(apply_unset("", "notify.idle_promt.title").is_err());
+    }
+
+    #[test]
+    fn a_setting_that_does_nothing_yet_says_why() {
+        let note = |contents: &str, key: &str| why_no_effect(&cfg(contents), key);
+        let set = "[notify.idle_prompt]\nignore_dnd = true\n";
+        let why = note(set, "notify.idle_prompt.ignore_dnd").unwrap();
+        assert!(why.contains("urgency \"critical\""), "{why}");
+        let critical = format!("{set}urgency = \"critical\"\n");
+        assert_eq!(note(&critical, "notify.idle_prompt.ignore_dnd"), None);
+        assert!(note(set, "notify.idle_prompt.sound").is_some());
+        let ringing = format!("play_sound = true\n{set}");
+        assert_eq!(note(&ringing, "notify.idle_prompt.sound"), None);
+        assert!(note("", "notify.auth_success.title").is_some());
+        assert_eq!(note("", "mode"), None);
+    }
+
+    #[test]
     fn unknown_key_rejected() {
         assert!(apply_set("", "colour", "red").is_err());
         assert!(apply_unset("", "colour").is_err());
@@ -581,6 +860,13 @@ mod tests {
         assert_eq!(v["config"]["quiet_hours"], "22:00-08:00");
 
         assert_eq!(v["watch_paths"], serde_json::json!(["/x/config.toml"]));
+        // The settings window needs these for every type it has a row for.
+        assert_eq!(v["config"]["notify"], serde_json::json!({}));
+        assert_eq!(
+            v["type_defaults"]["permission_prompt"],
+            serde_json::json!({"urgency": "critical", "title": "Claude Code — Permission Required"})
+        );
+        assert_eq!(v["type_defaults"].as_object().unwrap().len(), 4);
         assert_eq!(v["warnings"], serde_json::json!([]));
 
         let missing = get_json(p, p, Ok(None));
@@ -615,6 +901,24 @@ mod tests {
         );
         assert!(typo["error"].is_null());
 
+        // In TOML, a setting below a table's line belongs to that table.
+        let below = get_json(
+            p,
+            p,
+            ok("[notify.idle_prompt]\ntitle = \"x\"\nmode = \"both\"\n[notify.typo]\n"),
+        );
+        let warnings = below["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("\"mode\" below [notify.idle_prompt]"),
+            "{warning}"
+        );
+        assert_eq!(
+            below["config"]["notify"],
+            serde_json::json!({"idle_prompt": {"title": "x"}, "typo": {}})
+        );
+
         let linked = get_json(p, Path::new("/dots/cf.toml"), Ok(None));
         assert_eq!(
             linked["watch_paths"],
@@ -625,6 +929,17 @@ mod tests {
     #[test]
     fn template_is_valid_and_enabled() {
         assert!(cfg(TEMPLATE).enabled);
+    }
+
+    #[test]
+    fn the_example_in_the_template_works() {
+        let (above, example) = TEMPLATE.split_once("\n# [notify.").unwrap();
+        let example = format!("[notify.{}", example.replace("\n# ", "\n"));
+        let config = cfg(&format!("{above}\n{example}"));
+        assert!(config.notify_errors().is_empty());
+        let own = serde_json::to_value(&config.notify).unwrap();
+        let own = own["permission_prompt"].as_object().unwrap().keys();
+        assert_eq!(own.collect::<Vec<_>>(), TYPE_KEYS);
     }
 
     #[test]

@@ -45,3 +45,19 @@ check_for_updates = true
 # Write down what every alert does and why, for when one doesn't come. The log is
 # ~/.local/state/claude-focus/debug.log. It leaves out what Claude asks or says.
 debug_log = false
+
+# Settings for one type of notification, instead of the ones above or its own
+# banner. Whether it alerts at all is up to notify_types. Keep these at the end:
+# what comes after a [notify.…] line belongs to it.
+#
+# urgency: "low" (GNOME shows no banner, only an entry in its list), "normal", or
+#   "critical" (stays until you close it, also over a fullscreen window)
+# title: the project's name still comes after it
+# sound: a file, or "none". play_sound = false turns this off too
+# ignore_dnd: alert during Do Not Disturb too. Needs urgency = "critical"
+#
+# [notify.permission_prompt]
+# urgency = "critical"
+# title = "Claude needs you"
+# sound = "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+# ignore_dnd = true
