@@ -17,7 +17,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_claude-focus");
 
 /// Run the binary in hook mode with `payload` on stdin; return whether it
 /// exited 0.
-fn exits_zero(payload: &str) -> bool {
+fn exits_zero(payload: impl AsRef<[u8]>) -> bool {
     // An empty HOME so config resolution finds nothing and falls back to
     // defaults (deterministic, independent of the developer's real config). It
     // is only ever READ here — the hook never writes under HOME — so all tests
@@ -25,10 +25,14 @@ fn exits_zero(payload: &str) -> bool {
     // nothing is left behind in the system's temp directory.
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("smoke-home");
     std::fs::create_dir_all(&home).expect("create test HOME");
+    // Where it keeps the list of waiting sessions; not in the developer's own.
+    let runtime = Path::new(env!("CARGO_TARGET_TMPDIR")).join("smoke-runtime");
+    std::fs::create_dir_all(&runtime).expect("create test XDG_RUNTIME_DIR");
 
     let mut child = Command::new(BIN)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove("CLAUDE_FOCUS_DEBUG")
         .env("PATH", "")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
@@ -42,16 +46,69 @@ fn exits_zero(payload: &str) -> bool {
         .stdin
         .take()
         .expect("child stdin")
-        .write_all(payload.as_bytes())
+        .write_all(payload.as_ref())
         .expect("write payload"); // ChildStdin drops here, closing the pipe
 
     child.wait().expect("wait for child").success()
 }
 
+const PROMPT: &str = r#"{"session_id":"s","cwd":"/tmp","hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs you"}"#;
+
 #[test]
-fn valid_permission_prompt_exits_zero() {
-    let payload = r#"{"session_id":"s","cwd":"/tmp","hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs you"}"#;
-    assert!(exits_zero(payload));
+fn every_notification_type_exits_zero() {
+    for name in [
+        "permission_prompt",
+        "idle_prompt",
+        "elicitation_dialog",
+        "auth_success",
+        "elicitation_url_dialog",
+        "elicitation_complete",
+        "elicitation_response",
+        "brand_new",
+        "",
+    ] {
+        assert!(
+            exits_zero(PROMPT.replace("permission_prompt", name)),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn every_event_exits_zero() {
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PermissionRequest",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PostToolBatch",
+        "Stop",
+        "SubagentStop",
+        "Interrupt",
+        "SessionEnd",
+        "BrandNew",
+    ] {
+        let payload = format!(
+            r#"{{"session_id":"every-event","cwd":"/tmp","hook_event_name":"{event}","tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#
+        );
+        assert!(exits_zero(payload), "{event}");
+    }
+}
+
+#[test]
+fn json_that_is_cut_off_still_exits_zero() {
+    for end in 1..PROMPT.len() {
+        assert!(exits_zero(&PROMPT[..end]), "{}", &PROMPT[..end]);
+    }
+}
+
+#[test]
+fn json_with_something_else_in_it_still_exits_zero() {
+    for payload in ["null", "[]", "42", "{}", r#"{"session_id":5}"#] {
+        assert!(exits_zero(payload), "{payload}");
+    }
+    assert!(exits_zero(b"\xff\xfe"), "not UTF-8");
 }
 
 #[test]

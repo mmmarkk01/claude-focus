@@ -89,32 +89,42 @@ fn notifications_silenced(dnd: DndCheck, config: &Config) -> bool {
             .is_some_and(|window| now_minutes().is_some_and(|now| window.contains(now)))
 }
 
-/// notify-send argv. The `--` keeps a title or message that starts with a dash
-/// from being read as an option: notify-send would then fail, or hang on
-/// `--wait`.
-fn banner_args<'a>(
-    urgency: &'a str,
-    timeout_ms: &'a str,
-    title: &'a str,
-    body: &'a str,
-) -> [&'a str; 9] {
-    [
-        "--urgency",
-        urgency,
-        "--expire-time",
-        timeout_ms,
-        "--app-name",
-        "Claude Code",
-        "--",
-        title,
-        body,
-    ]
-}
-
 /// Below the message while the config file can't be used. The user has to learn
 /// it here, because Claude Code doesn't show what the hook prints.
 const SETTINGS_IGNORED: &str =
     "Your settings are ignored: claude-focus can't use config.toml. To see why: claude-focus doctor";
+
+/// The arguments that make notify-send show the banner. The `--` keeps a title or
+/// message that starts with a dash from being read as an option: notify-send
+/// would then fail, or hang on `--wait`.
+fn banner_args(
+    notification_type: &NotificationType,
+    message: &str,
+    cwd: Option<&str>,
+    config: &Config,
+) -> [String; 9] {
+    let banner = notification_type.banner();
+    let mut body = if message.is_empty() {
+        banner.message
+    } else {
+        message
+    }
+    .to_string();
+    if config.file_ignored {
+        body = format!("{body}\n{SETTINGS_IGNORED}");
+    }
+    [
+        "--urgency".into(),
+        banner.urgency.into(),
+        "--expire-time".into(),
+        config.notification_timeout_ms.to_string(),
+        "--app-name".into(),
+        "Claude Code".into(),
+        "--".into(),
+        title_with_project(banner.title, cwd),
+        body,
+    ]
+}
 
 /// Show the banner and play the sound, unless DND (as `dnd` finds) or quiet
 /// hours silence them. `dnd` is `None` for `test`, which always alerts.
@@ -131,24 +141,8 @@ pub fn send_notification(
         return;
     }
 
-    let banner = notification_type.banner();
-    let title = title_with_project(banner.title, cwd);
-    let mut body = if message.is_empty() {
-        banner.message
-    } else {
-        message
-    }
-    .to_string();
-    if config.file_ignored {
-        body = format!("{body}\n{SETTINGS_IGNORED}");
-    }
-    let timeout_ms = config.notification_timeout_ms.to_string();
-    let _ = start_detached(Command::new("notify-send").args(banner_args(
-        banner.urgency,
-        &timeout_ms,
-        &title,
-        &body,
-    )));
+    let args = banner_args(notification_type, message, cwd, config);
+    let _ = start_detached(Command::new("notify-send").args(args));
 
     if config.play_sound {
         if let Some(sound_file) = &config.sound_file {
@@ -198,9 +192,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_and_message_come_after_the_end_of_options() {
-        let args = banner_args("normal", "5000", "Claude Code", "--wait");
-        assert_eq!(args[args.len() - 3..], ["--", "Claude Code", "--wait"]);
+    fn notify_send_gets_all_of_the_banner() {
+        let config = Config {
+            notification_timeout_ms: 1234,
+            ..Config::default()
+        };
+        let prompt = NotificationType::PermissionPrompt;
+        // A message that looks like an option comes after the end of those.
+        assert_eq!(
+            banner_args(&prompt, "--wait", Some("/home/u/proj"), &config),
+            [
+                "--urgency",
+                "critical",
+                "--expire-time",
+                "1234",
+                "--app-name",
+                "Claude Code",
+                "--",
+                "Claude Code — Permission Required · proj",
+                "--wait",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_type_has_its_own_banner() {
+        const OTHER: [&str; 3] = ["normal", "Claude Code", "Claude Code needs attention."];
+        for (name, expected) in [
+            (
+                "permission_prompt",
+                [
+                    "critical",
+                    "Claude Code — Permission Required",
+                    "Claude Code needs your permission to continue.",
+                ],
+            ),
+            (
+                "idle_prompt",
+                [
+                    "normal",
+                    "Claude Code — Ready for Input",
+                    "Claude Code is waiting for your input.",
+                ],
+            ),
+            (
+                "elicitation_dialog",
+                [
+                    "normal",
+                    "Claude Code — Question",
+                    "Claude Code has a question for you.",
+                ],
+            ),
+            (
+                "auth_success",
+                [
+                    "normal",
+                    "Claude Code — Authenticated",
+                    "Authentication successful.",
+                ],
+            ),
+            ("elicitation_complete", OTHER),
+            ("brand_new", OTHER),
+            ("", OTHER),
+        ] {
+            let banner = |message: &str| {
+                let args = banner_args(&name.into(), message, None, &Config::default());
+                let [_, urgency, .., title, body] = args;
+                [urgency, title, body]
+            };
+            let [urgency, title, _] = expected;
+            assert_eq!(banner(""), expected, "{name:?}");
+            // What Claude says goes before our own words.
+            assert_eq!(banner("a message"), [urgency, title, "a message"]);
+        }
     }
 
     #[test]

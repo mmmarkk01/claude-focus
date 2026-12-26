@@ -54,33 +54,53 @@ fn is_tmux_server(name: &str) -> bool {
 /// The terminal that `pid` runs in: its nearest ancestor that is one. Inside
 /// tmux, that of a client which shows the session.
 pub fn terminal_pid_from(pid: u32) -> Option<u32> {
-    let terminal = walk_tree(pid, &mut HashSet::new());
+    let terminal = walk_tree(pid, &mut HashSet::new(), &Running);
     if terminal.is_none() {
         debug!("no known terminal above process {pid}");
     }
     terminal
 }
 
+/// What `walk_tree` asks about processes. Its tests make them up.
+trait Processes {
+    fn stat(&self, pid: u32) -> Option<Stat>;
+    /// See `tmux_client_pids`.
+    fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>>;
+}
+
+/// The processes that run on this computer.
+struct Running;
+
+impl Processes for Running {
+    fn stat(&self, pid: u32) -> Option<Stat> {
+        Stat::read(pid)
+    }
+
+    fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>> {
+        tmux_client_pids(server, child)
+    }
+}
+
 /// `visited` keeps tmux clients that run inside each other's sessions from
 /// leading back to where we came from.
-fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
+fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>, processes: &impl Processes) -> Option<u32> {
     let mut child = None;
     while !visited.contains(&pid) {
-        let stat = Stat::read(pid)?;
+        let stat = processes.stat(pid)?;
         let name = stat.name()?;
         debug!("looking for the terminal: process {pid} is {name:?}");
         if is_known_terminal(name) {
             return Some(pid);
         }
         if is_tmux_server(name) {
-            let Some(clients) = tmux_client_pids(pid, child?) else {
+            let Some(clients) = processes.tmux_clients(pid, child?) else {
                 visited.insert(pid); // it may hang, so it isn't asked again
                 return None;
             };
             // Not every client has a terminal here: think of one over ssh.
             return clients
                 .into_iter()
-                .find_map(|client| walk_tree(client, visited));
+                .find_map(|client| walk_tree(client, visited, processes));
         }
         visited.insert(pid);
         child = Some(pid);
@@ -272,7 +292,7 @@ impl TmuxPane {
         let mut visited = HashSet::new();
         let (client, terminal) = clients
             .iter()
-            .find_map(|client| Some((client, Some(walk_tree(client.pid, &mut visited)?))))
+            .find_map(|client| Some((client, Some(walk_tree(client.pid, &mut visited, &Running)?))))
             .unwrap_or((first, None));
         if !client.on_session {
             self.tmux(&["switch-client", "-c", client.name, "-t", &session])?;
@@ -425,7 +445,141 @@ fn lists_pane(shown: &str, pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::os::unix::ffi::OsStrExt;
+
+    /// Made-up processes.
+    #[derive(Default)]
+    struct MadeUp {
+        /// The PID, name and parent of each.
+        processes: Vec<(u32, &'static str, u32)>,
+        /// The clients of each tmux server. One that isn't here doesn't answer.
+        clients: Vec<(u32, Vec<u32>)>,
+        /// The tmux servers that were asked, and about which child.
+        asked: RefCell<Vec<(u32, u32)>>,
+    }
+
+    impl Processes for MadeUp {
+        fn stat(&self, pid: u32) -> Option<Stat> {
+            let (_, name, parent) = self.processes.iter().find(|p| p.0 == pid)?;
+            Some(Stat(format!("{pid} ({name}) S {parent}")))
+        }
+
+        fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>> {
+            self.asked.borrow_mut().push((server, child));
+            let (_, clients) = self.clients.iter().find(|c| c.0 == server)?;
+            Some(clients.clone())
+        }
+    }
+
+    fn terminal_above(pid: u32, processes: &MadeUp) -> Option<u32> {
+        walk_tree(pid, &mut HashSet::new(), processes)
+    }
+
+    #[test]
+    fn the_terminal_is_the_nearest_one_above() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "gnome-terminal-", 1),
+                (20, "kitty", 10),
+                (30, "bash", 20),
+                (40, "claude", 30),
+            ],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(40, &processes), Some(20));
+        assert_eq!(terminal_above(20, &processes), Some(20));
+        assert_eq!(terminal_above(10, &processes), Some(10));
+        assert_eq!(terminal_above(1, &processes), None);
+    }
+
+    #[test]
+    fn the_search_ends_without_a_terminal() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (2, "sshd", 1),
+                (3, "claude", 2),
+                // Its parent has just exited.
+                (4, "claude", 99),
+                // The kernel has no loops, but a PID can be given out again while
+                // we look.
+                (5, "own parent", 5),
+                (6, "claude", 7),
+                (7, "bash", 6),
+            ],
+            ..MadeUp::default()
+        };
+        for pid in [0, 3, 4, 5, 6, 99] {
+            assert_eq!(terminal_above(pid, &processes), None, "{pid}");
+        }
+        assert_eq!(*processes.asked.borrow(), []);
+    }
+
+    #[test]
+    fn in_tmux_the_terminal_is_above_a_client() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "tmux: server", 1),
+                (11, "bash", 10),
+                (12, "claude", 11),
+                (20, "sshd", 1),
+                (21, "tmux: client", 20),
+                (30, "kitty", 1),
+                (31, "tmux: client", 30),
+                (40, "foot", 1),
+                (41, "tmux: client", 40),
+            ],
+            // The best one runs over ssh, so it has no terminal here.
+            clients: vec![(10, vec![21, 31, 41])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(12, &processes), Some(30));
+        assert_eq!(*processes.asked.borrow(), [(10, 11)]);
+        // There is no pane to ask about.
+        assert_eq!(terminal_above(10, &processes), None);
+    }
+
+    #[test]
+    fn tmux_clients_inside_each_others_sessions_are_no_endless_loop() {
+        let mut processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "tmux: server", 1),
+                (11, "claude", 10),
+                (12, "tmux: client", 10),
+                (20, "tmux: server", 1),
+                (21, "tmux: client", 20),
+                (30, "kitty", 1),
+                (31, "tmux: client", 30),
+            ],
+            clients: vec![(10, vec![21]), (20, vec![12])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(11, &processes), None);
+        // The way out can be another client of the outer one.
+        processes.clients = vec![(10, vec![21]), (20, vec![12, 31])];
+        assert_eq!(terminal_above(11, &processes), Some(30));
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_is_asked_once() {
+        let processes = MadeUp {
+            processes: vec![
+                (10, "tmux: server", 1),
+                (11, "tmux: client", 10),
+                (12, "tmux: client", 10),
+                (20, "tmux: server", 1),
+                (21, "claude", 20),
+            ],
+            clients: vec![(20, vec![11, 12])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(21, &processes), None);
+        assert_eq!(*processes.asked.borrow(), [(20, 21), (10, 11)]);
+    }
 
     #[test]
     fn a_tmux_target_is_a_pane_or_else_a_session() {
