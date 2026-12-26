@@ -680,6 +680,35 @@ fn a_broken_config_still_alerts_but_one_that_says_off_does_not() {
 }
 
 #[test]
+fn the_banner_says_that_a_broken_config_is_ignored() {
+    let banner = |name: &str, config: &str| {
+        let cmd = alerter(name, DND_OFF);
+        let root = root_dir(name);
+        common::with_extension(&root, RAISED);
+        std::fs::write(root.join("config/claude-focus/config.toml"), config).unwrap();
+        // The text is the last argument. `sent` comes after it, so that it's all
+        // there once `banner_sent` sees that.
+        let text = root.join("text");
+        let body = format!(
+            "for text; do :; done; printf '%s' \"$text\" > '{}'; : > '{}'",
+            text.display(),
+            root.join("sent").display()
+        );
+        stub(&root.join("bin"), "notify-send", &body);
+        assert!(send_prompt(name, cmd, PAYLOAD, None));
+        let text = std::fs::read_to_string(text).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        text
+    };
+    // One typo, and none of the settings count.
+    assert_eq!(
+        banner("banner-broken", "mode = \"focus\"\nplay_sound = false\n"),
+        "needs you\nYour settings are ignored: claude-focus can't use config.toml. To see why: claude-focus doctor"
+    );
+    assert_eq!(banner("banner-fine", "mode = \"both\"\n"), "needs you");
+}
+
+#[test]
 fn quiet_hours_drop_the_alert_but_not_a_test_notification() {
     // The stub `date` says 12:00.
     let quiet = |name: &str| {
