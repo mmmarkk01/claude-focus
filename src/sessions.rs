@@ -38,8 +38,7 @@ use crate::HookInput;
 /// Bumped when the shape of `list --json` changes incompatibly.
 const API_VERSION: u32 = 1;
 
-/// The hook events that tracking needs, besides `Notification`. Keep in step
-/// with scripts/install.sh and scripts/uninstall.sh (a test compares them).
+/// The hook events that tracking needs, besides `Notification`.
 pub const TRACKING_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PermissionRequest",
@@ -304,8 +303,8 @@ fn take_alerted(s: &mut Session, running: impl Fn(&Request) -> bool) -> bool {
 fn hash_input(input: &HookInput) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    // serde_json keeps object keys sorted, so equal inputs print equally.
-    input.tool_input.as_ref().map(Value::to_string).hash(&mut h);
+    // The order of an object's keys makes no difference to its hash.
+    input.tool_input.hash(&mut h);
     h.finish()
 }
 
@@ -1146,15 +1145,13 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_scripts_handle_the_same_events() {
-        // A hook only one of them knows is never added, or never removed.
-        for (name, script) in [
-            ("install.sh", include_str!("../scripts/install.sh")),
-            ("uninstall.sh", include_str!("../scripts/uninstall.sh")),
-        ] {
-            for e in TRACKING_EVENTS {
-                assert!(script.contains(&format!("'{e}'")), "{name} lacks {e}");
-            }
-        }
+    fn a_tool_call_is_the_same_in_any_key_order() {
+        let hash = |tool_input: &str| {
+            let json = format!(r#"{{"tool_input": {tool_input}}}"#);
+            hash_input(&serde_json::from_str(&json).unwrap())
+        };
+        let call = hash(r#"{"a": 1, "b": {"c": 2, "d": 3}}"#);
+        assert_eq!(call, hash(r#"{"b": {"d": 3, "c": 2}, "a": 1}"#));
+        assert_ne!(call, hash(r#"{"a": 1, "b": {"c": 3, "d": 2}}"#));
     }
 }

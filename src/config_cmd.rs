@@ -10,6 +10,7 @@
 
 use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
 use crate::debug_log;
+use crate::files::{resolve_symlinks, write_atomic};
 use crate::notification::NotificationType;
 use crate::output::outln;
 use crate::quiet_hours::QuietHours;
@@ -17,7 +18,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use toml_edit::{DocumentMut, Item, Value};
 
 /// Bumped whenever the JSON shape of `config get --json` or the meaning of a
@@ -96,8 +97,9 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
             let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
             let report = Report::new(&path, &target, read_text(&target));
             if json {
-                // By way of a `Value`, which sorts the keys.
-                outln!("{:#}", serde_json::to_value(&report)?);
+                let mut report = serde_json::to_value(&report)?;
+                report.sort_all_objects();
+                outln!("{report:#}");
             } else {
                 outln!("{report}");
             }
@@ -221,28 +223,6 @@ fn update(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
     let current = read_text(&target)?.unwrap_or_else(|| TEMPLATE.to_string());
     let next = f(&current)?;
     write_atomic(&target, &next).with_context(|| format!("can't write {}", target.display()))
-}
-
-/// Follow a chain of symlinks without requiring the final target to exist
-/// (unlike `canonicalize`), so a dangling dotfiles link gets its target
-/// created instead of being replaced by a regular file.
-fn resolve_symlinks(path: &Path) -> Result<PathBuf> {
-    let mut p = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let t = std::fs::read_link(&p)
-                    .with_context(|| format!("can't read symlink {}", p.display()))?;
-                p = if t.is_absolute() {
-                    t
-                } else {
-                    p.parent().unwrap_or_else(|| Path::new("/")).join(t)
-                };
-            }
-            _ => return Ok(p),
-        }
-    }
-    bail!("too many levels of symlinks at {}", path.display())
 }
 
 /// Pure: return `contents` with `key` set from the user-supplied `value`.
@@ -382,28 +362,6 @@ pub fn parse_bool(v: &str) -> Result<bool> {
 
 fn unknown_key(key: &str) -> String {
     format!("unknown key {key:?}: expected one of {}", KEYS.join(", "))
-}
-
-/// Write via a temp file in the same directory + rename, preserving the
-/// existing file's permissions.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".config.toml.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
 }
 
 #[cfg(test)]

@@ -215,7 +215,6 @@ If you give untrusted software access to your session bus (for example a Flatpak
 - **Linux** with GNOME desktop, on Wayland or X11. The extension supports GNOME Shell 45 to 51
 - **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt). With rustup, the first build downloads the version in `rust-toolchain.toml`, the one that CI and releases use
 - **notify-send** (usually pre-installed on GNOME)
-- **python3** (usually pre-installed), for the install and uninstall scripts: they edit Claude Code's settings with it
 - A sound player, if you turn on sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
 
@@ -412,6 +411,8 @@ cp target/release/claude-focus ~/.local/bin/
 
 With only that entry you get alerts, but no [list of waiting sessions](#which-sessions-are-waiting), and prompts alert [a few seconds later](#how-soon-it-alerts). `./scripts/install.sh --hooks` adds all the hooks and nothing else.
 
+Whenever the scripts change `settings.json`, they keep the previous version next to it, in `settings.json.claude-focus.bak`. A hook for a claude-focus that is installed elsewhere is changed to the new one, so that you don't get two alerts.
+
 ### One project
 
 The settings are the same for every project. Claude Code [adds a project's hooks to your global ones](https://code.claude.com/docs/en/hooks), so a claude-focus hook in the project's `.claude/settings.json` can't replace or narrow the global hook.
@@ -546,7 +547,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, update-check cache, debug log, list of waiting sessions, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This takes its hooks out of Claude Code settings first, and stops if it can't. Then it removes the binary, GNOME extension, update-check cache, debug log and list of waiting sessions. Other tools' hooks are left alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 
@@ -621,6 +622,8 @@ claude-focus/
 │   ├── quiet_hours.rs          # the quiet-hours window: parsing it, and whether a time is in it
 │   ├── notification.rs         # Claude Code's notification types, and the banner for each
 │   ├── claude_settings.rs      # Claude Code's settings.json: which of our hooks are in it
+│   ├── hooks_cmd.rs            # `hooks install/uninstall`: adds and removes them, for the scripts
+│   ├── files.rs                # Safe changes to a settings file: atomic, through symlinks
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
 │   ├── sessions.rs             # Which sessions are waiting: `list`, `focus`, their state files
