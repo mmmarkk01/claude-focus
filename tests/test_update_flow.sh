@@ -134,6 +134,7 @@ echo "== install.sh: --ext smart notice =="
 make_sandbox
 run_install --ext                                   # first install: files are new
 assert_contains "first --ext says relogin"   "$OUT" "Log out/in to load"
+assert_eq "first --ext installs every file"  "$(cd "$EXT_DIR" && ls -A)" "$(ls -A "$REPO/extension")"
 run_install --ext                                   # second install: identical
 assert_contains "unchanged --ext says nothing to reload" "$OUT" "nothing to reload"
 echo "// changed" >> "$PROJECT_DIR/extension/extension.js"
@@ -146,6 +147,10 @@ assert_not_contains "prefs-only --ext skips relogin"    "$OUT" "Log out/in"
 echo "// cli" >> "$PROJECT_DIR/extension/cli.js"
 run_install --ext                                   # cli.js is loaded by the Shell too
 assert_contains "cli.js change says relogin"        "$OUT" "Log out/in to load"
+echo "// new" > "$PROJECT_DIR/extension/new.js"
+run_install --ext                                   # nobody told install.sh about it
+assert_present  "a new file is installed"           "$EXT_DIR/new.js"
+assert_contains "a new file says relogin"           "$OUT" "Log out/in to load"
 # Every extension change raises the version, so metadata.json changes along.
 META="$PROJECT_DIR/extension/metadata.json"
 set_version() { sed -i -E "s/\"version\": [0-9]+/\"version\": $1/" "$META"; }

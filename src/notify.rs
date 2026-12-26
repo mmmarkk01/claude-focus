@@ -1,9 +1,12 @@
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result};
+
 use crate::config::Config;
 use crate::debug_log::{self, debug};
 use crate::notification::{NotificationType, Urgency};
+use crate::output::outln;
 use crate::quiet_hours::parse_time;
 use crate::subprocess::{kill, output_by, output_within, start_detached};
 use crate::text::project_name;
@@ -161,8 +164,7 @@ pub fn send_notification(
     sent && config.urgency_for(notification_type) != Urgency::Low
 }
 
-/// Sound players to try, in order, as (program, leading args). Keep in sync
-/// with scripts/install.sh (preflight) and extension/prefs.js (sound preview). The sound file is
+/// Sound players to try, in order, as (program, leading args). The sound file is
 /// appended as the final argument. PipeWire first (the common modern default),
 /// then PulseAudio, then libcanberra, then ffmpeg as a last resort.
 pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [
@@ -172,14 +174,24 @@ pub(crate) const SOUND_PLAYERS: [(&str, &[&str]); 4] = [
     ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "quiet"]),
 ];
 
-/// Fire-and-forget the first player in `SOUND_PLAYERS` that spawns.
-fn play_sound(sound_file: &str) {
+/// `play-sound`, the preview in the settings window. That can tell from the
+/// answer that we know the command: older versions print nothing on stdout.
+pub fn preview_sound(sound_file: &str) -> Result<()> {
+    let player = play_sound(sound_file)
+        .context("no sound player found (install pipewire-bin or pulseaudio-utils)")?;
+    outln!("playing with {player}");
+    Ok(())
+}
+
+/// Fire-and-forget the first player in `SOUND_PLAYERS` that spawns; return which.
+fn play_sound(sound_file: &str) -> Option<&'static str> {
     let player = play_with_first_available(sound_file, |prog, args| {
         start_detached(Command::new(prog).args(args))
     });
     if player.is_none() {
         debug!("no sound: none of the players could be started");
     }
+    player
 }
 
 /// Try each player in order until `spawn` succeeds; return the one that did.
@@ -367,5 +379,17 @@ mod tests {
         });
         assert_eq!(used, None);
         assert_eq!(n, SOUND_PLAYERS.len());
+    }
+
+    #[test]
+    fn the_installer_looks_for_the_same_players() {
+        // It does so before there is a binary to ask.
+        const INSTALL: &str = include_str!("../scripts/install.sh");
+        let names = SOUND_PLAYERS.map(|(name, _)| name);
+        let search = format!("for player in {}; do", names.join(" "));
+        assert!(INSTALL.contains(&search), "no {search:?}");
+        let (last, others) = names.split_last().unwrap();
+        let message = format!("no sound player found ({} or {last})", others.join(", "));
+        assert!(INSTALL.contains(&message), "no {message:?}");
     }
 }

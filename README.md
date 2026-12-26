@@ -740,6 +740,7 @@ claude-focus/
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── burst.rs                # what alerts do that come right after another one
+│   ├── play_sound.rs           # the preview of a sound in the settings window
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── debug_log.rs            # what the debug log says about an alert
 │   ├── doctor.rs               # what `doctor` reports for a given setup

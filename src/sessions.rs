@@ -866,6 +866,13 @@ mod tests {
     const NEEDS_LS: Option<(Reason, Option<&str>)> = Some((Reason::Permission, Some("ls")));
 
     #[test]
+    fn the_extension_is_made_for_this_api() {
+        let cli = include_str!("../extension/cli.js");
+        let check = format!("data.api === {API_VERSION} ");
+        assert!(cli.contains(&check), "no {check:?}");
+    }
+
+    #[test]
     fn a_request_is_listed_from_its_notification_until_the_tool_ran() {
         let mut events = vec![prompt("go"), bash("PermissionRequest", "ls")];
         assert_eq!(shown(&replay(&events)), None); // may be answered right away

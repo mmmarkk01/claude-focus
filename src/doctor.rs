@@ -238,7 +238,10 @@ fn check_programs(config: &Config) -> Vec<Check> {
     match player {
         Some(p) => checks.push(Check::pass(format!("sound player on PATH ({p})"))),
         None if config.play_sound => checks.push(Check::fail(
-            "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)",
+            format!(
+                "sound player on PATH ({})",
+                SOUND_PLAYERS.map(|(prog, _)| prog).join("/")
+            ),
             "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
         )),
         None => {} // sound is off, so none is needed
@@ -524,6 +527,34 @@ mod tests {
                 how_to_load(Some("49.1"), unknown),
                 format!("{RELOGIN} (GNOME Shell 49.1 is running)")
             );
+        }
+    }
+
+    #[test]
+    fn the_extension_has_the_same_id_everywhere() {
+        let metadata = include_str!("../extension/metadata.json");
+        let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
+        assert_eq!(metadata["uuid"], EXTENSION);
+        // GNOME Shell only loads it from a folder with that name.
+        const FOLDER: &str = "gnome-shell/extensions/";
+        for (script, commands) in [
+            (
+                include_str!("../scripts/install.sh"),
+                [FOLDER, "gnome-extensions enable "],
+            ),
+            (
+                include_str!("../scripts/uninstall.sh"),
+                [FOLDER, "gnome-extensions disable "],
+            ),
+        ] {
+            for command in commands {
+                let mut uses = script.split(command).skip(1).peekable();
+                assert!(uses.peek().is_some(), "no {command:?}");
+                for id in uses {
+                    let line = id.lines().next().unwrap();
+                    assert!(id.starts_with(EXTENSION), "{command}{line}");
+                }
+            }
         }
     }
 

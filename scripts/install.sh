@@ -41,12 +41,12 @@ do_bin() {
     mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
 
-# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland, except
-# a new version in metadata.json that only comes with a settings window change,
-# and a new version-name.
-SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js highlight.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
-# Loaded by the separate preferences process: reopening the window is enough.
-PREFS_FILES=(prefs.js)
+# The one file in extension/ that only the settings window loads. That has a
+# process of its own, so reopening it is enough after a change. The others need a
+# log-out/in on Wayland, because GNOME Shell itself loads them. Except for a new
+# version in metadata.json that only comes with a settings window change, and a
+# new version-name.
+PREFS_FILE=prefs.js
 
 # Whether two metadata.json files ($2 and $3) are the same apart from the fields
 # that the regex $1 matches. A layout this doesn't recognise, or a file it can't
@@ -77,30 +77,24 @@ can_focus() {
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local shell_changed=0 prefs_changed=0 version_changed=0 f
-    for f in "${SHELL_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ]; then
-            shell_changed=1
-        elif ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            if [ "$f" != metadata.json ]; then
-                shell_changed=1
-            # Every release has a new version-name, also without a change here.
-            elif same_but version-name "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-                :
-            elif same_but 'version|version-name' "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-                version_changed=1
-            else
-                shell_changed=1
-            fi
-        fi
-    done
-    for f in "${PREFS_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+    local shell_changed=0 prefs_changed=0 version_changed=0 new old
+    for new in "$PROJECT_DIR"/extension/*; do
+        old="$EXT_DIR/${new##*/}"
+        if [ -f "$old" ] && cmp -s "$new" "$old"; then
+            continue
+        elif [ "${new##*/}" = "$PREFS_FILE" ]; then
             prefs_changed=1
+        elif [ ! -f "$old" ] || [ "${new##*/}" != metadata.json ]; then
+            shell_changed=1
+        # Every release has a new version-name, also without a change here.
+        elif same_but version-name "$new" "$old"; then
+            :
+        elif same_but 'version|version-name' "$new" "$old"; then
+            version_changed=1
+        else
+            shell_changed=1
         fi
-    done
-    for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
-        cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
+        cp "$new" "$old"
     done
     # Every extension change raises the version, so next to a settings window
     # change a new version number alone is no reason to log out.
