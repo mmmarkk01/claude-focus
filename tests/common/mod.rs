@@ -109,7 +109,7 @@ impl OldExtension {
     }
 }
 
-const EXTENSION_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
+pub const EXTENSION_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 
 /// The socket of the bus for `dir`: an abstract one named after the folder, as
 /// the path of a socket file can't be longer than 107 bytes.

@@ -601,6 +601,7 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── debug_log.rs            # what the debug log says about an alert
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── extension_contract.rs   # the extension offers the D-Bus methods that the binary calls
 │   ├── focus_cli.rs            # what `focus` says when it can't raise the window
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)

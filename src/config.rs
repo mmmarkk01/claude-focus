@@ -222,6 +222,13 @@ mod tests {
         // Claude Code sent no type.
         assert!(!cfg.alerts_for(&"".into()));
         assert!(parse("notify_types = [\"\"]\n").alerts_for(&"".into()));
+        // The names are matched as they are.
+        let cfg = parse("notify_types = [\"Idle_Prompt\"]\n");
+        assert!(!cfg.alerts_for(&NotificationType::IdlePrompt));
+        let none = parse("notify_types = []\n");
+        for t in NotificationType::CONFIGURABLE {
+            assert!(!none.alerts_for(&t), "{t}");
+        }
     }
 
     #[test]
