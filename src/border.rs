@@ -15,6 +15,10 @@ use crate::{subprocess, sway, x11};
 /// The widest that `border_width` can be.
 pub const MAX_WIDTH: u8 = 50;
 
+/// The longest that a border flashes, also if `notification_timeout_ms` is more:
+/// a banner may stay for minutes, but not something that blinks around a window.
+pub const MAX_DURATION_MS: u32 = 60_000;
+
 /// `0xRRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color(pub u32);

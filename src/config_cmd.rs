@@ -8,8 +8,11 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
-use crate::border::{Color, Flash, MAX_WIDTH};
-use crate::config::{config_path, describe_toml_error, read_text, Config, Mode, TYPE_KEYS};
+use crate::border::{Color, MAX_WIDTH};
+use crate::config::{
+    config_path, describe_toml_error, read_text, Config, Mode, KEYS, MAX_ALERT_DELAY_MS,
+    MAX_ALERT_INTERVAL_MS, MAX_TIMEOUT_MS, TYPE_KEYS,
+};
 use crate::debug_log;
 use crate::files::{resolve_symlinks, write_atomic};
 use crate::notification::{Banner, NotificationType, Urgency};
@@ -31,29 +34,6 @@ pub const API_VERSION: u32 = 1;
 /// Seed for a config file that doesn't exist yet, so the first `set` writes the
 /// commented template rather than a bare one-line file.
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
-
-/// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 15] = [
-    "enabled",
-    "mode",
-    "notify_types",
-    "notification_timeout_ms",
-    "border_width",
-    "border_color",
-    "alert_delay_ms",
-    "alert_interval_ms",
-    "play_sound",
-    "sound_file",
-    "quiet_hours",
-    "waiting_list",
-    "waiting_details",
-    "check_for_updates",
-    "debug_log",
-];
-
-const MAX_TIMEOUT_MS: u32 = 600_000;
-const MAX_ALERT_DELAY_MS: u32 = 60_000;
-const MAX_ALERT_INTERVAL_MS: u32 = 600_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigCmd {
@@ -155,7 +135,7 @@ struct Report {
     /// Why `config` may be showing defaults. Writes will fail until it's fixed
     /// by hand.
     error: Option<String>,
-    /// Values the hook ignores but that a `set` can fix.
+    /// What the file has that alerts don't use, and what they do instead.
     warnings: Vec<String>,
     /// Where the debug log is, if it's on. `None` without a home folder.
     debug_log_path: Option<String>,
@@ -181,26 +161,10 @@ impl Report {
             c.as_deref()
                 .map_or_else(|| Ok(Config::default()), Config::parse)
         });
-        let (mut config, error) = match parsed {
+        let (config, error) = match parsed {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
-        let mut warnings: Vec<String> = config
-            .notify_types_errors()
-            .iter()
-            .map(|e| format!("notify_types has an {e}"))
-            .collect();
-        warnings.extend(config.notify_errors().iter().map(ToString::to_string));
-        // The hook treats a malformed window as "never quiet"; report what it
-        // actually does rather than echoing the bad string back.
-        if let Some(e) = config.quiet_hours_error() {
-            warnings.push(format!("quiet_hours {e}, so it is ignored"));
-            config.quiet_hours = None;
-        }
-        warnings.extend(config.border_errors().iter().map(ToString::to_string));
-        let Flash { width, color, .. } = config.flash();
-        config.border_width = width.into();
-        config.border_color = color.to_string();
         let mut watch_paths = vec![path.display().to_string()];
         if target != path {
             watch_paths.push(target.display().to_string());
@@ -212,7 +176,7 @@ impl Report {
             watch_paths,
             exists,
             error,
-            warnings,
+            warnings: config.problems.clone(),
             debug_log_path: debug_log::path().map(|p| p.display().to_string()),
             config,
             type_defaults: NotificationType::CONFIGURABLE
@@ -545,6 +509,7 @@ fn unknown_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::border::MAX_DURATION_MS;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
@@ -794,7 +759,7 @@ mod tests {
         text = apply_unset(&text, "debug_log").unwrap();
         let config = cfg(&apply_set(&text, "debug_log", "true").unwrap());
         assert!(config.debug_log);
-        assert!(config.notify_errors().is_empty());
+        assert_eq!(config.problems, [""; 0]);
     }
 
     #[test]
@@ -932,6 +897,16 @@ mod tests {
         assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
         assert!(bad_quiet["error"].is_null());
 
+        // Neither is a setting that we don't know, or a number that is too high.
+        let other = get_json(
+            p,
+            p,
+            ok("play_sounds = true\nnotification_timeout_ms = 4000000000\n"),
+        );
+        assert_eq!(other["config"]["notification_timeout_ms"], 600_000);
+        assert_eq!(other["warnings"].as_array().unwrap().len(), 2);
+        assert!(other["error"].is_null());
+
         // The same goes for a border that can't be.
         let bad_border = get_json(p, p, ok("border_width = 99\nborder_color = \"red\"\n"));
         assert_eq!(bad_border["config"]["border_width"], 50);
@@ -1000,6 +975,24 @@ mod tests {
     }
 
     #[test]
+    fn the_settings_window_has_the_same_limits() {
+        for row in [
+            format!("'border_width', 1, [0, {MAX_WIDTH}, 1]"),
+            // This one is only about the border there.
+            format!(
+                "'notification_timeout_ms', [1, {}, 1]",
+                MAX_DURATION_MS / 1000
+            ),
+            format!(
+                "'alert_interval_ms', [0, {}, 1]",
+                MAX_ALERT_INTERVAL_MS / 1000
+            ),
+        ] {
+            assert!(PREFS_JS.contains(&row), "no {row}");
+        }
+    }
+
+    #[test]
     fn the_settings_window_has_the_same_choices() {
         let types = NotificationType::CONFIGURABLE.each_ref();
         let types = types.map(NotificationType::name);
@@ -1039,7 +1032,7 @@ mod tests {
         let (above, example) = TEMPLATE.split_once("\n# [notify.").unwrap();
         let example = format!("[notify.{}", example.replace("\n# ", "\n"));
         let config = cfg(&format!("{above}\n{example}"));
-        assert!(config.notify_errors().is_empty());
+        assert_eq!(config.problems, [""; 0]);
         let own = serde_json::to_value(&config.notify).unwrap();
         let own = own["permission_prompt"].as_object().unwrap().keys();
         assert_eq!(own.collect::<Vec<_>>(), TYPE_KEYS);

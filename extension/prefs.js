@@ -302,7 +302,7 @@ class PrefsUi {
             'Seconds. Until then, other alerts of the same kind only show a banner.');
         alerts.add(this._intervalRow);
         // The banner gets this timeout too, but GNOME ignores it.
-        this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 600, 1], 'Flash the border for',
+        this._timeoutRow = this._secondsRow('notification_timeout_ms', [1, 60, 1], 'Flash the border for',
             'Seconds. How long the banner stays is up to GNOME.');
         alerts.add(this._timeoutRow);
         this._widthRow = this._numberRow('border_width', 1, [0, 50, 1], 'Border width',
@@ -565,8 +565,8 @@ class PrefsUi {
             this._problemRow.subtitle = GLib.markup_escape_text(
                 `${state.error}\nDefaults are in use. Fix the file by hand, then reopen this window.`, -1);
         } else if (warnings.length) {
-            // Not fatal: the setting is ignored, and changing it here fixes it.
-            this._problemRow.title = 'A setting in the config file is ignored';
+            // Not fatal: the other settings work.
+            this._problemRow.title = 'A setting in the config file can’t be used';
             this._problemRow.subtitle = GLib.markup_escape_text(warnings.join('\n'), -1);
         }
 
