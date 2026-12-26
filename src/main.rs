@@ -34,7 +34,8 @@ use debug_log::debug;
 use notification::NotificationType;
 use output::{errln, outln};
 use serde::Deserialize;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
+use std::panic::{self, UnwindSafe};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -55,7 +56,15 @@ pub struct HookInput {
     last_assistant_message: Option<String>,
 }
 
+/// How long Claude Code can have to wait for the hook. What we ask others has
+/// limits of its own, and an alert is out by then even if none of them answers.
+/// This is for what can't have one, like a file on a server that is gone.
+const HOOK_LIMIT: Duration = Duration::from_secs(4);
+// Or Claude Code would stop the hook before we do.
+const _: () = assert!(HOOK_LIMIT.as_secs() < hooks_cmd::TRACKING_TIMEOUT_SECS);
+
 fn main() -> ExitCode {
+    log_panics();
     let result = args().and_then(|args| parse_args(&args)).and_then(run);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -64,6 +73,19 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Have the debug log tell about panics too. Nobody sees what the hook and the
+/// processes it leaves behind print.
+fn log_panics() {
+    let print = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        print(info);
+        // Not the message, which can quote what Claude says.
+        if let Some(place) = info.location() {
+            time_limit::try_to_log(format!("panicked at {place}"));
+        }
+    }));
 }
 
 /// The command line arguments after the program's name.
@@ -90,10 +112,11 @@ fn run(command: Command) -> Result<()> {
         debug!("claude-focus {}: {command:?}", env!("CARGO_PKG_VERSION"));
     }
     match command {
+        // Someone wants to know what this is: Claude Code gives it a pipe.
+        Command::Hook if std::io::stdin().is_terminal() => print_help(),
         Command::Hook => {
-            if let Err(e) = run_hook() {
-                errln!("claude-focus: {e:#}");
-            }
+            time_limit::exit_after(HOOK_LIMIT);
+            never_fail(run_hook);
         }
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
         Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
@@ -111,6 +134,15 @@ fn run(command: Command) -> Result<()> {
         Command::Help => print_help(),
     }
     Ok(())
+}
+
+/// Run `hook`, and only tell about an error or a panic. That isn't up to a panic
+/// hook, which would also end the program for a panic in one of our threads: the
+/// alert must still come then.
+fn never_fail(hook: impl FnOnce() -> Result<()> + UnwindSafe) {
+    if let Ok(Err(e)) = panic::catch_unwind(hook) {
+        errln!("claude-focus: {e:#}");
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -607,6 +639,13 @@ mod tests {
         for args in [["config", "bogus"], ["update", "bogus"], ["focus", "-x"]] {
             assert!(parse(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn the_hook_survives_errors_and_panics() {
+        never_fail(|| Ok(()));
+        never_fail(|| Err(anyhow!("on purpose")));
+        never_fail(|| panic!("on purpose"));
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! The commands and the hook when something about their surroundings is off:
-//! nobody reads the output, an argument isn't text, there is no HOME, or the
-//! config can't be read. Hermetic: PATH holds nothing, or only stubs.
+//! nobody reads the output, an argument isn't text, there is no HOME, the config
+//! can't be read, or something hangs. Hermetic: PATH holds nothing, or only stubs.
 
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 const PROMPT: &str = r#"{"session_id":"50613d2b-7490","cwd":"/tmp","hook_event_name":"Notification","notification_type":"permission_prompt","message":"needs you"}"#;
 const SESSION_START: &str =
@@ -59,13 +61,34 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Run `cmd` as a hook that gets `payload`.
-fn hook(cmd: &mut Command, payload: &str) -> Output {
+/// Start `cmd` as a hook that gets `payload`. Its input ends with the second.
+fn start_hook(cmd: &mut Command, payload: &str) -> (Child, ChildStdin) {
     let mut child = cmd.stdin(Stdio::piped()).spawn().expect("spawn the hook");
     let mut stdin = child.stdin.take().expect("child stdin");
     stdin.write_all(payload.as_bytes()).expect("write payload");
+    (child, stdin)
+}
+
+/// Run `cmd` as a hook that gets `payload`.
+fn hook(cmd: &mut Command, payload: &str) -> Output {
+    let (child, stdin) = start_hook(cmd, payload);
     drop(stdin);
     child.wait_with_output().expect("wait for the hook")
+}
+
+/// The exit code of a hook that something keeps from being done. It may take 4
+/// seconds; there is some to spare for a busy computer.
+fn exit_code_in_time(mut hook: Child) -> Option<i32> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(12) {
+        if let Some(status) = hook.try_wait().expect("wait for the hook") {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    hook.kill().expect("stop the hook");
+    hook.wait().expect("wait for the hook");
+    panic!("the hook holds up Claude Code");
 }
 
 #[test]
@@ -173,6 +196,85 @@ fn the_hook_exits_zero_when_nobody_reads_its_output() {
         let mut cmd = dir.claude_focus();
         let out = hook(cmd.stdout(closed_pipe()).stderr(closed_pipe()), payload);
         assert_eq!(out.status.code(), Some(0), "{payload}");
+    }
+}
+
+#[test]
+fn the_hook_exits_zero_when_its_input_never_ends() {
+    let dir = TestDir::new("endless-stdin");
+    let mut cmd = dir.claude_focus();
+    cmd.env("CLAUDE_FOCUS_DEBUG", "1");
+    let (child, stdin) = start_hook(&mut cmd, PROMPT);
+    assert_eq!(exit_code_in_time(child), Some(0));
+    drop(stdin); // only now
+    let log = std::fs::read_to_string(dir.0.join(".local/state/claude-focus/debug.log"));
+    let log = log.expect("read the log");
+    assert!(log.ends_with("giving up: not done within 4s\n"), "{log}");
+}
+
+#[test]
+fn the_hook_exits_zero_when_reading_a_file_hangs() {
+    let dir = TestDir::new("hanging-file");
+    dir.write_config(b"");
+    // Nobody writes in this pipe, so opening it takes forever. The debug log is
+    // the first to do that: it wants to know whether it's on.
+    let config = dir.0.join(".config/claude-focus/config.toml");
+    std::fs::remove_file(&config).expect("remove config.toml");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &config,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .expect("make a pipe at config.toml");
+    let (child, stdin) = start_hook(&mut dir.claude_focus(), PROMPT);
+    drop(stdin);
+    assert_eq!(exit_code_in_time(child), Some(0));
+}
+
+#[test]
+fn an_alert_comes_even_if_every_program_that_is_asked_hangs() {
+    let dir = TestDir::new("hanging-programs");
+    let bin = dir.0.join("bin");
+    std::fs::create_dir_all(&bin).expect("create bin");
+    let stub = |name: &str, script: &str| {
+        let file = bin.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).expect("write stub");
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).expect("chmod stub");
+    };
+    for name in ["gsettings", "date", "tmux"] {
+        stub(name, "exec /bin/sleep 60");
+    }
+    stub("notify-send", ": > \"$HOME/alerted\"");
+    dir.write_config(b"mode = \"notify-only\"\nquiet_hours = \"00:00-23:59\"\n");
+    let (child, stdin) = start_hook(dir.claude_focus().env("PATH", &bin), PROMPT);
+    drop(stdin);
+    assert_eq!(exit_code_in_time(child), Some(0));
+    // The hook doesn't wait for notify-send.
+    let start = Instant::now();
+    while !dir.0.join("alerted").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5), "no alert");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn the_hook_in_a_terminal_shows_the_help() {
+    let dir = TestDir::new("terminal");
+    // This end of a new terminal counts as one too, and has nothing to read.
+    let terminal = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/ptmx")
+        .expect("open a terminal");
+    for args in [&[][..], &["hook"]] {
+        let stdin = terminal.try_clone().expect("clone the terminal");
+        let mut cmd = dir.claude_focus();
+        let out = cmd.args(args).stdin(stdin).output().expect("run it");
+        assert_eq!(out.status.code(), Some(0));
+        assert!(stderr(&out).contains("\nUsage:\n"), "{}", stderr(&out));
+        assert!(out.stdout.is_empty());
     }
 }
 

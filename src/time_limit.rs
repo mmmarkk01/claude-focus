@@ -66,6 +66,21 @@ pub(crate) fn ask<T: Send + 'static, E: Display + Send + 'static>(
     None
 }
 
+/// Exit with 0 after `limit`, whatever the rest is still doing by then.
+pub(crate) fn exit_after(limit: Duration) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        std::thread::sleep(limit);
+        try_to_log(format!("giving up: not done within {limit:?}"));
+        std::process::exit(0);
+    });
+}
+
+/// `debug!` for when something went wrong that may have to do with the log: don't
+/// wait for it long.
+pub(crate) fn try_to_log(line: String) {
+    within(Duration::from_millis(200), move || debug!("{line}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
