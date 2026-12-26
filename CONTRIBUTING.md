@@ -23,7 +23,8 @@ The `cargo audit` check looks for known vulnerabilities in `Cargo.lock`, each we
 ## Before you push
 
 - Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `make check`.
-- If you changed anything in `scripts/`, run `shellcheck scripts/*.sh`.
+- If you changed anything in `scripts/` or `packaging/`, run `shellcheck scripts/*.sh packaging/*.sh tests/test_packages.sh`.
+- CI builds the `.deb` and `.rpm` and installs them in clean containers. To try that yourself, see the last step in `.github/workflows/ci.yml`. It needs docker.
 - `cargo test` tries X11 on a virtual screen, and skips that without `Xvfb` (`sudo apt install xvfb`).
 - If you changed `src/kwin.js`, run `npm ci` once, then `npm run lint` and `npm test`.
 - No test runs `src/kwin_border.qml`. If you changed it, try it on KDE Plasma, on 5 and 6 if you can: `claude-focus test` while another window has the focus.

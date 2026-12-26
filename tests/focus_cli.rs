@@ -613,7 +613,7 @@ fn gnome_on_x11_does_without_the_extension() {
     };
     const RELOGIN: &str =
         "log out/in or restart GNOME Shell to load the extension (GNOME Shell 49.1 is running)";
-    const ENABLE: &str = "gnome-extensions enable focus-by-pid@claude.local";
+    const ENABLE: &str = "claude-focus setup";
     assert_eq!(
         rows(&env),
         format!(

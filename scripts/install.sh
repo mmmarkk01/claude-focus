@@ -129,50 +129,9 @@ do_config() {
     fi
 }
 
-# Claude Code before this version ignores its whole settings file, every hook and
-# setting in it, when it sees a hook name it doesn't know. Found by running
-# releases from 2.0.30 up with our hooks: 2.1.100 breaks, 2.1.101 doesn't.
-TRACKING_MIN_CLAUDE=2.1.101
-
-# Print Claude Code's version, or nothing. An update started from the settings
-# window has the desktop's PATH, which can lack what the user's shell adds (nvm,
-# say), so try the native installer's location and then ask that shell.
-claude_version() {
-    local out bin
-    for bin in claude "$HOME/.local/bin/claude"; do
-        if command -v "$bin" &>/dev/null; then
-            out="$(timeout 10 "$bin" --version 2>/dev/null </dev/null || true)"
-            break
-        fi
-    done
-    if [ -z "${out:-}" ]; then
-        # setsid: an interactive shell would otherwise take over the terminal.
-        out="$(timeout 10 setsid -w "${SHELL:-bash}" -ic 'claude --version' 2>/dev/null </dev/null || true)"
-    fi
-    # The shell's startup files may print things of their own.
-    printf '%s\n' "$out" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\).*/\1/p' | head -1
-}
-
-# Whether the hooks for the list of waiting sessions are safe to add. When we
-# can't tell, no: a missing list is better than broken settings.
-tracking_supported() {
-    local version
-    version="$(claude_version)"
-    if [ -z "$version" ]; then
-        echo "    [warn] can't tell your Claude Code version ('claude --version'), so not setting up"
-        echo "           the list of waiting sessions. Alerts work. Later: install.sh --hooks"
-        return 1
-    fi
-    if [ "$(printf '%s\n' "$TRACKING_MIN_CLAUDE" "$version" | sort -V | head -1)" != "$TRACKING_MIN_CLAUDE" ]; then
-        echo "    [warn] the list of waiting sessions needs Claude Code $TRACKING_MIN_CLAUDE or newer (you have"
-        echo "           $version). Alerts work. After updating Claude Code: install.sh --hooks"
-        return 1
-    fi
-}
-
 do_hook() {
     echo "==> Merging hooks into Claude Code settings..."
-    local bin="$BIN_DIR/claude-focus" tracking=()
+    local bin="$BIN_DIR/claude-focus"
     # Without this, Claude Code would run something that isn't there. A version
     # that doesn't know the command shows its help and exits 0.
     if [[ "$("$bin" hooks 2>&1)" != *"hooks install"* ]]; then
@@ -180,18 +139,12 @@ do_hook() {
         echo "    Install it too: install.sh --bin --hooks" >&2
         exit 1
     fi
-    if tracking_supported; then tracking=(--tracking); fi
-    "$bin" hooks install "${tracking[@]}" "$SETTINGS_FILE" "$bin"
+    "$bin" hooks install "$SETTINGS_FILE" "$bin"
 }
 
 do_enable() {
     echo "==> Enabling GNOME Shell extension..."
-    if command -v gnome-extensions &>/dev/null; then
-        gnome-extensions enable focus-by-pid@claude.local 2>/dev/null || true
-        echo "    Extension enabled (may require log out/in to take effect)"
-    else
-        echo "    gnome-extensions not found, skip enabling"
-    fi
+    "$BIN_DIR/claude-focus" enable-extension
 }
 
 preflight() {

@@ -40,3 +40,10 @@ export function doctorRows({checks, error}) {
         return {level, label, note: text.split('\n')[0]};
     });
 }
+
+// Where a claude-focus that can't update itself comes from, and how to update it,
+// from the answer to `update --check --json`. Binaries that leave it out are from
+// before there were packages.
+export function howToUpdate({how_to_update: how}) {
+    return how ?? 'built from source: update with git pull && make update';
+}

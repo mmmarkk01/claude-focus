@@ -7,6 +7,16 @@ use std::process::Command;
 const WORKFLOW: &str = include_str!("../.github/workflows/release.yml");
 const STEP: &str = "- name: Attach the files and publish";
 const REPO: &str = "owner/repo";
+/// What the build jobs made, and the checksums. As `dist/*` lists them.
+const FILES: [&str; 7] = [
+    "SHA256SUMS",
+    "claude-focus-aarch64-linux.tar.gz",
+    "claude-focus-aarch64.deb",
+    "claude-focus-aarch64.rpm",
+    "claude-focus-x86_64-linux.tar.gz",
+    "claude-focus-x86_64.deb",
+    "claude-focus-x86_64.rpm",
+];
 
 /// Stands in for `gh`: logs the calls that change a release and answers only
 /// the two lookups the step should make. A shell function rather than a script
@@ -67,11 +77,7 @@ fn publish(name: &str, tag: &str, env: &[(&str, &str)]) -> Run {
     let root = std::env::temp_dir().join(format!("cf-publish-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("dist")).unwrap();
-    for f in [
-        "SHA256SUMS",
-        "claude-focus-aarch64-linux.tar.gz",
-        "claude-focus-x86_64-linux.tar.gz",
-    ] {
+    for f in FILES {
         std::fs::write(root.join("dist").join(f), "x").unwrap();
     }
 
@@ -102,10 +108,8 @@ fn publish(name: &str, tag: &str, env: &[(&str, &str)]) -> Run {
 }
 
 fn upload(tag: &str) -> String {
-    format!(
-        "release upload {tag} dist/SHA256SUMS dist/claude-focus-aarch64-linux.tar.gz \
-         dist/claude-focus-x86_64-linux.tar.gz --clobber"
-    )
+    let files = FILES.map(|f| format!("dist/{f}")).join(" ");
+    format!("release upload {tag} {files} --clobber")
 }
 
 fn edit(tag: &str, latest: bool) -> String {

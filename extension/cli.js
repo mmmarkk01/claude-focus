@@ -73,7 +73,7 @@ export const unsetValue = key => serialWrite(['config', 'unset', key]);
 export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
-// {current, latest, update_available, channel, release_url, error} or
+// {current, latest, update_available, channel, how_to_update, release_url, error} or
 // {error} when the binary predates `update` or the check failed. `refresh`
 // skips the binary's 6-hour cache (it otherwise asks GitHub at most that often).
 export async function checkUpdate(refresh = false, cancellable = null) {
@@ -86,6 +86,12 @@ export async function checkUpdate(refresh = false, cancellable = null) {
 // {checks: [{level, label, note or fix}]} or {error}: see `doctorRows`.
 export async function doctor() {
     return parseJson(await run(['doctor', '--json']), 'The health check needs a newer claude-focus');
+}
+
+// {version, install: the command to install it with} or {error}. Only for a
+// claude-focus from a .deb or .rpm, which can't install its own update.
+export async function downloadUpdate(folder) {
+    return parseJson(await run(['update', '--download', folder, '--json']), 'Downloading needs a newer claude-focus');
 }
 
 // {updated, from, to, relogin_needed} or {error}.

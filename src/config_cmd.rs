@@ -123,6 +123,18 @@ pub fn set_enabled(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Make the config from the commented template, unless there is one.
+pub fn create() -> Result<()> {
+    let path = config_path()?;
+    if read_text(&resolve_symlinks(&path)?)?.is_some() {
+        outln!("    Config already exists, skipping");
+        return Ok(());
+    }
+    update(&path, |template| Ok(template.to_string()))?;
+    outln!("    Created {}", path.display());
+    Ok(())
+}
+
 /// What `config get` tells. As JSON it is what the UI reads.
 #[derive(Debug, Serialize)]
 struct Report {

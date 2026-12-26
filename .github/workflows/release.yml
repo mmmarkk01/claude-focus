@@ -1,7 +1,7 @@
 name: Release
 
-# Builds the prebuilt tarballs for a tag, attaches them to its draft release
-# and publishes it. release-please.yml calls this after creating the tag and
+# Builds the prebuilt tarballs and packages for a tag, attaches them to its draft
+# release and publishes it. release-please.yml calls this after creating the tag and
 # the draft; run it by hand to retry a failed build. See README "Releasing".
 on:
   workflow_call:
@@ -96,9 +96,13 @@ jobs:
 
       - name: Package
         run: |
-          # Stamp files with the tagged commit's time (reproducible tarballs).
-          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
-            scripts/package-release.sh "target/${{ matrix.target }}/release/claude-focus" "${{ matrix.arch }}" dist
+          scripts/install-nfpm.sh "$RUNNER_TEMP/nfpm"
+          export PATH="$RUNNER_TEMP/nfpm:$PATH"
+          # Stamp files with the tagged commit's time (reproducible files).
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          scripts/package-release.sh "target/${{ matrix.target }}/release/claude-focus" "${{ matrix.arch }}" dist
+          scripts/package-native.sh "dist/claude-focus-${{ matrix.arch }}-linux.tar.gz" "${{ matrix.arch }}" dist
 
       - name: Install from the tarball (no cargo on PATH)
         run: |
@@ -108,10 +112,13 @@ jobs:
             "$RUNNER_TEMP/try/claude-focus/install.sh" </dev/null
           "$home/.local/bin/claude-focus" --version
 
+      - name: Install the .deb and .rpm in clean containers
+        run: tests/test_packages.sh dist
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: claude-focus-${{ matrix.arch }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
 
   publish:
@@ -138,15 +145,15 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS
+          sha256sum claude-focus-* > SHA256SUMS
           cat SHA256SUMS
 
-      # Proof, for `gh attestation verify`, that this workflow built the tarballs.
-      # SHA256SUMS can't give that: whoever can replace a tarball can replace it too.
+      # Proof, for `gh attestation verify`, that this workflow built the files.
+      # SHA256SUMS can't give that: whoever can replace a file can replace it too.
       - name: Attest build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: dist/claude-focus-*-linux.tar.gz
+          subject-path: dist/claude-focus-*
 
       - name: Attach the files and publish
         env:

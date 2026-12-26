@@ -47,6 +47,7 @@ fn run(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> Out
         .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_DIRS", home.join("usr/share")) // or it finds an installed package
         .env("XDG_RUNTIME_DIR", home) // or `list` cleans up the real session files
         .env("DBUS_SESSION_BUS_ADDRESS", common::address(home))
         .env("WAYLAND_DISPLAY", "wayland-0")
@@ -282,7 +283,7 @@ fn no_settings_json_means_the_hook_is_missing() {
     let out = doctor(&dir);
     assert_eq!(
         rows(&out, "hook"),
-        ["[FAIL] Notification hook registered | fix: run scripts/install.sh"]
+        ["[FAIL] Notification hook registered | fix: claude-focus setup"]
     );
     assert_eq!(rows(&out, "settings.json"), [""; 0]);
     assert!(!list_says_hooks_are_ok(&dir));
@@ -309,7 +310,7 @@ fn each_hook_is_checked_on_its_own() {
         rows(&doctor(&dir), "hook"),
         [
             "[PASS] Notification hook registered",
-            "[FAIL] SessionStart hook registered (title tagging) | fix: re-run scripts/install.sh",
+            "[FAIL] SessionStart hook registered (title tagging) | fix: claude-focus setup",
         ]
     );
     assert!(!list_says_hooks_are_ok(&dir));

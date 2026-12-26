@@ -5,9 +5,10 @@
 use crate::claude_settings::ClaudeSettings;
 use crate::config::{config_path, read_text, Config, Mode};
 use crate::dbus::{self, IFACE};
-use crate::dirs;
+use crate::extension;
 use crate::focus::{on_path, Backend};
 use crate::gnome_x11::GnomeOnX11;
+use crate::installed;
 use crate::kwin::KWin;
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
@@ -18,10 +19,10 @@ use crate::x11::X11;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::fmt;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
-const EXTENSION: &str = "focus-by-pid@claude.local";
+/// The fix for what a user needs next to the installed files.
+const SETUP: &str = "claude-focus setup";
 
 /// One row of the report. The settings window reads them as JSON (`doctorRows` in
 /// extension/cliOutput.js).
@@ -116,6 +117,9 @@ pub fn run(json: bool) -> Result<()> {
     }
     let (config, parses) = check_config_file();
     add(vec![parses]);
+    add(check_copies(&installed::in_the_way_of_a_package())
+        .into_iter()
+        .collect());
     add(check_settings(&config));
     if config.mode.notifies() {
         add(check_programs(&config));
@@ -171,6 +175,18 @@ fn check_config_file() -> (Config, Check) {
             (Config::default(), Check::fail(LABEL, fix))
         }
     }
+}
+
+/// Whether there are files in the home folder that are used instead of a
+/// package's.
+fn check_copies(in_the_way: &[PathBuf]) -> Option<Check> {
+    let files: Vec<_> = in_the_way.iter().map(|f| f.to_string_lossy()).collect();
+    (!files.is_empty()).then(|| {
+        Check::warn(
+            "claude-focus is installed twice",
+            format!("there is a package, but these go first: {0}. To use the package: rm -r {0}, then claude-focus setup. Or remove the package", files.join(" ")),
+        )
+    })
 }
 
 /// What the settings ask for, and whether that can work here.
@@ -353,36 +369,29 @@ fn supports(supported: &[String], shell: &str) -> bool {
 }
 
 fn check_extension_enabled() -> Check {
-    let enabled = Command::new("gnome-extensions")
-        .args(["list", "--enabled"])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(EXTENSION));
-    Check::fail_unless(
-        enabled,
-        "extension enabled",
-        &format!("gnome-extensions enable {EXTENSION}"),
-    )
+    const LABEL: &str = "extension enabled";
+    match extension::state() {
+        extension::State::On => Check::pass(LABEL),
+        extension::State::OnAfterLogin => Check::pass(format!("{LABEL} (from your next log-in)")),
+        extension::State::Off => Check::fail(LABEL, SETUP),
+    }
 }
 
-/// Our hooks in Claude Code's settings.json (exact match to install.sh).
+/// Our hooks in Claude Code's settings.json (exact match to what adds them).
 fn check_hooks(config: &Config) -> Vec<Check> {
     const NOTIFICATION: &str = "Notification hook registered";
     let settings = match ClaudeSettings::load() {
         Ok(Some(settings)) => settings,
-        Ok(None) => return vec![Check::fail(NOTIFICATION, "run scripts/install.sh")],
+        Ok(None) => return vec![Check::fail(NOTIFICATION, SETUP)],
         // Nothing is known about the hooks then, so this is all there is to say.
         Err(e) => return vec![Check::fail("settings.json parses", format!("{e:#}"))],
     };
     let mut checks = vec![
-        Check::fail_unless(
-            settings.has_hook("Notification"),
-            NOTIFICATION,
-            "re-run scripts/install.sh",
-        ),
+        Check::fail_unless(settings.has_hook("Notification"), NOTIFICATION, SETUP),
         Check::fail_unless(
             settings.has_hook("SessionStart"),
             "SessionStart hook registered (title tagging)",
-            "re-run scripts/install.sh",
+            SETUP,
         ),
     ];
     if config.waiting_list {
@@ -391,7 +400,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
             missing.is_empty(),
             "hooks for the list of waiting sessions registered",
             &format!(
-                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run claude-focus setup (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
                 missing.join(", ")
             ),
         ));
@@ -401,7 +410,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
 
 /// Whether introspection XML describes the extension's object. GNOME Shell
 /// answers for a path that doesn't exist too, with an empty `<node>`.
-fn has_extension_interface(xml: &str) -> bool {
+pub fn has_extension_interface(xml: &str) -> bool {
     xml.contains(&format!("<interface name=\"{IFACE}\""))
 }
 
@@ -442,8 +451,8 @@ fn supported_shells(metadata_json: &str) -> Option<Vec<String>> {
 /// The `metadata.json` of the extension's files, which the Shell loads at the
 /// next log-in.
 fn installed_metadata() -> Option<String> {
-    let dir = dirs::home()?.join(".local/share/gnome-shell/extensions");
-    read_text(&dir.join(EXTENSION).join("metadata.json")).ok()?
+    let dir = extension::folders().find(|dir| dir.exists())?;
+    read_text(&dir.join("metadata.json")).ok()?
 }
 
 /// The first extension version that reports itself over D-Bus.
@@ -459,7 +468,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
     let Some(i) = installed else {
         return Check::warn(
             UNAVAILABLE,
-            "couldn't read the version from the installed extension's metadata.json — reinstall the extension (make ext) if it's missing",
+            "couldn't read the version from the installed extension's metadata.json — reinstall claude-focus if it's missing",
         );
     };
     match loaded {
@@ -472,7 +481,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
         ),
         LoadedVersion::Reported(l) => Check::warn(
             format!("running extension v{l} is newer than the installed v{i}"),
-            "the installed files are older than what's running; the next log-in loads them — reinstall the extension (make ext or claude-focus update)",
+            "the installed files are older than what's running; the next log-in loads them — reinstall or update claude-focus",
         ),
         LoadedVersion::PreSelfReporting if i >= FIRST_SELF_REPORTING_VERSION => Check::warn(
             format!("running extension is older than the installed v{i}"),
@@ -480,7 +489,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
         ),
         LoadedVersion::PreSelfReporting => Check::warn(
             UNAVAILABLE,
-            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall the extension (make ext)"),
+            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall claude-focus"),
         ),
         LoadedVersion::QueryFailed => Check::warn(
             UNAVAILABLE,
@@ -575,17 +584,14 @@ mod tests {
     fn the_extension_has_the_same_id_everywhere() {
         let metadata = include_str!("../extension/metadata.json");
         let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
-        assert_eq!(metadata["uuid"], EXTENSION);
+        assert_eq!(metadata["uuid"], extension::ID);
         // GNOME Shell only loads it from a folder with that name.
         const FOLDER: &str = "gnome-shell/extensions/";
         for (script, commands) in [
-            (
-                include_str!("../scripts/install.sh"),
-                [FOLDER, "gnome-extensions enable "],
-            ),
+            (include_str!("../scripts/install.sh"), &[FOLDER][..]),
             (
                 include_str!("../scripts/uninstall.sh"),
-                [FOLDER, "gnome-extensions disable "],
+                &[FOLDER, "gnome-extensions disable "],
             ),
         ] {
             for command in commands {
@@ -593,7 +599,7 @@ mod tests {
                 assert!(uses.peek().is_some(), "no {command:?}");
                 for id in uses {
                     let line = id.lines().next().unwrap();
-                    assert!(id.starts_with(EXTENSION), "{command}{line}");
+                    assert!(id.starts_with(extension::ID), "{command}{line}");
                 }
             }
         }
