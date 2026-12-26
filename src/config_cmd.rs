@@ -668,4 +668,25 @@ mod tests {
     fn template_is_valid_and_enabled() {
         assert!(cfg(TEMPLATE).enabled);
     }
+
+    #[test]
+    fn the_template_and_the_readme_have_the_defaults() {
+        const README: &str = include_str!("../README.md");
+        let json = |config: &Config| serde_json::to_value(config).unwrap();
+        let defaults = json(&Config::default());
+        assert_eq!(json(&cfg(TEMPLATE)), defaults);
+        assert!(README.contains(&format!("```toml\n{TEMPLATE}```\n")));
+        // | `key` | values | default | description |
+        for key in KEYS {
+            let default = match &defaults[key] {
+                serde_json::Value::Null => "unset".to_string(),
+                value => format!("`{}`", value.to_string().replace(',', ", ")),
+            };
+            let row = README
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{key}` |")))
+                .unwrap_or_else(|| panic!("no row for {key}"));
+            assert_eq!(row.split(" | ").nth(2), Some(default.as_str()), "{key}");
+        }
+    }
 }

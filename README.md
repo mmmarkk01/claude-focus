@@ -7,8 +7,10 @@ Auto-focus your terminal and play a sound alert when Claude Code needs your atte
 When Claude Code needs input — a permission prompt, a question, or it's waiting idle — **claude-focus** will:
 
 1. **Send a desktop notification** with a contextual title that includes the project directory (e.g. "Claude Code — Permission Required · my-project"), so you can tell which session needs attention when several are running
-2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere
-3. **Bring the terminal to the foreground** (auto-focus, requires GNOME Shell extension — see below)
+2. **Play a sound alert** so you hear it even if your screen is off or you're looking elsewhere. This is off by default: turn it on with `claude-focus config set play_sound true`
+3. **Bring the terminal to the foreground** and flash a green border around it (auto-focus, requires GNOME Shell extension — see below)
+
+![An alert: a banner says that Claude Code needs permission in my-project, the session's terminal is in front with a green border around it, and the top bar shows that one session waits](https://raw.githubusercontent.com/mmmarkk01/claude-focus/staging/docs/images/alert.png)
 
 For a permission prompt, question or plan that happens [about a second](#how-soon-it-alerts) after it opens.
 
@@ -138,7 +140,7 @@ claude-focus update                   # install it (release installs only)
 
 ## How It Works
 
-Claude Code supports [hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) — shell commands that run in response to lifecycle events. Claude-focus registers itself as a **Notification hook** in `~/.claude/settings.json`. Whenever Claude Code emits a notification event, it pipes a JSON payload to `claude-focus` via stdin.
+Claude Code supports [hooks](https://code.claude.com/docs/en/hooks) — shell commands that run in response to lifecycle events. Claude-focus registers itself as a **Notification hook** in `~/.claude/settings.json`. Whenever Claude Code emits a notification event, it pipes a JSON payload to `claude-focus` via stdin.
 
 For permission prompts, questions and plans it uses the **PermissionRequest hook**, which comes as soon as one opens. That hook starts a small background process that waits for `alert_delay_ms`, checks that the prompt is still open, and then does the same as below. Claude doesn't wait for it.
 
@@ -171,9 +173,9 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
                           ┌──────────────┘   │   └──────────────┐
                           ▼                  ▼                  ▼
                     ┌───────────┐    ┌──────────────┐    ┌─────────────┐
-                    │  D-Bus →  │    │ notify-send  │    │  pw-play    │
-                    │  GNOME    │    │ (desktop     │    │  (sound)    │
-                    │  Shell    │    │  notification│    │             │
+                    │  D-Bus →  │    │ notify-send  │    │ sound player│
+                    │  GNOME    │    │ (desktop     │    │ (pw-play or │
+                    │  Shell    │    │  notification│    │  another)   │
                     │  Extension│    │  )           │    │             │
                     └───────────┘    └──────────────┘    └─────────────┘
                     Auto-focus        Visual alert        Audio alert
@@ -187,7 +189,7 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
 
 ### Process Tree Walking (tmux-aware)
 
-To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from its own PID, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
+To auto-focus, claude-focus needs to find the terminal window's PID. It walks `/proc/<pid>/stat` upward from Claude Code's process, checking each process name against known terminals (gnome-terminal, kitty, alacritty, wezterm, foot, konsole, etc.).
 
 If it encounters a **tmux server** in the process tree, it asks that server for its clients and continues walking from those, until it finds a terminal: from the ones that show the session, or from all of them if none does. It waits at most a second for each answer from tmux. A visited-PID set prevents infinite cycles.
 
@@ -213,7 +215,8 @@ If you give untrusted software access to your session bus (for example a Flatpak
 - **Linux** with GNOME desktop, on Wayland or X11. The extension supports GNOME Shell 45 to 51
 - **Rust toolchain** 1.89 or newer, only when installing from source (release tarballs are prebuilt). With rustup, the first build downloads the version in `rust-toolchain.toml`, the one that CI and releases use
 - **notify-send** (usually pre-installed on GNOME)
-- A sound player for sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
+- **python3** (usually pre-installed), for the install and uninstall scripts: they edit Claude Code's settings with it
+- A sound player, if you turn on sound alerts — the first one found is used: **pw-play** (PipeWire), **paplay** (PulseAudio), **canberra-gtk-play**, or **ffplay**
 - **Claude Code** with hooks support
 
 ## Installation
@@ -237,7 +240,7 @@ tar xzf claude-focus-$ARCH-linux.tar.gz
 gh attestation verify claude-focus-$ARCH-linux.tar.gz --repo mmmarkk01/claude-focus
 ```
 
-The binary is fully static, so it runs on any Linux distribution. The runtime tools below (`notify-send`, `pw-play`) still come from your system.
+The binary is fully static, so it runs on any Linux distribution. The tools under [Requirements](#requirements) still come from your system.
 
 **Updating:** run `claude-focus update`, or click **Install** in Settings ▸ Diagnostics ▸ Updates. When a newer release is out, the Quick Settings menu also shows *Update available*. The update:
 1. downloads the release for your CPU and checks it against the release's `SHA256SUMS`
@@ -272,7 +275,7 @@ Update with `git pull && make update` (see [Updating & Development](#updating--d
 
 ### Post-Install
 
-- **Desktop notifications and sound** work immediately
+- **Desktop notifications** work immediately, and so does sound once you [turn it on](#turning-it-onoff-and-configuring-it)
 - **Auto-focus** and the **Claude Focus tile** in the top-right system menu require a logout/login (or GNOME Shell restart) to load the extension
 
 ### Verify the Extension (after re-login)
@@ -407,25 +410,17 @@ cp target/release/claude-focus ~/.local/bin/
 # Add the hooks.Notification entry shown above to ~/.claude/settings.json
 ```
 
-### Per-Project Override
+With only that entry you get alerts, but no [list of waiting sessions](#which-sessions-are-waiting), and prompts alert [a few seconds later](#how-soon-it-alerts). `./scripts/install.sh --hooks` adds all the hooks and nothing else.
 
-If you want different behavior for a specific project, create a `.claude/settings.json` in that project's root:
+### One project
+
+The settings are the same for every project. Claude Code [adds a project's hooks to your global ones](https://code.claude.com/docs/en/hooks), so a claude-focus hook in the project's `.claude/settings.json` can't replace or narrow the global hook.
+
+To silence one project, turn off hooks there. This goes for all hooks, not only those of claude-focus. In the project's `.claude/settings.local.json`:
 
 ```json
 {
-  "hooks": {
-    "Notification": [
-      {
-        "matcher": "permission_prompt",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "/home/<you>/.local/bin/claude-focus"
-          }
-        ]
-      }
-    ]
-  }
+  "disableAllHooks": true
 }
 ```
 
@@ -435,6 +430,7 @@ Use the settings window or `claude-focus config set` (above), or edit `~/.config
 
 ```toml
 # Master switch. false = do nothing on notifications (hook stays installed).
+# Toggle from the GNOME Quick Settings menu or `claude-focus on` / `off`.
 enabled = true
 
 # Mode: "both", "focus-only", "notify-only"
@@ -444,24 +440,41 @@ mode = "both"
 # Available: permission_prompt, idle_prompt, auth_success, elicitation_dialog
 notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 
-# Desktop notification timeout (ms)
+# How long the border around the window flashes (ms). Also the timeout of the
+# banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
 
-# How long a permission prompt, question or plan may stay open before the alert (ms)
+# How long a permission prompt, question or plan may stay open before the alert
+# (ms). Answer sooner and there is none. 10000 = wait for Claude Code's own
+# notification, about 6 seconds. Needs waiting_list = true.
 alert_delay_ms = 1000
 
-# For this long after an alert, others of the same type only show a banner (ms)
+# After an alert, others of the same type only show a banner for this long (ms):
+# they don't raise the window or play the sound again. 0 = every alert does.
 alert_interval_ms = 10000
 
 # Sound alert
-play_sound = true
+play_sound = false
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 
 # Quiet hours: suppress banner + sound during this local-time window
 # (auto-focus still runs). Format "HH:MM-HH:MM", may wrap past midnight.
 # quiet_hours = "22:00-08:00"
 
-# Write down what every alert does and why, for when one doesn't come
+# List the sessions that are waiting for you in the GNOME top bar.
+waiting_list = true
+
+# Show the command or question in that list. false = only the project and why
+# it's waiting.
+waiting_details = true
+
+# Let the GNOME Quick Settings tile check GitHub for a newer release (about
+# every 6 hours; it sends nothing but the request). `claude-focus update
+# --check` works either way.
+check_for_updates = true
+
+# Write down what every alert does and why, for when one doesn't come. The log is
+# ~/.local/state/claude-focus/debug.log. It leaves out what Claude asks or says.
 debug_log = false
 ```
 
@@ -472,11 +485,11 @@ debug_log = false
 | `enabled` | `true` / `false` | `true` | Master switch. `false` = ignore notifications (the hook stays installed) |
 | `mode` | `"both"`, `"focus-only"`, `"notify-only"` | `"both"` | What actions to take |
 | `notify_types` | Array of type strings | `["permission_prompt", "idle_prompt", "elicitation_dialog"]` | Which notification types to act on |
-| `notification_timeout_ms` | Integer (ms) | `5000` | How long the desktop notification stays visible |
+| `notification_timeout_ms` | Integer (ms), up to `600000` | `5000` | How long the border around the window flashes. Also the timeout of the banner, but GNOME decides that by itself |
 | `alert_delay_ms` | Integer (ms), up to `60000` | `1000` | How long a permission prompt, question or plan may stay open [before the alert](#how-soon-it-alerts) |
 | `alert_interval_ms` | Integer (ms), up to `600000` | `10000` | How long after an alert others of the same type [only show a banner](#when-many-alerts-come-at-once) |
 | `play_sound` | `true` / `false` | `false` | Whether to play an audio alert |
-| `sound_file` | File path | `bell.oga` | Path to the `.oga` sound file |
+| `sound_file` | File path | `"/usr/share/sounds/freedesktop/stereo/bell.oga"` | Path to the `.oga` sound file |
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
 | `waiting_details` | `true` / `false` | `true` | Show the command or question in that list |
 | `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
@@ -487,9 +500,9 @@ debug_log = false
 
 | Type | When It Fires |
 |---|---|
-| `permission_prompt` | Claude Code needs permission to run a tool (file edit, bash command, etc.) |
+| `permission_prompt` | Claude Code needs permission to run a tool (file edit, bash command, etc.), asks you a question, or has a plan to review |
 | `idle_prompt` | Claude Code has finished and is waiting for your next message |
-| `elicitation_dialog` | Claude Code is asking you a question |
+| `elicitation_dialog` | An MCP server asks you for input |
 | `auth_success` | Authentication completed |
 
 Permission prompts fire as **critical** (persistent) notifications so they cut through; the other types fire as **normal**.
@@ -511,7 +524,12 @@ Preview them with: `pw-play /usr/share/sounds/freedesktop/stereo/bell.oga`
 ## Testing
 
 ```bash
-# Test notification + sound (works immediately)
+# Try out an alert of each type, or only one. This raises the window and shows
+# the banner whatever `mode` says, and plays the sound if play_sound is on
+claude-focus test
+claude-focus test permission_prompt
+
+# Do what Claude Code does: send the hook a notification
 echo '{"notification_type":"permission_prompt","message":"Test alert"}' | ~/.local/bin/claude-focus
 
 # Test with different notification types
@@ -528,7 +546,7 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, update-check cache, debug log, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, update-check cache, debug log, list of waiting sessions, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
 
@@ -592,7 +610,9 @@ To log a single session, or when the config file itself is broken, start Claude 
 ```
 claude-focus/
 ├── LICENSE                     # MIT
+├── CHANGELOG.md                # What changed in each release (written by release-please)
 ├── Cargo.toml                  # Rust dependencies (serde, serde_json, toml, toml_edit, anyhow, semver, zbus) and clippy lints
+├── Makefile                    # Shortcuts for scripts/install.sh and the tests
 ├── rust-toolchain.toml         # The Rust version that CI and releases use
 ├── src/
 │   ├── main.rs                 # Entry point — argv dispatch, reads stdin JSON
@@ -621,6 +641,7 @@ claude-focus/
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
 │   ├── debug_log.rs            # what the debug log says about an alert
 │   ├── doctor.rs               # what `doctor` reports for a given setup
+│   ├── early_alert.rs          # the alert for a prompt that stays open, before Claude Code's notification
 │   ├── extension_contract.rs   # the extension offers the D-Bus methods that the binary calls
 │   ├── focus_cli.rs            # what `focus` says when it can't raise the window
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
@@ -630,9 +651,10 @@ claude-focus/
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
 │   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
-│   ├── extension/*.test.mjs    # `npm test`: extension/cliOutput.js and windowMatch.js
+│   ├── extension/*.test.mjs    # `npm test`: cliOutput.js, windowMatch.js and metadata.json in extension/
 │   ├── third_party_licenses.rs # the licenses that go in the release tarballs
-│   └── version_truth.rs        # version-scheme invariants
+│   ├── version_truth.rs        # version-scheme invariants
+│   └── common/mod.rs           # stub programs and a fake session bus for the tests above
 ├── extension/
 │   ├── metadata.json           # GNOME Shell extension metadata
 │   ├── extension.js            # D-Bus window activation + Quick Settings tile
@@ -652,6 +674,7 @@ claude-focus/
 │   ├── package-release.sh      # Build a release tarball around a compiled binary
 │   ├── third-party-licenses.py # The licenses of what's in that binary, for the tarball
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
+├── docs/                       # Designs and plans, and the picture above
 ├── licenses/
 │   └── musl.txt                # Of the C library in the release binaries (musl 1.2.5's COPYRIGHT)
 ├── release-please-config.json  # Version bump and changelog rules
