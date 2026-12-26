@@ -77,6 +77,10 @@ esac"#,
                 "CLAUDE_FOCUS_RELEASES_API",
                 format!("file://{}", self.0.join("api.json").display()),
             )
+            .env(
+                "CLAUDE_FOCUS_DOWNLOAD_BASE",
+                format!("file://{}", self.0.join("dl").display()),
+            )
             .output()
             .unwrap()
     }
@@ -236,6 +240,51 @@ fn a_package_is_not_updated_from_a_release() {
         assert!(m.fails(args).contains(how), "{args:?}");
     }
     assert!(!m.home(".local").exists());
+}
+
+#[test]
+fn a_package_downloads_the_next_one() {
+    let m = Machine::new("download");
+    let name = format!("claude-focus-{}.deb", std::env::consts::ARCH);
+    let release = m.0.join("dl/v99.0.0");
+    std::fs::create_dir_all(&release).unwrap();
+    std::fs::write(
+        m.0.join("api.json"),
+        r#"{"tag_name":"v99.0.0","html_url":"https://example.invalid/v99.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(release.join(&name), "new").unwrap();
+    let sums = |of: &str| {
+        let script = format!("printf {of} | sha256sum | sed 's/-$/{name}/' > SHA256SUMS");
+        let mut sh = Command::new("sh");
+        let status = sh.args(["-c", &script]).current_dir(&release).status();
+        assert!(status.unwrap().success());
+    };
+    // The one from the last update is still there.
+    m.write(&format!("My Downloads/{name}"), "old");
+    let folder = m.home("My Downloads");
+    let folder = folder.to_str().unwrap();
+    let files = || std::fs::read_dir(folder).unwrap().count();
+
+    sums("other");
+    let error = m.fails(&["update", "--download", folder]);
+    assert!(error.contains("checksum mismatch"), "{error}");
+    assert_eq!(m.read(&format!("My Downloads/{name}")), "old");
+    assert_eq!(files(), 1);
+
+    sums("new");
+    let out = m.ok(&["update", "--download", folder, "--json"]);
+    let out: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(out["version"], "99.0.0");
+    let path = std::fs::canonicalize(folder).unwrap().join(&name);
+    let install = format!("sudo apt install '{}'", path.display());
+    assert_eq!(out["install"], install);
+    assert_eq!(m.read(&format!("My Downloads/{name}")), "new");
+    assert_eq!(files(), 1);
+    assert!(m.ok(&["update", "--download", folder]).contains(&install));
+
+    let error = m.fails(&["update", "--download", "/nowhere"]);
+    assert!(error.contains("can't save it in /nowhere"), "{error}");
 }
 
 #[test]

@@ -7,6 +7,9 @@
 //! the checksum, unpack, and run the tarball's own `install.sh --bin --ext`,
 //! then `install.sh --hooks` — the exact path a manual update takes, so there
 //! is one installer.
+//!
+//! A claude-focus from a .deb or .rpm can't do that: only root can install those.
+//! `--download` gets the new package, just as checked, for the user to install.
 
 use crate::dirs;
 use crate::installed::Channel;
@@ -30,6 +33,7 @@ const CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 pub enum UpdateCmd {
     Check { json: bool, refresh: bool },
     Install { json: bool, force: bool },
+    Download { json: bool, folder: PathBuf },
 }
 
 pub fn parse(args: &[String]) -> Result<UpdateCmd> {
@@ -37,14 +41,22 @@ pub fn parse(args: &[String]) -> Result<UpdateCmd> {
     let mut json = false;
     let mut refresh = false;
     let mut force = false;
-    for a in args {
+    let mut download = None;
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
         match a.as_str() {
+            "--download" => download = Some(args.next().context(USAGE)?),
             "--check" => check = true,
             "--json" => json = true,
             "--refresh" => refresh = true,
             "--force" => force = true,
             _ => bail!(USAGE),
         }
+    }
+    if let Some(folder) = download {
+        ensure!(!(check || force || refresh), USAGE);
+        let folder = folder.into();
+        return Ok(UpdateCmd::Download { json, folder });
     }
     match (check, force, refresh) {
         (true, true, _) | (false, _, true) => bail!(USAGE),
@@ -55,7 +67,8 @@ pub fn parse(args: &[String]) -> Result<UpdateCmd> {
 
 const USAGE: &str = "usage:\n  \
      claude-focus update --check [--refresh] [--json]   is a newer release out?\n  \
-     claude-focus update [--force] [--json]             download and install it";
+     claude-focus update [--force] [--json]             download and install it\n  \
+     claude-focus update --download <folder> [--json]   only download the new .deb or .rpm";
 
 /// Pure: how to get a newer version. The settings window shows it too, after "You
 /// have 0.6.0, ".
@@ -66,7 +79,7 @@ fn how_to_update(channel: &Channel) -> String {
         Channel::Release => "update with claude-focus update".into(),
         Channel::Package(kind) => match kind.as_str() {
             // There is no repository with these, so apt and dnf don't find a new one.
-            "deb" => format!("from the .deb package: download claude-focus-{arch}.deb from the release page, then sudo apt install ./claude-focus-{arch}.deb"),
+            "deb" => format!("from the .deb package: update with claude-focus update --download . && sudo apt install ./claude-focus-{arch}.deb"),
             "rpm" => format!("from the .rpm package: update with sudo dnf install https://github.com/{REPO}/releases/latest/download/claude-focus-{arch}.rpm"),
             "aur" => "from the AUR: update claude-focus-bin the way you installed it".into(),
             _ => "from a package: update with the package manager that installed it".into(),
@@ -109,6 +122,23 @@ pub fn run(cmd: UpdateCmd) -> Result<()> {
                 outln!("Updated claude-focus {} → {}. Log out and back in to finish updating the GNOME extension.", o.from, o.to);
             } else {
                 outln!("Updated claude-focus {} → {}.", o.from, o.to);
+            }
+        }
+        UpdateCmd::Download { json, folder } => {
+            let result = download_package(&folder);
+            if json {
+                let v = match &result {
+                    Ok(o) => serde_json::json!({
+                        "version": o.version, "install": o.install, "error": null,
+                    }),
+                    Err(e) => serde_json::json!({ "error": format!("{e:#}") }),
+                };
+                outln!("{v:#}");
+            }
+            let o = result?;
+            if !json {
+                outln!("Downloaded claude-focus {}. To install it:", o.version);
+                outln!("{}", o.install);
             }
         }
     }
@@ -331,22 +361,82 @@ fn install(force: bool) -> Result<Installed> {
     })
 }
 
-/// Returns whether the installer asked for a log-out.
-fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool> {
-    let name = format!("claude-focus-{arch}-linux.tar.gz");
+struct Downloaded {
+    version: String,
+    /// The command that installs it.
+    install: String,
+}
+
+/// Put the latest .deb or .rpm in `folder`, over one that an earlier update left
+/// there. A browser would keep that one, and give the new file another name.
+fn download_package(folder: &Path) -> Result<Downloaded> {
+    let channel = Channel::detect();
+    let (kind, tool) = match &channel {
+        Channel::Package(kind) if kind == "deb" => ("deb", "apt"),
+        Channel::Package(kind) if kind == "rpm" => ("rpm", "dnf"),
+        _ => bail!("this claude-focus is {}", how_to_update(&channel)),
+    };
+    let arch = arch()?;
+    for tool in ["curl", "sha256sum"] {
+        ensure!(runs(tool), "{tool} is needed to download but wasn't found");
+    }
+    // The command must work from any folder.
+    let folder = fs::canonicalize(folder)
+        .with_context(|| format!("can't save it in {}", folder.display()))?;
+    let latest = check(true)?.context("no release has been published yet")?;
+    ensure!(
+        is_newer(&latest.version, CURRENT),
+        "claude-focus {CURRENT} is already the latest release"
+    );
+
+    let name = format!("claude-focus-{arch}.{kind}");
+    let work = format!(".claude-focus-download-{}", std::process::id());
+    // In the same folder, so that the finished file appears there at once.
+    let dir = WorkDir::create(folder.join(work))?;
+    let file = folder.join(&name);
+    fs::rename(download_checked(&dir.0, &latest, &name)?, &file)
+        .with_context(|| format!("can't save {}", file.display()))?;
+    Ok(Downloaded {
+        version: latest.version.to_string(),
+        install: format!(
+            "sudo {tool} install {}",
+            shell_word(&file.to_string_lossy())
+        ),
+    })
+}
+
+/// Pure: `text` as one word of a shell command.
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "/._-+".contains(c);
+    if text.chars().all(plain) {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// Download the release's file `name` to `dir`, and check it against SHA256SUMS.
+fn download_checked(dir: &Path, latest: &Latest, name: &str) -> Result<PathBuf> {
     let base = format!("{}/{}", download_base(), latest.tag);
-    let tarball = dir.join(&name);
+    let file = dir.join(name);
     let sums = dir.join("SHA256SUMS");
-    download(&format!("{base}/{name}"), &tarball)?;
+    download(&format!("{base}/{name}"), &file)?;
     download(&format!("{base}/SHA256SUMS"), &sums)?;
 
     let sums = fs::read_to_string(&sums).context("can't read SHA256SUMS")?;
-    let expected = expected_sum(&sums, &name)
-        .with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
+    let expected =
+        expected_sum(&sums, name).with_context(|| format!("SHA256SUMS has no entry for {name}"))?;
     ensure!(
-        sha256(&tarball)?.eq_ignore_ascii_case(expected),
+        sha256(&file)?.eq_ignore_ascii_case(expected),
         "checksum mismatch for {name}: refusing to install (download corrupted?)"
     );
+    Ok(file)
+}
+
+/// Returns whether the installer asked for a log-out.
+fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool> {
+    let name = format!("claude-focus-{arch}-linux.tar.gz");
+    let tarball = download_checked(dir, latest, &name)?;
 
     let status = Command::new("tar")
         .arg("-xzf")
@@ -513,6 +603,15 @@ mod tests {
         );
         assert!(parse(&s(&["--check", "--force"])).is_err());
         assert!(parse(&s(&["--refresh"])).is_err());
+        assert_eq!(
+            parse(&s(&["--download", "/a b", "--json"])).unwrap(),
+            UpdateCmd::Download {
+                json: true,
+                folder: "/a b".into()
+            }
+        );
+        assert!(parse(&s(&["--download"])).is_err());
+        assert!(parse(&s(&["--download", ".", "--check"])).is_err());
         assert!(parse(&s(&["--nope"])).is_err());
     }
 
@@ -600,6 +699,16 @@ mod tests {
             Some("bbb")
         );
         assert_eq!(expected_sum(sums, "other.tar.gz"), None);
+    }
+
+    #[test]
+    fn a_path_is_one_word_in_a_command() {
+        assert_eq!(
+            shell_word("/home/zoë/Downloads/a-b_1.deb"),
+            "/home/zoë/Downloads/a-b_1.deb"
+        );
+        assert_eq!(shell_word("/a b/$(x)"), "'/a b/$(x)'");
+        assert_eq!(shell_word("/it's"), r"'/it'\''s'");
     }
 
     #[test]

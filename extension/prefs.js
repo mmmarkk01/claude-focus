@@ -419,7 +419,8 @@ class PrefsUi {
             css_classes: ['suggested-action'],
             visible: false,
         });
-        this._updateInstall.connect('clicked', () => this._installUpdate());
+        this._updateInstall.connect('clicked', () =>
+            this._updateInfo.channel === 'release' ? this._installUpdate() : this._downloadUpdate());
         this._updateRow.add_suffix(this._updateNotes);
         this._updateRow.add_suffix(this._updateInstall);
         updates.add(this._updateRow);
@@ -505,14 +506,13 @@ class PrefsUi {
             this._updateRow.subtitle = esc(`You have claude-focus ${info.current}`);
         } else if (info.update_available) {
             this._updateRow.title = esc(`Update available: ${info.latest}`);
-            if (info.channel === 'release') {
-                this._updateRow.subtitle = esc(`You have ${info.current}`);
-                this._updateInstall.visible = true;
-                this._updateInstall.sensitive = true;
-                this._updateInstall.label = 'Install';
-            } else {
-                this._updateRow.subtitle = esc(`You have ${info.current}, ${howToUpdate(info)}`);
-            }
+            const downloads = ['deb', 'rpm'].includes(info.channel);
+            this._updateRow.subtitle = esc(info.channel === 'release' || downloads
+                ? `You have ${info.current}`
+                : `You have ${info.current}, ${howToUpdate(info)}`);
+            this._updateInstall.visible = info.channel === 'release' || downloads;
+            this._updateInstall.sensitive = true;
+            this._updateInstall.label = downloads ? 'Download' : 'Install';
         } else {
             this._updateRow.title = 'Up to date';
             this._updateRow.subtitle = esc(`claude-focus ${info.current}`);
@@ -534,6 +534,23 @@ class PrefsUi {
             ? 'Log out and back in to finish (the GNOME extension changed), then reopen this window.'
             : 'Close and reopen this window to use the new version.';
         this.runDoctor();
+    }
+
+    // Installing a package takes the administrator's password, so that part is up
+    // to the user.
+    async _downloadUpdate() {
+        this._updateInstall.sensitive = false;
+        this._updateInstall.label = 'Downloading…';
+        const folder = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD) ?? GLib.get_home_dir();
+        const r = await Cli.downloadUpdate(folder);
+        this._updateInstall.visible = false;
+        if (r.error) {
+            this._toast(r.error);
+            await this.checkUpdates(false);
+            return;
+        }
+        this._updateRow.title = GLib.markup_escape_text(`Downloaded ${r.version}`, -1);
+        this._updateRow.subtitle = GLib.markup_escape_text(`To install it, run this and then log out and back in:\n${r.install}`, -1);
     }
 
     async runDoctor() {

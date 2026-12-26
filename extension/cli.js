@@ -88,6 +88,12 @@ export async function doctor() {
     return parseJson(await run(['doctor', '--json']), 'The health check needs a newer claude-focus');
 }
 
+// {version, install: the command to install it with} or {error}. Only for a
+// claude-focus from a .deb or .rpm, which can't install its own update.
+export async function downloadUpdate(folder) {
+    return parseJson(await run(['update', '--download', folder, '--json']), 'Downloading needs a newer claude-focus');
+}
+
 // {updated, from, to, relogin_needed} or {error}.
 export async function installUpdate() {
     return parseJson(await serialWrite(['update', '--json']), 'Updating needs a newer claude-focus');

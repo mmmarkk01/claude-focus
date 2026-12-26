@@ -135,6 +135,7 @@ claude-focus config get --json        # machine-readable (what the UI reads)
 claude-focus config set debug_log true # log what alerts do (see Troubleshooting)
 claude-focus update --check           # is a newer release out?
 claude-focus update                   # install it (release installs only)
+claude-focus update --download .      # save the new .deb or .rpm here (package installs only)
 ```
 
 `config set` checks the value before writing, keeps the comments in your file, and writes atomically. A bad value exits non-zero and changes nothing. Changes take effect on the next notification — nothing to restart. The tile and the settings window watch the file, so a change made in one place shows up in the others.
@@ -265,8 +266,8 @@ If you give untrusted software access to your session bus (for example a Flatpak
 
 | | Install | Update | Remove |
 |---|---|---|---|
-| Ubuntu, Debian | [`.deb`](#ubuntu-and-debian-deb) | install the new `.deb` | `claude-focus setup --remove`, then `sudo apt remove claude-focus` |
-| Fedora | [`.rpm`](#fedora-rpm) | the same `dnf` command again | `claude-focus setup --remove`, then `sudo dnf remove claude-focus` |
+| Ubuntu, Debian | [`.deb`](#ubuntu-and-debian-deb) | [**Download** in Settings](#updating-a-package), then install it | `claude-focus setup --remove`, then `sudo apt remove claude-focus` |
+| Fedora | [`.rpm`](#fedora-rpm) | the same `dnf` command again, or [**Download** in Settings](#updating-a-package) | `claude-focus setup --remove`, then `sudo dnf remove claude-focus` |
 | Any distribution, in your home folder | [tarball](#any-distribution-tarball) | `claude-focus update`, or **Install** in Settings | `uninstall.sh` |
 | | [from source](#from-source) | `git pull && make update` | `make uninstall` |
 
@@ -305,7 +306,15 @@ You can run it again at any time, such as when `doctor` says that a hook is miss
 
 **Before you remove the package, run `claude-focus setup --remove`.** It takes the hooks out again, disables the extension, and deletes the debug log and other files that aren't your config. Without it, Claude Code reports an error for each hook, as the program is gone. Did you forget? Install the package again, run it, and remove the package.
 
-There is no apt or dnf repository, so your system's updates don't include claude-focus. The Quick Settings menu shows *Update available* when there is a newer release, and Settings ▸ Diagnostics ▸ Updates says how to install it.
+### Updating a package
+
+There is no apt or dnf repository, so your system's updates don't include claude-focus. The Quick Settings menu shows *Update available* when there is a newer release. Click **Download** in Settings ▸ Diagnostics ▸ Updates: it saves the new package in your Downloads folder, checks it against `SHA256SUMS`, and shows the command that installs it. Installing takes your administrator password, so claude-focus doesn't do that itself.
+
+In a terminal, on Ubuntu and Debian:
+
+```bash
+claude-focus update --download . && sudo apt install ./claude-focus-$(uname -m).deb
+```
 
 ### Any distribution (tarball)
 
