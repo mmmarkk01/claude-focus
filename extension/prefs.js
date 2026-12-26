@@ -211,11 +211,7 @@ class PrefsUi {
         const file = new Adw.PreferencesGroup();
         this._fileRow = new Adw.ActionRow({title: 'Config file', subtitle_selectable: true});
         const open = new Gtk.Button({label: 'Open', valign: Gtk.Align.CENTER});
-        open.connect('clicked', () => {
-            if (this._state.path)
-                new Gtk.FileLauncher({file: Gio.File.new_for_path(this._state.path)})
-                    .launch(this._window, null, null);
-        });
+        open.connect('clicked', () => this._openFile(this._state.path));
         this._fileRow.add_suffix(open);
         file.add(this._fileRow);
         page.add(file);
@@ -287,6 +283,28 @@ class PrefsUi {
         rerun.connect('clicked', () => this.runDoctor());
         this._doctorGroup.set_header_suffix(rerun);
         page.add(this._doctorGroup);
+
+        const log = new Adw.PreferencesGroup({title: 'Debug log'});
+        this._logRow = new Adw.SwitchRow({
+            title: 'Keep a debug log',
+            subtitle: 'What every alert does and why, for when one doesn’t come. Leaves out what Claude asks or says.',
+        });
+        this._logRow.connect('notify::active', () => this._set('debug_log', this._logRow.active));
+        log.add(this._logRow);
+        this._logFileRow = new Adw.ActionRow({title: 'Log file', subtitle_selectable: true});
+        const openLog = new Gtk.Button({label: 'Open', valign: Gtk.Align.CENTER});
+        openLog.connect('clicked', () => this._openFile(this._state.debug_log_path));
+        this._logFileRow.add_suffix(openLog);
+        const deleteLog = new Gtk.Button({
+            icon_name: 'user-trash-symbolic',
+            valign: Gtk.Align.CENTER,
+            tooltip_text: 'Delete the log',
+            css_classes: ['flat'],
+        });
+        deleteLog.connect('clicked', () => this._deleteLog());
+        this._logFileRow.add_suffix(deleteLog);
+        log.add(this._logFileRow);
+        page.add(log);
 
         const about = new Adw.PreferencesGroup();
         this._versionRow = new Adw.ActionRow({title: 'Version', subtitle_selectable: true});
@@ -399,8 +417,12 @@ class PrefsUi {
             this._problemRow.subtitle = GLib.markup_escape_text(warnings.join('\n'), -1);
         }
 
-        for (const w of [this._mainGroup, ...this._settingsGroups, this._fileGroup, this._autoUpdateRow])
+        for (const w of [this._mainGroup, ...this._settingsGroups, this._autoUpdateRow, this._logRow])
             w.sensitive = ok && !state.error;
+        // Also with an error in the config: these files help to fix it.
+        this._fileGroup.sensitive = ok;
+        this._logFileRow.visible = Boolean(state.debug_log_path);
+        this._logFileRow.subtitle = GLib.markup_escape_text(state.debug_log_path ?? '', -1);
         this._versionRow.subtitle = `claude-focus ${ok ? state.version : 'unknown'} · extension v${this._metadata.version}`;
         if (!ok)
             return;
@@ -446,6 +468,9 @@ class PrefsUi {
             this._fileRow.subtitle = GLib.markup_escape_text(state.path, -1);
             // Older binaries don't report the key: treat as on (the default).
             this._autoUpdateRow.active = c.check_for_updates ?? true;
+            this._logRow.active = c.debug_log ?? false;
+            if (c.debug_log === undefined)
+                this._logRow.sensitive = false; // older binaries can't keep a log
         } finally {
             this._loading = false;
         }
@@ -498,6 +523,34 @@ class PrefsUi {
             this._set('quiet_hours', `${from}-${to}`);
         else
             this._toast('Use 24-hour HH:MM, e.g. 22:00');
+    }
+
+    _openFile(path) {
+        if (!path)
+            return;
+        const file = Gio.File.new_for_path(path);
+        if (file.query_exists(null))
+            new Gtk.FileLauncher({file}).launch(this._window, null, null);
+        else
+            this._toast('That file doesn’t exist yet');
+    }
+
+    // The log, and the one before it (see `open_at` in src/debug_log.rs).
+    _deleteLog() {
+        const log = this._state.debug_log_path;
+        let message = 'There is no log to delete';
+        for (const path of [log, `${log}.old`]) {
+            try {
+                if (Gio.File.new_for_path(path).delete(null))
+                    message = 'Log deleted';
+            } catch (e) {
+                if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND)) {
+                    message = `Could not delete the log: ${e.message}`;
+                    break;
+                }
+            }
+        }
+        this._toast(message);
     }
 
     _previewSound() {

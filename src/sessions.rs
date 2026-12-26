@@ -21,12 +21,14 @@ use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::claude_settings::ClaudeSettings;
 use crate::config::Config;
+use crate::debug_log::debug;
+use crate::dirs::{self, create_private};
 use crate::notification::NotificationType;
 use crate::output::outln;
 use crate::process_tree::{self, TmuxPane};
@@ -426,25 +428,22 @@ fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<Waiting<'_
 /// the variable is missing. `None` without a private runtime directory; we
 /// don't fall back to a shared one like /tmp.
 fn base_dir() -> Option<PathBuf> {
-    let dir = match crate::dirs::from_env("XDG_RUNTIME_DIR") {
+    let dir = match dirs::from_env("XDG_RUNTIME_DIR") {
         Some(dir) => dir,
         None => {
             let uid = fs::metadata("/proc/self").ok()?.uid();
             PathBuf::from(format!("/run/user/{uid}"))
         }
     };
-    (dir.is_absolute() && dir.is_dir()).then(|| dir.join("claude-focus"))
+    if !dir.is_absolute() || !dir.is_dir() {
+        debug!("sessions aren't tracked: there is no folder {dir:?}");
+        return None;
+    }
+    Some(dir.join("claude-focus"))
 }
 
 fn sessions_dir(base: &Path) -> PathBuf {
     base.join("sessions")
-}
-
-fn create_private(dir: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
 }
 
 /// The file of session `id`. `None` for an id that isn't safe as a file name.
@@ -458,7 +457,9 @@ fn session_file(base: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn read_session(path: &Path) -> Option<Session> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&fs::read_to_string(path).ok()?)
+        .inspect_err(|e| debug!("can't use {path:?}: {e}"))
+        .ok()
 }
 
 /// Write via a temp file outside the watched directory, so the extension sees
@@ -473,7 +474,8 @@ fn write_session(base: &Path, path: &Path, s: &Session) -> std::io::Result<()> {
         .open(&tmp)
         .and_then(|f| Ok(serde_json::to_writer(f, s)?))
         .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
+    if let Err(e) = &result {
+        debug!("can't write {path:?}: {e}");
         let _ = fs::remove_file(&tmp);
     }
     result
@@ -489,10 +491,12 @@ fn lock(base: &Path) -> Option<fs::File> {
         .truncate(false)
         .mode(0o600)
         .open(base.join("lock"))
+        .inspect_err(|e| debug!("can't open the lock on the sessions: {e}"))
         .ok()?;
     let deadline = Instant::now() + Duration::from_millis(300);
-    while f.try_lock().is_err() {
+    while let Err(e) = f.try_lock() {
         if Instant::now() >= deadline {
+            debug!("going on without the lock on the sessions: {e}");
             return None;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -501,7 +505,7 @@ fn lock(base: &Path) -> Option<fs::File> {
 }
 
 /// Record a hook event. `on` is whether sessions should be tracked at all.
-/// Failures are ignored: tracking must never get in Claude's way. Returns
+/// Failures are only logged: tracking must never get in Claude's way. Returns
 /// whether this is a Notification that we already alerted for.
 pub fn record(input: &HookInput, on: bool) -> bool {
     let Some(base) = base_dir() else {
@@ -531,7 +535,8 @@ pub fn record(input: &HookInput, on: bool) -> bool {
         Some(s) if !starts && event != "Notification" && s.requests.is_empty() => return false,
         _ => {}
     }
-    if create_private(&sessions_dir(&base)).is_err() {
+    if let Err(e) = create_private(&sessions_dir(&base)) {
+        debug!("sessions aren't tracked: can't make their folder: {e}");
         return false;
     }
     let _lock = lock(&base);
@@ -568,7 +573,10 @@ fn change<T>(id: &str, f: impl FnOnce(&mut Session) -> T) -> Option<T> {
     let base = base_dir()?;
     let path = session_file(&base, id)?;
     let _lock = lock(&base);
-    let before = read_session(&path)?;
+    let Some(before) = read_session(&path) else {
+        debug!("session {id:?} isn't tracked");
+        return None;
+    };
     let mut s = before.clone();
     let result = f(&mut s);
     if s != before {
@@ -585,15 +593,21 @@ pub struct Asker {
 }
 
 /// List the requests of session `id` that have been open for `delay`. `Some`
-/// when that calls for an alert, which is then the caller's to send.
+/// when that calls for an alert, which is then the caller's to send. The debug log
+/// has the reason when it doesn't.
 pub fn claim_alert(id: &str, delay: Duration) -> Option<Asker> {
     change(id, |s| {
+        if !s.alive() {
+            debug!("no alert: the session's Claude has ended");
+            return None;
+        }
         let as_is = s.clone();
-        let alert = s.alive()
-            && claim(s, delay.as_secs_f64(), Now::read(), |r| {
-                is_running(&as_is, r)
-            });
-        alert.then(|| Asker {
+        let running = |r: &Request| is_running(&as_is, r);
+        if !claim(s, delay.as_secs_f64(), Now::read(), running) {
+            debug!("no alert: the prompt is closed, already listed, or behind an older one");
+            return None;
+        }
+        Some(Asker {
             cwd: s.cwd.clone(),
             pid: s.pid,
         })

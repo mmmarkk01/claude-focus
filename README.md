@@ -104,7 +104,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 - **Click the tile** to turn claude-focus on or off. While it's on, a small target icon shows in the top bar.
 - **Click the arrow** for the mode (Focus + notify / Focus only / Notify only), *Play sound*, *Send test notification*, and *Claude Focus Settings…*.
 
-**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file; *Diagnostics* has a test button and the `claude-focus doctor` results.
+**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file; *Diagnostics* has a test button, the `claude-focus doctor` results and the [debug log](#debug-log).
 
 **Command line.** The UI drives these same commands, so they work over SSH or without GNOME:
 
@@ -117,6 +117,7 @@ claude-focus config set notify_types permission_prompt,idle_prompt
 claude-focus config set quiet_hours 22:00-08:00
 claude-focus config unset quiet_hours # back to the default
 claude-focus config get --json        # machine-readable (what the UI reads)
+claude-focus config set debug_log true # log what alerts do (see Troubleshooting)
 claude-focus update --check           # is a newer release out?
 claude-focus update                   # install it (release installs only)
 ```
@@ -436,6 +437,9 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 # Quiet hours: suppress banner + sound during this local-time window
 # (auto-focus still runs). Format "HH:MM-HH:MM", may wrap past midnight.
 # quiet_hours = "22:00-08:00"
+
+# Write down what every alert does and why, for when one doesn't come
+debug_log = false
 ```
 
 ### Options
@@ -452,6 +456,7 @@ sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
 | `waiting_list` | `true` / `false` | `true` | Track [waiting sessions](#which-sessions-are-waiting) and list them in the top bar |
 | `waiting_details` | `true` / `false` | `true` | Show the command or question in that list |
 | `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
+| `debug_log` | `true` / `false` | `false` | Keep a [debug log](#debug-log) of what every alert does and why |
 | `quiet_hours` | `"HH:MM-HH:MM"` or unset | unset | Suppress banner + sound during this local-time window (auto-focus still runs, when `mode` includes focus); may wrap past midnight |
 
 ### Notification Types
@@ -499,9 +504,28 @@ cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This removes the binary, GNOME extension, update-check cache, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+This removes the binary, GNOME extension, update-check cache, debug log, and all its hooks from Claude Code settings, leaving other tools' hooks alone. It also removes `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which older versions could set, so Claude's own terminal title comes back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 ## Troubleshooting
+
+Start with `claude-focus doctor`. If that finds nothing, the debug log tells what happened.
+
+### Debug log
+
+Turn on *Keep a debug log* in Settings ▸ Diagnostics, or run `claude-focus config set debug_log true`. It works at once, also for sessions that are already open. Wait for the alert that goes wrong, then read `~/.local/state/claude-focus/debug.log` (or the same under `$XDG_STATE_HOME`):
+
+- each hook event, and why there was no alert for it
+- the settings, desktop and session type the alert went by
+- the search for the terminal, process by process, and what the GNOME extension answered
+- every program that was started or couldn't be, and the errors it printed, on lines without a time (for example `notify-send` without a notification daemon)
+
+What Claude asks or says isn't in it, but session ids, process names and file paths are. Only you can read it, and nothing is sent anywhere. Times are in UTC.
+
+The log stays small: past 1 MB it's renamed to `debug.log.old`, over the one that was there, and a new one starts. To delete both, use the bin next to *Log file* in the settings window, or `rm ~/.local/state/claude-focus/debug.log*`. You can do that while the log is on.
+
+To log a single session, or when the config file itself is broken, start Claude Code with `CLAUDE_FOCUS_DEBUG=1 claude`. The variable goes before the setting, so `CLAUDE_FOCUS_DEBUG=0` keeps a session out of the log.
+
+### Common problems
 
 **Nothing happens at all?**
 - Check it isn't switched off: `claude-focus config` should show `enabled = true` (turn it on with `claude-focus on` or the Quick Settings tile). `claude-focus doctor` warns when it's off.
@@ -556,12 +580,14 @@ claude-focus/
 │   ├── notify.rs               # notify-send + sound player fallback
 │   ├── subprocess.rs           # runs helper programs: waiting up to a deadline, or in the background
 │   ├── output.rs               # printing that copes with a closed pipe
-│   ├── dirs.rs                 # the home, config and cache folders
+│   ├── debug_log.rs            # the debug log: what alerts do and why
+│   ├── dirs.rs                 # the home, config, cache and log folders
 │   ├── text.rs                 # makes other programs' text safe to show on one line
 │   └── title.rs                # the mark in the terminal's title while Claude waits
 ├── tests/
 │   ├── smoke.rs                # end-to-end "always exit 0" hook contract
 │   ├── config_cli.rs           # on/off + config set/get --json round trips
+│   ├── debug_log.rs            # what the debug log says about an alert
 │   ├── doctor.rs               # what `doctor` reports for a given setup
 │   ├── focus_cli.rs            # what `focus` says when it can't raise the window
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read

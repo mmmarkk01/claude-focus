@@ -2,6 +2,7 @@ mod claude_settings;
 mod config;
 mod config_cmd;
 mod dbus;
+mod debug_log;
 mod dirs;
 mod doctor;
 mod focus;
@@ -18,6 +19,7 @@ mod update;
 
 use anyhow::{anyhow, Result};
 use config::Config;
+use debug_log::debug;
 use notification::NotificationType;
 use output::{errln, outln};
 use serde::Deserialize;
@@ -67,6 +69,15 @@ fn args() -> Result<Vec<String>> {
 /// Only the commands can fail. The hook never does: it must not block Claude
 /// Code, so it always exits 0.
 fn run(command: Command) -> Result<()> {
+    use config_cmd::ConfigCmd::Get;
+    // The hook logs its event. The other two are what the GNOME extension asks all
+    // the time: every 5 seconds while a session waits.
+    if !matches!(
+        command,
+        Command::Hook | Command::List { .. } | Command::Config(Get { .. })
+    ) {
+        debug!("claude-focus {}: {command:?}", env!("CARGO_PKG_VERSION"));
+    }
     match command {
         Command::Hook => {
             if let Err(e) = run_hook() {
@@ -218,6 +229,12 @@ fn read_hook_input() -> Result<(HookInput, String)> {
 fn run_hook() -> Result<()> {
     let (input, json) = read_hook_input()?;
     let event = input.hook_event_name.as_deref().unwrap_or("Notification");
+    debug!(
+        "claude-focus {}: hook event {event:?}, notification type {:?}, session {:?}",
+        env!("CARGO_PKG_VERSION"),
+        input.notification_type.as_ref().map(NotificationType::name),
+        input.session_id
+    );
 
     if event == "SessionStart" {
         if let Some(title) = title::at_start(&input) {
@@ -239,15 +256,21 @@ fn run_hook() -> Result<()> {
         }
     }
     // The other events are only for tracking.
-    if config.enabled && event == "Notification" && !already_alerted {
-        alert_from_hook(&input, &json, &config);
+    if event == "Notification" {
+        if !config.enabled {
+            debug!("no alert: claude-focus is off");
+        } else if already_alerted {
+            debug!("no alert: the prompt was dealt with when it opened");
+        } else {
+            alert_from_hook(&input, &json, &config);
+        }
     }
     Ok(())
 }
 
 /// Alert for a Notification, if its type is wanted.
 fn alert_from_hook(input: &HookInput, json: &str, config: &Config) {
-    if !config.alerts_for(&notification_type(input)) {
+    if !wants_alert(&notification_type(input), config) {
         return;
     }
     // Whether the user is looking at the session shows in the window's title,
@@ -263,14 +286,24 @@ fn alert_from_hook(input: &HookInput, json: &str, config: &Config) {
     alert_for(input, config, std::process::id());
 }
 
+/// Whether alerts for this type are wanted.
+fn wants_alert(notification_type: &NotificationType, config: &Config) -> bool {
+    let wanted = config.alerts_for(notification_type);
+    if !wanted {
+        debug!(
+            "no alert: {:?} isn't in notify_types",
+            notification_type.name()
+        );
+    }
+    wanted
+}
+
 /// Leave a process behind that runs `alert_once_marked` for the hook input `json`.
-fn start_alert_once_marked(json: &str) -> Result<()> {
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("alert-once-marked");
+fn start_alert_once_marked(json: &str) -> std::io::Result<()> {
+    let mut args = vec!["alert-once-marked".to_string()];
     // It is no longer below Claude when it looks for the terminal.
-    cmd.args(process_tree::claude_pid().map(|pid| pid.to_string()));
-    subprocess::start_detached_with_input(&mut cmd, json)?;
-    Ok(())
+    args.extend(process_tree::claude_pid().map(|pid| pid.to_string()));
+    subprocess::start_ourselves(&args, json)
 }
 
 /// Alert for the hook input on stdin, once the hook's title is on the window.
@@ -281,6 +314,8 @@ fn alert_once_marked(claude: Option<u32>) -> Result<()> {
     let config = Config::load();
     if config.enabled {
         alert_for(&input, &config, claude.unwrap_or_else(std::process::id));
+    } else {
+        debug!("no alert: claude-focus is off");
     }
     Ok(())
 }
@@ -306,16 +341,16 @@ fn alert_for(input: &HookInput, config: &Config, pid: u32) {
 /// that neither the hook nor Claude waits for it. If it can't be started, Claude
 /// Code's Notification still brings the alert, about 6 s after the request.
 fn alert_later(session_id: &str, config: &Config) {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
     let mut delay = Duration::from_millis(config.alert_delay_ms.into());
     if config.mode.focuses() {
         delay = delay.max(title::VISIBLE_AFTER);
     }
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["alert-if-open", session_id, &delay.as_millis().to_string()]);
-    let _ = subprocess::start_detached(&mut cmd);
+    let args = [
+        "alert-if-open".to_string(),
+        session_id.to_string(),
+        delay.as_millis().to_string(),
+    ];
+    let _ = subprocess::start_ourselves(&args, "");
 }
 
 /// Wait for `delay`, then list the session and alert if what it asked for then
@@ -325,6 +360,7 @@ fn alert_if_open(session_id: &str, delay: Duration) {
     // Read it only now: we may have been turned off in the meantime.
     let config = Config::load();
     if !config.enabled || !config.waiting_list {
+        debug!("no alert: claude-focus or its waiting_list is off");
         return;
     }
     let Some(asker) = sessions::claim_alert(session_id, delay) else {
@@ -332,7 +368,7 @@ fn alert_if_open(session_id: &str, delay: Duration) {
     };
     // What Claude Code calls all of them, questions and plans too.
     let notification_type = NotificationType::PermissionPrompt;
-    if !config.alerts_for(&notification_type) {
+    if !wants_alert(&notification_type, &config) {
         return;
     }
     let done = dispatch(
@@ -366,6 +402,12 @@ fn dispatch(
 ) -> bool {
     let should_focus = force || config.mode.focuses();
     let should_notify = force || config.mode.notifies();
+    debug!(
+        "alert for {:?} with {config:?}, on desktop {:?}, session type {:?}",
+        notification_type.name(),
+        focus::current_desktop(),
+        std::env::var_os("XDG_SESSION_TYPE")
+    );
 
     // Runs alongside the search for the window below, which can take a while.
     // `test` always alerts, so it doesn't ask.
@@ -386,19 +428,24 @@ fn dispatch(
     // one (#68).
     let may_drop_alert = should_notify && session_marker.is_some();
     let raise = || {
-        focus::detect_focuser().focus(&focus::FocusTarget {
+        let target = focus::FocusTarget {
             // Asks tmux, which can be slow to answer.
             pid: process_tree::terminal_pid_from(pid),
             session_marker,
             duration_ms: config.notification_timeout_ms,
-        })
+        };
+        let outcome = focus::detect_focuser().focus(&target);
+        debug!("asked for the window of {target:?}: {outcome:?}");
+        outcome
     };
 
     if may_drop_alert {
         // The title can't tell which tmux window is showing, so ask tmux as well.
         let suppress =
             focus::focus_suppresses_notify(&raise(), force) && process_tree::tmux_pane_is_showing();
-        if !suppress {
+        if suppress {
+            debug!("no alert: the user is looking at the session");
+        } else {
             alert();
         }
         return !suppress;

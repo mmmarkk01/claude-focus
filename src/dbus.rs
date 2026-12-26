@@ -8,6 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use zbus::{connection, Connection, OwnedVariant, Type};
 
+use crate::debug_log::debug;
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 
 /// The bus name we call. The extension runs inside GNOME Shell and shares its
@@ -129,6 +130,7 @@ async fn highlight(
         (Ok(reply), _) => Ok(session_outcome(reply)),
         // Without a PID there is nothing to ask the old method.
         (Err(e), Some(pid)) if is_unknown_method(&e) => {
+            debug!("the extension is old or not loaded, so asking by PID: {e}");
             call(&bus, IFACE, "HighlightByPid", &(pid, duration_ms))
                 .await
                 .map(legacy_outcome)
@@ -150,10 +152,12 @@ impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
         let marker = target.session_marker.clone().unwrap_or_default();
         let (pid, duration_ms) = (target.pid, target.duration_ms);
-        Pending::start(CALL_LIMIT, highlight(marker, pid, duration_ms))
-            .wait()
-            .and_then(Result::ok)
-            .unwrap_or(FocusOutcome::Unavailable)
+        match Pending::start(CALL_LIMIT, highlight(marker, pid, duration_ms)).wait() {
+            Some(Ok(outcome)) => return outcome,
+            Some(Err(e)) => debug!("asking the extension failed: {e}"),
+            None => debug!("the extension didn't answer within {CALL_LIMIT:?}"),
+        }
+        FocusOutcome::Unavailable
     }
 }
 

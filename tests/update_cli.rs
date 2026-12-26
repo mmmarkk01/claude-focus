@@ -76,6 +76,7 @@ impl Fake {
             .env("HOME", self.home())
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_FOCUS_DEBUG")
             .env(
                 "CLAUDE_FOCUS_RELEASES_API",
                 format!("file://{}", self.root.join("api.json").display()),

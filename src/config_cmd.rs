@@ -9,6 +9,7 @@
 //! half-written file.
 
 use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
+use crate::debug_log;
 use crate::notification::NotificationType;
 use crate::output::outln;
 use crate::quiet_hours::QuietHours;
@@ -29,7 +30,7 @@ pub const API_VERSION: u32 = 1;
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
 
 /// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 11] = [
+pub const KEYS: [&str; 12] = [
     "enabled",
     "mode",
     "notify_types",
@@ -41,6 +42,7 @@ pub const KEYS: [&str; 11] = [
     "waiting_list",
     "waiting_details",
     "check_for_updates",
+    "debug_log",
 ];
 
 const MAX_TIMEOUT_MS: u32 = 600_000;
@@ -134,6 +136,8 @@ struct Report {
     error: Option<String>,
     /// Values the hook ignores but that a `set` can fix.
     warnings: Vec<String>,
+    /// Where the debug log is, if it's on. `None` without a home folder.
+    debug_log_path: Option<String>,
     /// Always there (defaults when the file is missing or broken), so the UI
     /// can render.
     config: Config,
@@ -175,6 +179,7 @@ impl Report {
             exists,
             error,
             warnings,
+            debug_log_path: debug_log::path().map(|p| p.display().to_string()),
             config,
         }
     }
@@ -242,9 +247,8 @@ fn resolve_symlinks(path: &Path) -> Result<PathBuf> {
 fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
     let mut doc = parse_doc(contents)?;
     let new: Value = match key {
-        "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates" => {
-            parse_bool(value)?.into()
-        }
+        "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates"
+        | "debug_log" => parse_bool(value)?.into(),
         "mode" => {
             Mode::deserialize(value.into_deserializer())
                 .map_err(|e: serde::de::value::Error| anyhow!("invalid mode: {e}"))?;
@@ -365,7 +369,7 @@ fn set_preserving_decor(doc: &mut DocumentMut, key: &str, mut new: Value) {
     doc[key] = Item::Value(new);
 }
 
-fn parse_bool(v: &str) -> Result<bool> {
+pub fn parse_bool(v: &str) -> Result<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),
