@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN_DIR="$HOME/.local/bin"
-EXT_DIR="$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
-CONFIG_DIR="$HOME/.config/claude-focus"
-SETTINGS_FILE="$HOME/.claude/settings.json"
+# The same as in install.sh, to find what that installed.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="${PROJECT_DIR:-$(dirname "$SCRIPT_DIR")}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+EXT_DIR="${EXT_DIR:-$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claude.local}"
+CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-focus}"
+SETTINGS_FILE="${SETTINGS_FILE:-$HOME/.claude/settings.json}"
 
 # Before anything is deleted: Claude Code reports an error for each hook whose
 # binary is gone. If this fails, everything stays.
@@ -36,10 +38,17 @@ if command -v gnome-extensions &>/dev/null; then
 fi
 
 echo "==> Removing binary..."
+[ -e "$BIN_DIR/claude-focus" ] || echo "    Not found in $BIN_DIR, skipping"
 rm -f "$BIN_DIR/claude-focus"
 
 echo "==> Removing GNOME Shell extension..."
-rm -rf "$EXT_DIR"
+# GNOME Shell only loads it from a folder with this name. One with another name
+# can have the user's own files in it.
+if [ "${EXT_DIR##*/}" = focus-by-pid@claude.local ]; then
+    rm -rf "$EXT_DIR"
+else
+    echo "    Left $EXT_DIR alone: its name isn't the extension's (remove manually if desired)."
+fi
 
 echo "==> Removing update-check cache..."
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"

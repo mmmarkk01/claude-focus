@@ -9,6 +9,9 @@ exec </dev/null
 # install.sh may ask $SHELL for claude's version. Never start the user's own shell.
 export SHELL=false
 
+# Both scripts use these if they're set. Each run here gets its own.
+unset PROJECT_DIR BIN_DIR EXT_DIR CONFIG_DIR SETTINGS_FILE
+
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO/scripts/install.sh"
 PASS=0; FAIL=0
@@ -456,7 +459,7 @@ printf '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-t
 OUT="$(env -u XDG_CONFIG_HOME HOME="$UH" PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" bash "$INSTALL" </dev/null 2>&1)"
 assert_contains "sandbox install registered SessionStart" "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
 # Simulate: another tool's hook sharing an entry with ours, and Claude's own
-# title turned off by an older install.sh.
+# title turned off, by the user or by an older install.sh.
 python3 - "$UH/.claude/settings.json" "$UH/.local/bin/claude-focus" <<'PY'
 import json, sys
 p, cmd = sys.argv[1], sys.argv[2]
@@ -475,8 +478,8 @@ assert_contains     "uninstall reports the hooks"        "$OUT" "Removed hooks: 
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
 assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
 assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/settings.json")" "shared-entry-tool"
-assert_not_contains "terminal-title override removed"    "$(cat "$UH/.claude/settings.json")" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
-assert_contains     "uninstall says title is back"       "$OUT" "terminal title is back"
+assert_contains     "terminal-title override kept"       "$(cat "$UH/.claude/settings.json")" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+assert_contains     "uninstall tells about it"           "$OUT" "Remove it if you want Claude's own terminal title back"
 assert_absent       "uninstall removes the extension"    "$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
 assert_absent       "uninstall removes the update cache" "$UH/.cache/claude-focus"
 assert_absent       "uninstall removes the debug log"    "$UH/.local/state/claude-focus"
@@ -525,6 +528,45 @@ rm -r "$PROJECT_DIR/bin"
 run_uninstall
 assert_eq       "uninstalling twice: exits 0"        "$RC" "0"
 assert_contains "uninstalling twice: says so"        "$OUT" "Hook not found, skipping"
+assert_contains "uninstalling twice: no binary"      "$OUT" "Not found in $BIN_DIR, skipping"
+rm -rf "$SB"
+
+echo "== uninstall.sh: finds what install.sh put elsewhere =="
+folders() { sed -n '/^SCRIPT_DIR=/,/^SETTINGS_FILE=/p' "$1"; }
+assert_contains "install.sh's folders"               "$(folders "$INSTALL")" "BIN_DIR="
+assert_eq       "uninstall.sh has the same"          "$(folders "$REPO/scripts/uninstall.sh")" "$(folders "$INSTALL")"
+# Install with a folder for everything, with the extension in $1. Another copy is
+# in the usual places.
+make_elsewhere_sandbox() {
+  make_sandbox
+  EXT_DIR="$SB/$1"; UH="$SB/home"
+  USUAL_EXT="$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
+  mkdir -p "$UH/.local/bin" "$USUAL_EXT"
+  : > "$UH/.local/bin/claude-focus"; : > "$USUAL_EXT/extension.js"
+  run_install
+  assert_present "$1: installed" "$EXT_DIR/extension.js"
+}
+uninstall_elsewhere() {
+  OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" \
+         PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" EXT_DIR="$EXT_DIR" \
+         CONFIG_DIR="$CONFIG_DIR" SETTINGS_FILE="$SETTINGS_FILE" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
+}
+make_elsewhere_sandbox "ext/focus-by-pid@claude.local"
+uninstall_elsewhere
+assert_eq       "elsewhere: exits 0"                 "$RC" "0"
+assert_absent   "elsewhere: binary removed"          "$BIN_DIR/claude-focus"
+assert_absent   "elsewhere: extension removed"       "$EXT_DIR"
+assert_not_contains "elsewhere: no hook left"        "$(cat "$SETTINGS_FILE")" "claude-focus"
+assert_present  "elsewhere: config kept"             "$CONFIG_DIR/config.toml"
+assert_contains "elsewhere: says where that is"      "$OUT" "$CONFIG_DIR/config.toml"
+assert_present  "elsewhere: usual binary kept"       "$UH/.local/bin/claude-focus"
+assert_present  "elsewhere: usual extension kept"    "$USUAL_EXT/extension.js"
+rm -rf "$SB"
+make_elsewhere_sandbox "my-folder"
+uninstall_elsewhere
+assert_eq       "folder with another name: exits 0"  "$RC" "0"
+assert_present  "folder with another name: kept"     "$EXT_DIR/extension.js"
+assert_contains "folder with another name: says so"  "$OUT" "Left $EXT_DIR alone"
 rm -rf "$SB"
 
 echo "== release tarball: package-release.sh + install without cargo =="
