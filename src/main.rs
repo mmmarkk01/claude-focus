@@ -5,7 +5,9 @@ mod dbus;
 mod debug_log;
 mod dirs;
 mod doctor;
+mod files;
 mod focus;
+mod hooks_cmd;
 mod notification;
 mod notify;
 mod output;
@@ -89,6 +91,7 @@ fn run(command: Command) -> Result<()> {
         Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
+        Command::Hooks(cmd) => hooks_cmd::run(&cmd)?,
         Command::Update(cmd) => update::run(cmd)?,
         Command::List { json } => sessions::list(json),
         Command::Focus(cmd) => sessions::focus(&cmd)?,
@@ -114,6 +117,8 @@ enum Command {
     },
     Config(config_cmd::ConfigCmd),
     Enable(bool),
+    /// For install.sh and uninstall.sh, so not in the help either.
+    Hooks(hooks_cmd::HooksCmd),
     Update(update::UpdateCmd),
     List {
         json: bool,
@@ -148,6 +153,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "--version" | "-V" => Command::Version,
         "doctor" => Command::Doctor,
         "config" => Command::Config(config_cmd::parse(rest)?),
+        "hooks" => Command::Hooks(hooks_cmd::parse(rest)?),
         "update" => Command::Update(update::parse(rest)?),
         "list" => Command::List {
             json: rest.first().is_some_and(|a| a == "--json"),

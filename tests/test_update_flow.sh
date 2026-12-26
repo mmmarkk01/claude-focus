@@ -13,6 +13,10 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$REPO/scripts/install.sh"
 PASS=0; FAIL=0
 
+# The stub binaries leave the settings to the real one.
+( cd "$REPO" && cargo build --quiet --locked --target-dir target ) || exit 1
+export REAL_BIN="$REPO/target/debug/claude-focus"
+
 ok()  { PASS=$((PASS+1)); echo "  ok   - $1"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL - $1"; }
 assert_contains()     { case "$2" in *"$3"*) ok "$1";; *) bad "$1 (missing: '$3')";; esac; }
@@ -36,6 +40,7 @@ make_sandbox() {
 mkdir -p target/release
 cat > target/release/claude-focus <<'BIN'
 #!/usr/bin/env bash
+[ "$1" = hooks ] && exec "$REAL_BIN" "$@"
 [ "$1" = doctor ] && echo "claude-focus doctor (stub) — DOCTOR RAN"
 exit 0
 BIN
@@ -296,7 +301,7 @@ make_sandbox
 # cargo — independent of where the real cargo lives. type -P bypasses any shell
 # function/alias so the symlinks resolve to actual binaries.
 CLEAN="$SB/cleanbin"; mkdir -p "$CLEAN"
-for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm; do
+for t in bash env sh dirname cp mkdir chmod cmp grep cat mktemp rm; do
   p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$CLEAN/$t"
 done
 cp "$SB/fakebin/gnome-extensions" "$CLEAN/gnome-extensions"   # present; NB: no cargo
@@ -308,16 +313,67 @@ assert_contains "missing cargo names rustup"   "$OUT" "rustup"
 assert_absent   "missing cargo builds nothing" "$BIN_DIR/claude-focus"
 rm -rf "$SB"
 
+# Put the stub binary in place, as an earlier install would have.
+have_binary() {
+  ( cd "$SB" && fakebin/cargo && mkdir -p "$BIN_DIR" && mv target/release/claude-focus "$BIN_DIR/" )
+}
+
 echo "== install.sh --hooks: adds only the missing hooks =="
 make_sandbox
+have_binary
+touch -d @1 "$BIN_DIR/claude-focus"
 mkdir -p "$(dirname "$SETTINGS_FILE")"
 printf '{"hooks":{"Notification":[{"matcher":"*","hooks":[{"type":"command","command":"%s/claude-focus"}]}]}}' "$BIN_DIR" > "$SETTINGS_FILE"
 run_install --hooks
 assert_eq       "--hooks exits 0"                    "$RC" "0"
 assert_eq       "--hooks keeps one Notification hook" "$(hook_count Notification)" "1"
 assert_eq       "--hooks adds the tracking hooks"    "$(hook_count Stop)" "1"
-assert_absent   "--hooks installs no binary"         "$BIN_DIR/claude-focus"
+assert_eq       "--hooks installs no binary"         "$(stat -c %Y "$BIN_DIR/claude-focus")" "1"
 assert_not_contains "--hooks doesn't build"          "$OUT" "Building claude-focus"
+rm -rf "$SB"
+
+echo "== install.sh --hooks: no hooks for a binary that is missing or too old =="
+for old in missing old; do
+  make_sandbox
+  if [ "$old" = old ]; then
+    mkdir -p "$BIN_DIR"
+    printf '#!/usr/bin/env bash\necho "Usage: claude-focus" >&2\n' > "$BIN_DIR/claude-focus"
+    chmod +x "$BIN_DIR/claude-focus"
+  fi
+  run_install --hooks
+  assert_eq       "$old binary: fails"               "$RC" "1"
+  assert_contains "$old binary: says what to do"     "$OUT" "install.sh --bin --hooks"
+  assert_absent   "$old binary: no settings written" "$SETTINGS_FILE"
+  rm -rf "$SB"
+done
+
+echo "== install.sh: a hook for a claude-focus elsewhere is corrected, not joined =="
+make_sandbox
+mkdir -p "$(dirname "$SETTINGS_FILE")"
+printf '{"hooks":{"Notification":[{"hooks":[{"type":"command","command":"/opt/claude-focus"}]}]}}' > "$SETTINGS_FILE"
+chmod 600 "$SETTINGS_FILE"
+before="$(cat "$SETTINGS_FILE")"
+run_install
+assert_eq           "elsewhere: one hook, for this binary"  "$(hook_count Notification)" "1"
+assert_not_contains "elsewhere: old path is gone"           "$(cat "$SETTINGS_FILE")" "/opt/claude-focus"
+assert_eq           "previous settings are backed up"       "$(cat "$SETTINGS_FILE.claude-focus.bak")" "$before"
+assert_eq           "backup is as private as the settings"  "$(stat -c %a "$SETTINGS_FILE.claude-focus.bak")" "600"
+assert_eq           "settings are as private as before"     "$(stat -c %a "$SETTINGS_FILE")" "600"
+run_install
+assert_eq           "nothing to change: backup is kept"     "$(cat "$SETTINGS_FILE.claude-focus.bak")" "$before"
+rm -rf "$SB"
+
+echo "== install.sh: settings.json can be a symlink, and paths can hold quotes =="
+make_sandbox
+SETTINGS_FILE="$SB/it's \"odd\" \\ dir/settings.json"
+mkdir -p "$(dirname "$SETTINGS_FILE")" "$SB/dotfiles"
+echo '{"otherKey": 42}' > "$SB/dotfiles/settings.json"
+ln -s "$SB/dotfiles/settings.json" "$SETTINGS_FILE"
+run_install
+assert_eq       "odd path: exits 0"                  "$RC" "0"
+assert_eq       "symlink stays one"                  "$(readlink "$SETTINGS_FILE")" "$SB/dotfiles/settings.json"
+assert_contains "the file it points at has the hook" "$(cat "$SB/dotfiles/settings.json")" "$BIN_DIR/claude-focus"
+assert_present  "backup is next to the link"         "$SETTINGS_FILE.claude-focus.bak"
 rm -rf "$SB"
 
 echo "== install.sh: no tracking hooks for a Claude Code that would choke on them =="
@@ -332,6 +388,7 @@ for v in "2.1.100 (Claude Code)" "2.0.30 (Claude Code)" "" "command not found"; 
   rm -rf "$SB"
 done
 make_sandbox
+have_binary
 fake_claude "2.2.0 (Claude Code)"
 run_install --hooks
 assert_eq       "2.2.0 gets the tracking hooks"      "$(hook_count PermissionRequest)" "1"
@@ -345,9 +402,10 @@ run_hooks_desktop() {
 }
 make_desktop_sandbox() {
   make_sandbox
+  have_binary
   mkdir -p "$SB/home/.local/bin" "$SB/path"
   local t
-  for t in bash env timeout setsid grep sed head sort python3 mkdir dirname cat id; do
+  for t in bash env timeout setsid grep sed head sort mkdir dirname cat id; do
     ln -s "$(command -v "$t")" "$SB/path/$t"
   done
   printf '#!/usr/bin/env bash\necho "command not found: claude" >&2; exit 127\n' > "$SB/shell"
@@ -396,7 +454,7 @@ mkdir -p "$UH/.cache/claude-focus" && echo '{}' > "$UH/.cache/claude-focus/updat
 mkdir -p "$UH/.local/state/claude-focus" && : > "$UH/.local/state/claude-focus/debug.log"
 OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" PATH="$SB/fakebin:$PATH" bash "$REPO/scripts/uninstall.sh" 2>&1)"; RC=$?
 assert_eq           "uninstall exits 0"                  "$RC" "0"
-assert_contains     "uninstall reports the hooks"        "$OUT" "Notification, SessionStart, UserPromptSubmit"
+assert_contains     "uninstall reports the hooks"        "$OUT" "Removed hooks: SessionStart, Notification, UserPromptSubmit"
 assert_not_contains "no claude-focus hook left"          "$(cat "$UH/.claude/settings.json")" "$UH/.local/bin/claude-focus"
 assert_contains     "unrelated hook kept"                "$(cat "$UH/.claude/settings.json")" "other-tool"
 assert_contains     "hook sharing our entry kept"        "$(cat "$UH/.claude/settings.json")" "shared-entry-tool"
@@ -408,6 +466,50 @@ assert_absent       "uninstall removes the debug log"    "$UH/.local/state/claud
 assert_present      "uninstall keeps the config"         "$UH/.config/claude-focus/config.toml"
 rm -rf "$SB"
 
+echo "== uninstall.sh: deletes nothing when it can't remove the hooks =="
+# From a copy, so that it doesn't find a binary that was built in this repo.
+run_uninstall() {
+  OUT="$(env -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_STATE_HOME XDG_RUNTIME_DIR="$UH/run" HOME="$UH" \
+         PATH="$SB/fakebin:$PATH" bash "$PROJECT_DIR/scripts/uninstall.sh" 2>&1)"; RC=$?
+}
+make_uninstall_sandbox() {
+  make_sandbox
+  UH="$SB/home"; BIN_DIR="$UH/.local/bin"; EXT_DIR="$UH/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
+  SETTINGS_FILE="$UH/.claude/settings.json"
+  mkdir -p "$PROJECT_DIR/scripts" "$UH"
+  cp "$REPO/scripts/uninstall.sh" "$PROJECT_DIR/scripts/"
+  run_install
+  rm -rf "$PROJECT_DIR/target"
+}
+old_binary() { printf '#!/usr/bin/env bash\necho "Usage: claude-focus" >&2\n' > "$BIN_DIR/claude-focus"; }
+make_uninstall_sandbox
+printf '{ this is not valid json ' > "$SETTINGS_FILE"
+run_uninstall
+assert_eq       "broken settings: fails"             "$RC" "1"
+assert_contains "broken settings: says why"          "$OUT" "not valid JSON"
+assert_eq       "broken settings: left as they were" "$(cat "$SETTINGS_FILE")" "{ this is not valid json "
+assert_present  "broken settings: binary kept"       "$BIN_DIR/claude-focus"
+assert_present  "broken settings: extension kept"    "$EXT_DIR/extension.js"
+rm -rf "$SB"
+make_uninstall_sandbox
+old_binary
+run_uninstall
+assert_eq       "old binary: fails"                  "$RC" "1"
+assert_contains "old binary: says what to do"        "$OUT" "scripts/install.sh --bin"
+assert_present  "old binary: kept"                   "$BIN_DIR/claude-focus"
+# The one that comes with a release can do it.
+mkdir -p "$PROJECT_DIR/bin" && ln -s "$REAL_BIN" "$PROJECT_DIR/bin/claude-focus"
+run_uninstall
+assert_eq       "old binary, release's own: exits 0" "$RC" "0"
+assert_not_contains "old binary, release's own: no hook left" "$(cat "$SETTINGS_FILE")" "claude-focus"
+assert_absent   "old binary, release's own: removed" "$BIN_DIR/claude-focus"
+# Nothing is left to remove, and no binary to do it with.
+rm -r "$PROJECT_DIR/bin"
+run_uninstall
+assert_eq       "uninstalling twice: exits 0"        "$RC" "0"
+assert_contains "uninstalling twice: says so"        "$OUT" "Hook not found, skipping"
+rm -rf "$SB"
+
 echo "== release tarball: package-release.sh + install without cargo =="
 RB="$(mktemp -d)"
 cat > "$RB/fake-bin" <<'BIN'
@@ -415,6 +517,7 @@ cat > "$RB/fake-bin" <<'BIN'
 case "$1" in
   --version) echo "claude-focus fake" ;;
   doctor) echo "claude-focus doctor (stub) — DOCTOR RAN" ;;
+  hooks) exec "$REAL_BIN" "$@" ;;
 esac
 exit 0
 BIN
@@ -450,7 +553,7 @@ assert_absent   "crate without a license text: no tarball" "$RB/bare-dist"
 
 # Install from the unpacked tarball with no cargo anywhere on PATH.
 RCLEAN="$RB/cleanbin"; mkdir -p "$RCLEAN"
-for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+for t in bash env sh dirname cp mkdir chmod cmp grep cat mktemp rm mv uname; do
   p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$RCLEAN/$t"
 done
 RH="$RB/home"; mkdir -p "$RH"
@@ -482,7 +585,7 @@ rm -rf "$RB"
 echo "== install.sh: sound-player preflight accepts any supported player =="
 make_sandbox
 SCLEAN="$SB/soundbin"; mkdir -p "$SCLEAN"
-for t in bash env sh dirname cp mkdir chmod cmp python3 grep cat mktemp rm mv uname; do
+for t in bash env sh dirname cp mkdir chmod cmp grep cat mktemp rm mv uname; do
   p="$(type -P "$t" 2>/dev/null || true)"; [ -n "$p" ] && ln -sf "$p" "$SCLEAN/$t"
 done
 cp "$SB/fakebin/cargo" "$SB/fakebin/gnome-extensions" "$SCLEAN/"

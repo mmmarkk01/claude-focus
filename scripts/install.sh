@@ -153,95 +153,16 @@ tracking_supported() {
 
 do_hook() {
     echo "==> Merging hooks into Claude Code settings..."
-    mkdir -p "$(dirname "$SETTINGS_FILE")"
-
-    local tracking=0
-    if tracking_supported; then tracking=1; fi
-
-    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" TRACKING="$tracking" python3 - <<'PY'
-import json, os, stat, tempfile
-settings_file = os.environ['SETTINGS_FILE']
-hook_command = os.path.join(os.environ['BIN_DIR'], 'claude-focus')
-
-settings = {}
-if os.path.exists(settings_file):
-    try:
-        with open(settings_file) as f:
-            settings = json.load(f)
-    except (ValueError, OSError) as e:
-        raise SystemExit(
-            "    ERROR: %s is not valid JSON (%s).\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % (settings_file, e)
-        )
-    if not isinstance(settings, dict):
-        raise SystemExit(
-            "    ERROR: %s is valid JSON but not a JSON object.\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % settings_file
-        )
-
-changed = False
-
-
-def ensure_hook(event, with_matcher=False, timeout=None):
-    global changed
-    entries = settings.setdefault('hooks', {}).setdefault(event, [])
-    if not isinstance(entries, list):
-        raise SystemExit(
-            "    ERROR: %s has a non-list hooks.%s.\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % (settings_file, event)
-        )
-    present = any(
-        any(h.get('command') == hook_command for h in entry.get('hooks', []))
-        for entry in entries
-    )
-    if present:
-        print('    %s hook already present, skipping' % event)
-        return
-    hook = {'type': 'command', 'command': hook_command}
-    if timeout:
-        hook['timeout'] = timeout
-    entry = {'hooks': [hook]}
-    if with_matcher:
-        entry['matcher'] = '*'
-    entries.append(entry)
-    print('    %s hook added' % event)
-    changed = True
-
-
-ensure_hook('Notification', with_matcher=True)
-ensure_hook('SessionStart')
-# These tell which sessions are waiting (TRACKING_EVENTS in src/sessions.rs).
-# They take milliseconds; the timeout is so that they can never hold up Claude.
-if os.environ['TRACKING'] == '1':
-    for event in ('UserPromptSubmit', 'PermissionRequest', 'PostToolUse',
-                  'PostToolUseFailure', 'PostToolBatch', 'Stop', 'SubagentStop',
-                  'Interrupt', 'SessionEnd'):
-        ensure_hook(event, timeout=5)
-
-if changed:
-    # Atomic write: temp file in the same dir + os.replace, so a crash never
-    # truncates the user's Claude settings.
-    d = os.path.dirname(settings_file) or '.'
-    fd, tmp = tempfile.mkstemp(dir=d, prefix='.settings.', suffix='.tmp')
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(settings, f, indent=2)
-        # mkstemp creates 0600; preserve the original file's mode so the merge
-        # doesn't silently downgrade an existing settings.json's permissions.
-        if os.path.exists(settings_file):
-            os.chmod(tmp, stat.S_IMODE(os.stat(settings_file).st_mode))
-        os.replace(tmp, settings_file)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
-    print('    Wrote', settings_file)
-else:
-    print('    No settings changes needed')
-PY
+    local bin="$BIN_DIR/claude-focus" tracking=()
+    # Without this, Claude Code would run something that isn't there. A version
+    # that doesn't know the command shows its help and exits 0.
+    if [[ "$("$bin" hooks 2>&1)" != *"hooks install"* ]]; then
+        echo "    ERROR: there is no claude-focus in $BIN_DIR, or it's older than this script." >&2
+        echo "    Install it too: install.sh --bin --hooks" >&2
+        exit 1
+    fi
+    if tracking_supported; then tracking=(--tracking); fi
+    "$bin" hooks install "${tracking[@]}" "$SETTINGS_FILE" "$bin"
 }
 
 do_enable() {

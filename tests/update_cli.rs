@@ -23,7 +23,11 @@ impl Fake {
         let fake_bin = root.join("fake-claude-focus");
         std::fs::write(
             &fake_bin,
-            format!("#!/usr/bin/env bash\necho \"claude-focus {version} (fake)\"\nexit 0\n"),
+            // It leaves the settings to the real one.
+            format!(
+                "#!/usr/bin/env bash\n[ \"$1\" = hooks ] && exec {BIN:?} \"$@\"\n\
+                 echo \"claude-focus {version} (fake)\"\nexit 0\n"
+            ),
         )
         .unwrap();
         make_executable(&fake_bin);
