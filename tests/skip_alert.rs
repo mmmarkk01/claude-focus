@@ -280,6 +280,29 @@ fn an_extension_that_answers_is_asked_once() {
 }
 
 #[test]
+fn a_type_can_alert_during_do_not_disturb() {
+    let sent = |name: &str, settings: &str| {
+        let mut cmd = alerter(name, DND_ON);
+        let config = root_dir(name).join("config/claude-focus/config.toml");
+        std::fs::write(config, format!("mode = \"notify-only\"\n{settings}")).unwrap();
+        assert!(run(&mut cmd, PAYLOAD));
+        let sent = banner_sent(name);
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        sent
+    };
+    let own = "[notify.permission_prompt]\nignore_dnd = true\n";
+    assert!(!sent("dnd-kept", ""));
+    assert!(sent("dnd-ignored", own));
+    // GNOME wouldn't show it.
+    assert!(!sent("dnd-normal", &format!("{own}urgency = \"normal\"\n")));
+    // The stub `date` says that it's 12:00.
+    assert!(!sent(
+        "dnd-quiet",
+        &format!("quiet_hours = \"11:00-13:00\"\n{own}")
+    ));
+}
+
+#[test]
 fn a_hung_do_not_disturb_check_delays_the_alert_by_about_a_second() {
     let cmd = alerter("dnd-hung", &hang("dnd-hung"));
     common::with_extension(&root_dir("dnd-hung"), RAISED);

@@ -142,12 +142,27 @@ fn check_settings(config: &Config, current_desktop: Option<&str>) -> Vec<Check> 
             ),
             None => Check::fail("sound file set", "set sound_file or play_sound=false"),
         });
+        for (notification_type, own) in &config.notify {
+            if own.sound.is_none() || !config.alerts_for(notification_type) {
+                continue;
+            }
+            if let Some(file) = config.sound_for(notification_type) {
+                checks.push(Check::fail_unless(
+                    Path::new(file).exists(),
+                    &format!("sound file for {notification_type} exists"),
+                    &format!("set notify.{notification_type}.sound to a real path or \"none\""),
+                ));
+            }
+        }
     }
     for e in config.notify_types_errors() {
         checks.push(Check::warn(
             "notify_types has an unknown name",
             e.to_string(),
         ));
+    }
+    for e in config.notify_errors() {
+        checks.push(Check::warn("a [notify] setting is ignored", e.to_string()));
     }
     if let Some(e) = config.quiet_hours_error() {
         checks.push(Check::warn(

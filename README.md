@@ -85,7 +85,7 @@ Change the delay with `alert_delay_ms`, for example `claude-focus config set ale
 
 With several sessions, or one that asks for one thing after another, alerts can follow each other quickly. The first one does everything: it raises the window, shows the banner and plays the sound. For 10 seconds after that, other alerts of the same type only show their banner, so they don't pull you to another window while you answer the first. A permission prompt isn't held back by an alert that Claude has finished, or the other way around.
 
-Every alert still gives a sign. Where no banner would show, with `mode = "focus-only"`, Do Not Disturb or quiet hours, it raises the window as before (if `mode` includes focus).
+Every alert still gives a sign. Where no banner would show, with `mode = "focus-only"`, Do Not Disturb, quiet hours or urgency `"low"`, it raises the window as before (if `mode` includes focus).
 
 Change the time with `alert_interval_ms`, for example `claude-focus config set alert_interval_ms 30000`. With `0`, every alert does everything.
 
@@ -116,7 +116,7 @@ Two settings: `waiting_list` turns the menu off, `waiting_details` hides the com
 - **Click the tile** to turn claude-focus on or off. While it's on, a small target icon shows in the top bar.
 - **Click the arrow** for the mode (Focus + notify / Focus only / Notify only), *Play sound*, *Send test notification*, and *Claude Focus Settings…*.
 
-**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file; *Diagnostics* has a test button, the `claude-focus doctor` results and the [debug log](#debug-log).
+**Settings window.** Open it from the tile's menu or the Extensions app (`gnome-extensions prefs focus-by-pid@claude.local`). The *General* tab has every option in the config file, except the [settings per type](#settings-per-type); *Diagnostics* has a test button, the `claude-focus doctor` results and the [debug log](#debug-log).
 
 **Command line.** The UI drives these same commands, so they work over SSH or without GNOME:
 
@@ -477,6 +477,22 @@ check_for_updates = true
 # Write down what every alert does and why, for when one doesn't come. The log is
 # ~/.local/state/claude-focus/debug.log. It leaves out what Claude asks or says.
 debug_log = false
+
+# Settings for one type of notification, instead of the ones above or its own
+# banner. Whether it alerts at all is up to notify_types. Keep these at the end:
+# what comes after a [notify.…] line belongs to it.
+#
+# urgency: "low" (GNOME shows no banner, only an entry in its list), "normal", or
+#   "critical" (stays until you close it, also over a fullscreen window)
+# title: the project's name still comes after it
+# sound: a file, or "none". play_sound = false turns this off too
+# ignore_dnd: alert during Do Not Disturb too. Needs urgency = "critical"
+#
+# [notify.permission_prompt]
+# urgency = "critical"
+# title = "Claude needs you"
+# sound = "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+# ignore_dnd = true
 ```
 
 ### Options
@@ -496,6 +512,7 @@ debug_log = false
 | `check_for_updates` | `true` / `false` | `true` | Let the Quick Settings tile check GitHub for a newer release (about every 6 hours) |
 | `debug_log` | `true` / `false` | `false` | Keep a [debug log](#debug-log) of what every alert does and why |
 | `quiet_hours` | `"HH:MM-HH:MM"` or unset | unset | Suppress banner + sound during this local-time window (auto-focus still runs, when `mode` includes focus); may wrap past midnight |
+| `[notify.<type>]` | Table | none | [Settings for one type](#settings-per-type) of notification |
 
 ### Notification Types
 
@@ -506,7 +523,34 @@ debug_log = false
 | `elicitation_dialog` | An MCP server asks you for input |
 | `auth_success` | Authentication completed |
 
-Permission prompts fire as **critical** (persistent) notifications so they cut through; the other types fire as **normal**.
+Permission prompts fire as **critical** (persistent) notifications so they cut through; the other types fire as **normal**. You can [change that](#settings-per-type).
+
+### Settings per type
+
+Each type can have its own urgency, title and sound:
+
+```bash
+# Get permission prompts during Do Not Disturb too
+claude-focus config set notify.permission_prompt.ignore_dnd true
+
+# Another sound for permission prompts, and none when Claude has finished
+claude-focus config set play_sound true
+claude-focus config set notify.permission_prompt.sound /usr/share/sounds/freedesktop/stereo/dialog-warning.oga
+claude-focus config set notify.idle_prompt.sound none
+
+# Back to the default, and see the result
+claude-focus config unset notify.idle_prompt.sound
+claude-focus test permission_prompt
+```
+
+| Setting | Values | Without it |
+|---|---|---|
+| `urgency` | `"low"`: GNOME shows no banner, only an entry in its list of notifications. `"normal"`: a banner, but not over a fullscreen window. `"critical"`: always a banner, which stays until you close it | `"critical"` for `permission_prompt`, else `"normal"` |
+| `title` | Text. The project's name still comes after it | The type's own title, like "Claude Code — Permission Required" |
+| `sound` | File path, or `"none"`. With `play_sound = false` there is no sound at all | `sound_file` |
+| `ignore_dnd` | `true`: alert during Do Not Disturb too. Only with urgency `"critical"`, since GNOME shows no other banners then. Quiet hours still count | `false` |
+
+These settings don't turn alerts for a type on: `notify_types` does that. They aren't in the settings window yet. In the file, put them at the end, as in the example [above](#configuration): what comes after a `[notify.…]` line belongs to that type. `claude-focus doctor` and the settings window warn about a setting that ended up there by mistake.
 
 ### Available Sounds
 
@@ -592,7 +636,8 @@ To log a single session, or when the config file itself is broken, start Claude 
 
 **No notification popup?**
 - Test `notify-send` directly: `notify-send "Test" "Hello"`
-- claude-focus **respects** GNOME Do Not Disturb: while DND is on, banners and sound are suppressed (auto-focus still works, when `mode` includes focus). Turn DND off, or check `quiet_hours` in your config, if you expect a banner and see none.
+- claude-focus **respects** GNOME Do Not Disturb: while DND is on, banners and sound are suppressed (auto-focus still works, when `mode` includes focus). Turn DND off, or check `quiet_hours` in your config, if you expect a banner and see none. To get some alerts during DND, use [`ignore_dnd`](#settings-per-type).
+- With urgency `"low"`, GNOME only adds it to its list of notifications
 
 **Auto-focus not working?**
 - Log out and back in after installing (required to load the GNOME Shell extension)
