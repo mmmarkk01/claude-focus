@@ -48,6 +48,7 @@ With `mode = both`, you get no banner, sound or flashing border when the window 
 front is the one that has the mark: you're already looking at the session. If you
 look away from a prompt without answering it, Claude Code's own notification,
 about 6 seconds after the prompt opened, still alerts you. `test` always alerts.
+You do get an alert while the screen is locked or GNOME's overview is open.
 
 When claude-focus isn't sure, you get the alert:
 

@@ -163,6 +163,7 @@ export default class FocusByPidExtension extends Extension {
     _watchedPath = null;
     _state = {status: 'missing'};
     _updateTimer = 0;
+    _refocus = 0;
 
     enable() {
         this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
@@ -195,6 +196,7 @@ export default class FocusByPidExtension extends Extension {
     disable() {
         this._disableUi();
         this._highlights.clear();
+        this._cancelRefocus();
         if (this._impl) {
             this._impl.unexport();
             this._impl = null;
@@ -382,7 +384,7 @@ export default class FocusByPidExtension extends Extension {
         // drops the banner on that answer (4.3b), and with a guess the
         // session may live in another window, or in a background tab of this
         // one.
-        if (global.display.get_focus_window() === win)
+        if (this._isInFront(win))
             return [true, certain];
 
         this.raise(win, duration_ms);
@@ -393,7 +395,13 @@ export default class FocusByPidExtension extends Extension {
     // the window if not. Without a PID, as a match by that is never certain.
     IsSessionFocused(marker) {
         const {win, certain} = resolveWindow(this.windows(), marker, 0);
-        return certain && global.display.get_focus_window() === win;
+        return certain && this._isInFront(win);
+    }
+
+    // Whether the user has `win` in front and types in it. In the overview it can
+    // still have the focus, but what the user types goes to the search there.
+    _isInFront(win) {
+        return global.display.get_focus_window() === win && !Main.overview.visible;
     }
 
     windows() {
@@ -409,6 +417,9 @@ export default class FocusByPidExtension extends Extension {
 
     // Go to `win`, on whichever workspace it is, and flash its border.
     raise(win, duration_ms) {
+        this._cancelRefocus();
+        if (Main.overview.visible)
+            this._refocusAfterOverview(win);
         const workspace = win.get_workspace();
         const activeWorkspace = global.workspace_manager.get_active_workspace();
         if (workspace && workspace !== activeWorkspace) {
@@ -416,6 +427,33 @@ export default class FocusByPidExtension extends Extension {
         }
         Main.activateWindow(win);
         this._highlights.flash(win, duration_ms || 3000);
+    }
+
+    // Going to `win` closes the overview. If another window opened while that was
+    // open, GNOME gives it the focus once the overview has closed: right after
+    // logging in, that can be any program that starts by itself. So go to `win`
+    // again after that.
+    _refocusAfterOverview(win) {
+        Main.overview.connectObject('hidden', () => {
+            Main.overview.disconnectObject(this);
+            // GNOME does it right after this signal.
+            this._refocus = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._refocus = 0;
+                // `win` may have closed meanwhile, or the user went back to the overview.
+                if (this.windows().includes(win) && !Main.overview.visible &&
+                    !this._isInFront(win))
+                    Main.activateWindow(win);
+                return GLib.SOURCE_REMOVE;
+            });
+        }, this);
+    }
+
+    _cancelRefocus() {
+        Main.overview.disconnectObject(this);
+        if (this._refocus) {
+            GLib.source_remove(this._refocus);
+            this._refocus = 0;
+        }
     }
 
     // Whether `pid` is a running terminal emulator, going by its process name.
