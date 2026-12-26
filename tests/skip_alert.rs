@@ -84,7 +84,9 @@ fn command(name: &str, gsettings: &str) -> Command {
     let _ = std::fs::remove_dir_all(&root);
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir_all(root.join("config/claude-focus")).unwrap();
+    for dir in ["config/claude-focus", "run"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
     std::fs::write(
         root.join("config/claude-focus/config.toml"),
         "mode = \"both\"\nplay_sound = false\n",
@@ -100,6 +102,7 @@ fn command(name: &str, gsettings: &str) -> Command {
     cmd.env_clear()
         .env("HOME", &root)
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_CURRENT_DESKTOP", "GNOME")
         .env("DBUS_SESSION_BUS_ADDRESS", common::address(&root))
         .env("PATH", &bin);
@@ -335,8 +338,7 @@ fn going_to_a_session_shows_its_tmux_pane() {
     let name = "tmux-show";
     let root = root_dir(name);
     let mut cmd = command(name, DND_OFF);
-    cmd.args(["focus", "50613d2b", "--target"])
-        .env("XDG_RUNTIME_DIR", root.join("run"));
+    cmd.args(["focus", "50613d2b", "--target"]);
     wait_in_tmux(&root);
     let asked = root.join("asked");
     // What tmux is asked to do when its only client shows `session`.
@@ -435,6 +437,12 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let hook = alerter(name, DND_OFF);
     let calls = common::with_extension(&root, RAISED);
     wait_in_tmux(&root);
+    // The second alert must look for the window too.
+    std::fs::write(
+        root.join("config/claude-focus/config.toml"),
+        "alert_interval_ms = 0\n",
+    )
+    .unwrap();
 
     // These wait until their input is closed.
     let mut terminals = ["foot", "xterm"].map(|terminal| {

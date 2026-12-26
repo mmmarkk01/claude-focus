@@ -15,10 +15,13 @@ fn run_hook(payload: &str) -> (bool, String) {
     // Only ever read, so shared; see `exits_zero` in smoke.rs.
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("session-start-home");
     std::fs::create_dir_all(&home).expect("create test HOME");
+    let runtime = Path::new(env!("CARGO_TARGET_TMPDIR")).join("session-start-runtime");
+    std::fs::create_dir_all(&runtime).expect("create test XDG_RUNTIME_DIR");
 
     let mut child = Command::new(BIN)
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove("CLAUDE_FOCUS_DEBUG")
         .env("PATH", "")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")

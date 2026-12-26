@@ -427,7 +427,7 @@ fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<Waiting<'_
 /// `$XDG_RUNTIME_DIR/claude-focus`, or the same under `/run/user/<uid>` when
 /// the variable is missing. `None` without a private runtime directory; we
 /// don't fall back to a shared one like /tmp.
-fn base_dir() -> Option<PathBuf> {
+pub fn base_dir() -> Option<PathBuf> {
     let dir = match dirs::from_env("XDG_RUNTIME_DIR") {
         Some(dir) => dir,
         None => {
@@ -436,7 +436,7 @@ fn base_dir() -> Option<PathBuf> {
         }
     };
     if !dir.is_absolute() || !dir.is_dir() {
-        debug!("sessions aren't tracked: there is no folder {dir:?}");
+        debug!("sessions and alerts aren't tracked: there is no folder {dir:?}");
         return None;
     }
     Some(dir.join("claude-focus"))
@@ -481,22 +481,22 @@ fn write_session(base: &Path, path: &Path, s: &Session) -> std::io::Result<()> {
     result
 }
 
-/// Hold the lock that hooks take to change a session: a subagent's and the main
-/// session's can run at the same time. Gives up after a moment, since losing an
+/// Hold the lock that hooks take to change a file in `base`: a subagent's and the
+/// main session's can run at the same time. Gives up after a moment, since losing an
 /// update beats holding up Claude.
-fn lock(base: &Path) -> Option<fs::File> {
+pub fn lock(base: &Path) -> Option<fs::File> {
     let f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(base.join("lock"))
-        .inspect_err(|e| debug!("can't open the lock on the sessions: {e}"))
+        .inspect_err(|e| debug!("can't open the lock on {base:?}: {e}"))
         .ok()?;
     let deadline = Instant::now() + Duration::from_millis(300);
     while let Err(e) = f.try_lock() {
         if Instant::now() >= deadline {
-            debug!("going on without the lock on the sessions: {e}");
+            debug!("going on without the lock on {base:?}: {e}");
             return None;
         }
         std::thread::sleep(Duration::from_millis(2));

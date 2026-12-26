@@ -43,6 +43,8 @@ pub struct Config {
     /// alert. Claude Code's own Notification comes about 6 s after it opened;
     /// with a longer delay than that, we alert on the Notification.
     pub alert_delay_ms: u32,
+    /// Within this time of an alert, the next one of its type is only a banner.
+    pub alert_interval_ms: u32,
     pub play_sound: bool,
     pub sound_file: Option<String>,
     /// As the user wrote it. `quiet_window` is what it means.
@@ -74,6 +76,7 @@ impl Default for Config {
             ],
             notification_timeout_ms: 5000,
             alert_delay_ms: 1000,
+            alert_interval_ms: 10_000,
             play_sound: false,
             sound_file: Some("/usr/share/sounds/freedesktop/stereo/bell.oga".into()),
             quiet_hours: None,

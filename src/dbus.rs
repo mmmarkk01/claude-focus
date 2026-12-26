@@ -90,7 +90,7 @@ async fn call<R: DeserializeOwned + Type>(
 }
 
 /// Whether a call failed because the running extension has no such method, i.e.
-/// it predates `HighlightBySession`. GNOME Shell gives the same error when the
+/// it is older than that. GNOME Shell gives the same error when the
 /// extension isn't loaded at all; retrying then fails too, but at once. Other
 /// failures, such as a timeout, don't qualify: the Shell may still run the first
 /// call late, and both would act.
@@ -120,22 +120,40 @@ fn legacy_outcome(found: bool) -> FocusOutcome {
 /// Ask the extension to raise a window: `HighlightBySession(marker, pid,
 /// duration_ms)`, or `HighlightByPid(pid, duration_ms)` if it is too old for that.
 async fn highlight(
-    marker: String,
+    bus: &Connection,
+    marker: &str,
     pid: Option<u32>,
     duration_ms: u32,
 ) -> zbus::Result<FocusOutcome> {
-    let bus = session_bus().await?;
     let args = (marker, pid.unwrap_or(0), duration_ms);
-    match (call(&bus, IFACE, "HighlightBySession", &args).await, pid) {
+    match (call(bus, IFACE, "HighlightBySession", &args).await, pid) {
         (Ok(reply), _) => Ok(session_outcome(reply)),
         // Without a PID there is nothing to ask the old method.
         (Err(e), Some(pid)) if is_unknown_method(&e) => {
             debug!("the extension is old or not loaded, so asking by PID: {e}");
-            call(&bus, IFACE, "HighlightByPid", &(pid, duration_ms))
+            call(bus, IFACE, "HighlightByPid", &(pid, duration_ms))
                 .await
                 .map(legacy_outcome)
         }
         (Err(e), _) => Err(e),
+    }
+}
+
+/// Ask the extension whether the window whose title has `marker` is focused:
+/// `IsSessionFocused(marker)`. If it is too old for that, `highlight` finds out.
+async fn is_focused(
+    bus: &Connection,
+    marker: &str,
+    pid: Option<u32>,
+    duration_ms: u32,
+) -> zbus::Result<bool> {
+    match call(bus, IFACE, "IsSessionFocused", &marker).await {
+        Err(e) if is_unknown_method(&e) => {
+            debug!("the extension is old or not loaded, so it can only raise the window: {e}");
+            let outcome = highlight(bus, marker, pid, duration_ms).await?;
+            Ok(outcome == FocusOutcome::AlreadyFocused)
+        }
+        answer => answer,
     }
 }
 
@@ -152,13 +170,30 @@ impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
         let marker = target.session_marker.clone().unwrap_or_default();
         let (pid, duration_ms) = (target.pid, target.duration_ms);
-        match Pending::start(CALL_LIMIT, highlight(marker, pid, duration_ms)).wait() {
-            Some(Ok(outcome)) => return outcome,
-            Some(Err(e)) => debug!("asking the extension failed: {e}"),
-            None => debug!("the extension didn't answer within {CALL_LIMIT:?}"),
-        }
-        FocusOutcome::Unavailable
+        ask(async move { highlight(&session_bus().await?, &marker, pid, duration_ms).await })
+            .unwrap_or(FocusOutcome::Unavailable)
     }
+
+    fn is_focused(&self, target: &FocusTarget) -> bool {
+        let Some(marker) = target.session_marker.clone() else {
+            return false;
+        };
+        let (pid, duration_ms) = (target.pid, target.duration_ms);
+        ask(async move { is_focused(&session_bus().await?, &marker, pid, duration_ms).await })
+            .unwrap_or(false)
+    }
+}
+
+/// The extension's answer. `None` when there is none in time.
+fn ask<T: Send + 'static>(
+    question: impl Future<Output = zbus::Result<T>> + Send + 'static,
+) -> Option<T> {
+    match Pending::start(CALL_LIMIT, question).wait() {
+        Some(Ok(answer)) => return Some(answer),
+        Some(Err(e)) => debug!("asking the extension failed: {e}"),
+        None => debug!("the extension didn't answer within {CALL_LIMIT:?}"),
+    }
+    None
 }
 
 /// The introspection XML of the extension's object, whether or not the extension

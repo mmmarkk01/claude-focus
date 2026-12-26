@@ -35,6 +35,10 @@ const IFACE_XML = `
       <arg type="b" direction="out" name="found"/>
       <arg type="b" direction="out" name="already_focused"/>
     </method>
+    <method name="IsSessionFocused">
+      <arg type="s" direction="in" name="marker"/>
+      <arg type="b" direction="out" name="focused"/>
+    </method>
     <method name="ExtensionVersion">
       <arg type="u" direction="out" name="version"/>
     </method>
@@ -383,6 +387,13 @@ export default class FocusByPidExtension extends Extension {
 
         this.raise(win, duration_ms);
         return [true, false];
+    }
+
+    // Whether HighlightBySession would say "already focused", without raising
+    // the window if not. Without a PID, as a match by that is never certain.
+    IsSessionFocused(marker) {
+        const {win, certain} = resolveWindow(this.windows(), marker, 0);
+        return certain && global.display.get_focus_window() === win;
     }
 
     windows() {

@@ -14,6 +14,7 @@ mod quiet_hours;
 mod sessions;
 mod subprocess;
 mod text;
+mod throttle;
 mod title;
 mod update;
 
@@ -409,13 +410,20 @@ fn dispatch(
         std::env::var_os("XDG_SESSION_TYPE")
     );
 
+    // Right after another alert a banner will do. With focus-only there is none.
+    let interval = Duration::from_millis(config.alert_interval_ms.into());
+    let banner_only = should_notify && !force && !throttle::claim(notification_type, interval);
+    if banner_only {
+        debug!("the last alert of this type was less than {interval:?} ago: only a banner");
+    }
+
     // Runs alongside the search for the window below, which can take a while.
     // `test` always alerts, so it doesn't ask.
     let dnd = (should_notify && !force).then(notify::DndCheck::start);
+    // Returns whether there is a banner now.
     let alert = || {
-        if should_notify {
-            notify::send_notification(notification_type, message, cwd, config, dnd);
-        }
+        should_notify
+            && notify::send_notification(notification_type, message, cwd, config, dnd, !banner_only)
     };
     if !should_focus {
         alert();
@@ -427,28 +435,46 @@ fn dispatch(
     // drop the alert. Extensions before v7 can still answer "already focused" to
     // one (#68).
     let may_drop_alert = should_notify && session_marker.is_some();
+    let target = || focus::FocusTarget {
+        // Asks tmux, which can be slow to answer.
+        pid: process_tree::terminal_pid_from(pid),
+        session_marker: session_marker.clone(),
+        duration_ms: config.notification_timeout_ms,
+    };
     let raise = || {
-        let target = focus::FocusTarget {
-            // Asks tmux, which can be slow to answer.
-            pid: process_tree::terminal_pid_from(pid),
-            session_marker,
-            duration_ms: config.notification_timeout_ms,
-        };
+        let target = target();
         let outcome = focus::detect_focuser().focus(&target);
         debug!("asked for the window of {target:?}: {outcome:?}");
         outcome
     };
 
     if may_drop_alert {
-        // The title can't tell which tmux window is showing, so ask tmux as well.
-        let suppress =
-            focus::focus_suppresses_notify(&raise(), force) && process_tree::tmux_pane_is_showing();
-        if suppress {
-            debug!("no alert: the user is looking at the session");
+        let focused = if banner_only {
+            let focused = focus::detect_focuser().is_focused(&target());
+            debug!("asked whether the session's window is focused: {focused}");
+            focused
         } else {
-            alert();
+            focus::focus_suppresses_notify(&raise(), force)
+        };
+        // The title can't tell which tmux window is showing, so ask tmux as well.
+        if focused && process_tree::tmux_pane_is_showing() {
+            debug!("no alert: the user is looking at the session");
+            if !banner_only {
+                throttle::unclaim(notification_type);
+            }
+            return false;
         }
-        return !suppress;
+        if !banner_only {
+            alert();
+            return true;
+        }
+    }
+    if banner_only {
+        // Do Not Disturb and quiet hours leave the window as the only sign.
+        if !alert() {
+            raise();
+        }
+        return true;
     }
 
     // The outcome doesn't matter, so don't let it hold up the alert.

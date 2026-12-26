@@ -17,6 +17,10 @@ notification_timeout_ms = 5000
 # notification, about 6 seconds. Needs waiting_list = true.
 alert_delay_ms = 1000
 
+# After an alert, others of the same type only show a banner for this long (ms):
+# they don't raise the window or play the sound again. 0 = every alert does.
+alert_interval_ms = 10000
+
 # Sound alert
 play_sound = false
 sound_file = "/usr/share/sounds/freedesktop/stereo/bell.oga"
