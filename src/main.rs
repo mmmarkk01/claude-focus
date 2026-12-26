@@ -107,7 +107,7 @@ fn run(command: Command) -> Result<()> {
         Command::Focus(cmd) => sessions::focus(&cmd)?,
         Command::Version => outln!("claude-focus {}", env!("CARGO_PKG_VERSION")),
         Command::Test(only) => run_test(only),
-        Command::Doctor => doctor::run(),
+        Command::Doctor { json } => doctor::run(json)?,
         Command::Help => print_help(),
     }
     Ok(())
@@ -143,7 +143,9 @@ enum Command {
     Focus(sessions::FocusCmd),
     Version,
     Test(Option<NotificationType>),
-    Doctor,
+    Doctor {
+        json: bool,
+    },
     Help,
 }
 
@@ -176,7 +178,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
             Err(_) => Command::Help,
         },
         "--version" | "-V" => Command::Version,
-        "doctor" => Command::Doctor,
+        "doctor" => Command::Doctor {
+            json: rest.first().is_some_and(|a| a == "--json"),
+        },
         "config" => Command::Config(config_cmd::parse(rest)?),
         "hooks" => Command::Hooks(hooks_cmd::parse(rest)?),
         "update" => Command::Update(update::parse(rest)?),
@@ -197,7 +201,7 @@ fn print_help() {
          Usage:\n  \
          claude-focus            Run as a Claude Code Notification hook (reads JSON on stdin)\n  \
          claude-focus test [t]   Fire synthetic notification(s) through the real focus+notify path\n  \
-         claude-focus doctor     Check deps, config, desktop, extension, and hook registration\n  \
+         claude-focus doctor     Check deps, config, desktop, extension, and hook registration (`--json` for scripts)\n  \
          claude-focus list       Show the sessions that are waiting for you (`--json` for scripts)\n  \
          claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
@@ -543,7 +547,8 @@ mod tests {
             (&["hook"], Command::Hook),
             (&["--version"], Command::Version),
             (&["-V"], Command::Version),
-            (&["doctor"], Command::Doctor),
+            (&["doctor"], Command::Doctor { json: false }),
+            (&["doctor", "--json"], Command::Doctor { json: true }),
             (&["on"], Command::Enable(true)),
             (&["off"], Command::Enable(false)),
             (&["list"], Command::List { json: false }),

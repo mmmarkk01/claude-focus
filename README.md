@@ -638,6 +638,8 @@ This takes its hooks out of Claude Code settings first, and stops if it can't. T
 
 Start with `claude-focus doctor`. It checks what alerts use in your `mode` and on your desktop: nothing about notifications and sound with `focus-only`, nothing about auto-focus with `notify-only`, and nothing about the GNOME extension outside GNOME. If it finds nothing, the debug log tells what happened.
 
+For scripts, `claude-focus doctor --json` prints the same checks as JSON. Both exit with 1 if a check fails, but not for a warning.
+
 ### Debug log
 
 Turn on *Keep a debug log* in Settings ▸ Diagnostics, or run `claude-focus config set debug_log true`. It works at once, also for sessions that are already open. Wait for the alert that goes wrong, then read `~/.local/state/claude-focus/debug.log` (or the same under `$XDG_STATE_HOME`):

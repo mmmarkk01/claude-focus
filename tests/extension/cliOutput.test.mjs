@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {URL} from 'node:url';
-import {REQUIRED_API, parseDoctor, stateOf} from '../../extension/cliOutput.js';
+import {REQUIRED_API, doctorRows, stateOf} from '../../extension/cliOutput.js';
 
 // What `run` in cli.js returns once the binary has finished.
 const finished = (stdout, ok = true) => ({ok, missing: false, stdout, stderr: ''});
@@ -39,43 +39,31 @@ test('a failed run is "outdated", whatever it printed', () => {
     assert.deepEqual(stateOf(settings({api: REQUIRED_API + 1}, false)), {status: 'outdated'});
 });
 
-test('doctor lines become rows, with the fix or note of the line above', () => {
-    const stdout = [
-        'claude-focus doctor',
-        '',
-        '  [PASS] config parses',
-        '  [FAIL] notify-send on PATH',
-        '         fix: install libnotify-bin',
-        '  [WARN] claude-focus is on',
-        "         it's switched off",
-        '',
-    ].join('\n');
-    assert.deepEqual(parseDoctor(stdout), [
-        {level: 'PASS', label: 'config parses', note: ''},
-        {level: 'FAIL', label: 'notify-send on PATH', note: 'Fix: install libnotify-bin'},
-        {level: 'WARN', label: 'claude-focus is on', note: "it's switched off"},
+test('the health check shows what doctor says, with each fix or note', () => {
+    // tests/doctor.rs checks that doctor prints exactly this.
+    const answer = JSON.parse(readFileSync(new URL('doctor.json', import.meta.url), 'utf8'));
+    assert.deepEqual(doctorRows(answer), [
+        {
+            level: 'fail',
+            label: 'config parses',
+            // Without the lines after it, which show where in the file.
+            note: 'Fix: fix the TOML error: TOML parse error at line 2, column 8: ' +
+                'unknown variant `loud`, expected one of `both`, `focus-only`, `notify-only`',
+        },
+        {level: 'pass', label: 'claude-focus is on', note: ''},
+        {level: 'fail', label: 'notify-send on PATH', note: 'Fix: install libnotify-bin'},
+        {
+            level: 'warn',
+            label: 'auto-focus works on this desktop',
+            note: 'auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, ' +
+                "and XDG_CURRENT_DESKTOP isn't set",
+        },
+        {level: 'fail', label: 'Notification hook registered', note: 'Fix: run scripts/install.sh'},
     ]);
 });
 
-test('a note over several lines is joined', () => {
-    const [row] = parseDoctor('  [FAIL] x\n         fix: first\n         second\n');
-    assert.equal(row.note, 'Fix: first second');
-});
-
-test('a config mistake keeps its position and reason, without the source excerpt', () => {
-    // tests/doctor.rs checks that doctor prints exactly this.
-    const stdout = readFileSync(new URL('doctorConfigMistake.txt', import.meta.url), 'utf8');
-    assert.deepEqual(parseDoctor(stdout), [{
-        level: 'FAIL',
-        label: 'config parses',
-        note: 'Fix: fix the TOML error: TOML parse error at line 2, column 8: ' +
-            'unknown variant `loud`, expected one of `both`, `focus-only`, `notify-only`',
-    }]);
-});
-
-test('lines that belong to no row are dropped', () => {
-    assert.deepEqual(parseDoctor(''), []);
-    assert.deepEqual(parseDoctor('         indented before any row\n'), []);
-    // The source excerpt of a TOML error is indented less than a note.
-    assert.deepEqual(parseDoctor('  [PASS] x\n  | excerpt\n'), [{level: 'PASS', label: 'x', note: ''}]);
+test('no report is a row that says why', () => {
+    const label = 'Could not run claude-focus doctor';
+    assert.deepEqual(doctorRows({error: 'too old'}), [{level: 'fail', label, note: 'too old'}]);
+    assert.deepEqual(doctorRows({}), [{level: 'fail', label, note: ''}]);
 });

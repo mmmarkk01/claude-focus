@@ -5,7 +5,7 @@ mod common;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// An empty folder inside target/ for one test in one run, removed afterwards.
 struct TestDir(PathBuf);
@@ -41,7 +41,7 @@ fn stub(dir: &Path, name: &str, mode: u32) {
 
 /// The binary with nothing in its environment but these, in a Wayland session.
 /// `desktop` is `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
-fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
+fn run(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claude-focus"));
     cmd.args(args)
         .env_clear()
@@ -54,7 +54,12 @@ fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str
     if let Some(d) = desktop {
         cmd.env("XDG_CURRENT_DESKTOP", d);
     }
-    let out = cmd.output().expect("run claude-focus");
+    cmd.output().expect("run claude-focus")
+}
+
+/// What it prints then.
+fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
+    let out = run(home, path, desktop, args);
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -189,18 +194,54 @@ fn no_config_yet_passes() {
     );
 }
 
-/// The same file is what tests/extension/cliOutput.test.mjs gives the settings
-/// window's parser.
 #[test]
 fn a_config_mistake_shows_its_reason_and_the_line() {
     let dir = TestDir::new("config-mistake");
     write_config(&dir, "# my config\nmode = \"loud\"\n");
+    let expected = "claude-focus doctor
+
+  [FAIL] config parses
+         fix: fix the TOML error: TOML parse error at line 2, column 8: unknown variant `loud`, expected one of `both`, `focus-only`, `notify-only`
+  |
+2 | mode = \"loud\"
+  |        ^^^^^^
+";
     let out = doctor(&dir);
-    let expected = include_str!("extension/doctorConfigMistake.txt");
-    let report = out
-        .strip_prefix("claude-focus doctor\n\n")
-        .expect("doctor's header");
-    assert!(report.starts_with(expected), "{out}");
+    assert!(out.starts_with(expected), "{out}");
+}
+
+/// The same file is what tests/extension/cliOutput.test.mjs gives the settings
+/// window's reader.
+#[test]
+fn the_report_can_be_had_as_json() {
+    let dir = TestDir::new("json");
+    write_config(&dir, "# my config\nmode = \"loud\"\n");
+    let out = run(&dir, &[&dir], None, &["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor's JSON");
+    let expected = include_str!("extension/doctor.json");
+    let expected: serde_json::Value = serde_json::from_str(expected).expect("the file's JSON");
+    assert_eq!(report, expected, "{report:#}");
+}
+
+#[test]
+fn a_failed_check_shows_in_the_exit_code_but_a_warning_does_not() {
+    let dir = TestDir::new("exit-code");
+    stub(&dir, "notify-send", 0o755);
+    write_hooks(&dir);
+    let result = |config: &str, args: &[&str]| {
+        write_config(&dir, config);
+        let out = run(&dir, &[&dir], None, args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        // Auto-focus doesn't work here, and alerts are off.
+        let fine = (Some(0), String::new());
+        assert_eq!(result("enabled = false\n", args), fine, "{args:?}");
+        let message = "claude-focus: 1 of 9 checks failed\n".to_string();
+        let config = "play_sound = true\nsound_file = \"/dev/null\"\n";
+        assert_eq!(result(config, args), (Some(1), message), "{args:?}");
+    }
 }
 
 #[test]
@@ -274,11 +315,10 @@ fn each_hook_is_checked_on_its_own() {
     assert!(!list_says_hooks_are_ok(&dir));
 }
 
-#[test]
-fn registered_hooks_are_found() {
-    let dir = TestDir::new("settings-full");
+/// Register all hooks.
+fn write_hooks(home: &Path) {
     let entry = serde_json::json!([{"hooks": [{"type": "command",
-        "command": format!("{}/.local/bin/claude-focus", dir.display())}]}]);
+        "command": format!("{}/.local/bin/claude-focus", home.display())}]}]);
     let events = [
         "Notification",
         "SessionStart",
@@ -293,7 +333,13 @@ fn registered_hooks_are_found() {
         .map(|event| (event.to_string(), entry.clone()))
         .collect();
     let settings = serde_json::json!({"hooks": hooks});
-    write_claude_settings(&dir, &settings.to_string());
+    write_claude_settings(home, &settings.to_string());
+}
+
+#[test]
+fn registered_hooks_are_found() {
+    let dir = TestDir::new("settings-full");
+    write_hooks(&dir);
     let out = doctor(&dir);
     assert_eq!(
         rows(&out, "hook"),

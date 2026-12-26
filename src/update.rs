@@ -376,7 +376,17 @@ fn download_and_install(dir: &Path, latest: &Latest, arch: &str) -> Result<bool>
     // of the update; doctor, which the UI runs next, reports the broken file or
     // the missing hooks.
     let _ = installer(&["--hooks"]);
-    Ok(log.contains("Log out/in"))
+    Ok(relogin_needed(&log))
+}
+
+/// Whether the installer that printed this asks for a log-out.
+fn relogin_needed(log: &str) -> bool {
+    let answer = log.lines().find_map(|l| l.strip_prefix("relogin_needed="));
+    answer.map_or_else(
+        // `--force` can install a release from before that line: 0.5.0 or older.
+        || log.contains("Log out/in"),
+        |answer| answer == "true",
+    )
 }
 
 /// Pure: the hash for `name` in a `sha256sum` listing.
@@ -439,6 +449,23 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_installers_answer_counts_before_its_sentence() {
+        let sentence = "    Log out/in to load the updated extension.\n";
+        for (log, needed) in [
+            ("==> Installing\nrelogin_needed=true\n", true),
+            ("==> Installing\nrelogin_needed=false\n", false),
+            // Releases up to 0.5.0 only have the sentence.
+            (sentence, true),
+            ("    Extension unchanged — nothing to reload.\n", false),
+            ("", false),
+        ] {
+            assert_eq!(relogin_needed(log), needed, "{log:?}");
+        }
+        let both = format!("{sentence}relogin_needed=false\n");
+        assert!(!relogin_needed(&both));
     }
 
     #[test]

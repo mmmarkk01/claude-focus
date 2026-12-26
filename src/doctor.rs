@@ -14,15 +14,18 @@ use crate::output::outln;
 use crate::sway::Sway;
 use crate::windows::{self, Desktop};
 use crate::x11::X11;
+use anyhow::{ensure, Result};
+use serde::Serialize;
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
 
 const EXTENSION: &str = "focus-by-pid@claude.local";
 
-/// One row of the report. The settings window reads them (`parseDoctor` in
+/// One row of the report. The settings window reads them as JSON (`doctorRows` in
 /// extension/cliOutput.js).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "level", rename_all = "lowercase")]
 enum Check {
     Pass {
         label: String,
@@ -95,35 +98,51 @@ impl fmt::Display for Check {
     }
 }
 
-pub fn run() {
-    outln!("claude-focus doctor\n");
+/// Print the report. A failed check is an error, for scripts; a warning isn't.
+pub fn run(json: bool) -> Result<()> {
+    let mut report = Vec::new();
     // Group by group, because asking the desktop can take a while.
+    let mut add = |checks: Vec<Check>| {
+        if !json {
+            for check in &checks {
+                outln!("{check}");
+            }
+        }
+        report.extend(checks);
+    };
+    if !json {
+        outln!("claude-focus doctor\n");
+    }
     let (config, parses) = check_config_file();
-    print(&[parses]);
-    print(&check_settings(&config));
+    add(vec![parses]);
+    add(check_settings(&config));
     if config.mode.notifies() {
-        print(&check_programs(&config));
+        add(check_programs(&config));
     }
     // Unless the user chose notifications only.
     if config.mode.focuses() {
         match Backend::detect() {
             Ok(Backend::GnomeShell { on_x11 }) => {
-                print(&[Check::pass("desktop is GNOME")]);
-                print(&check_gnome(on_x11));
+                add(vec![Check::pass("desktop is GNOME")]);
+                add(check_gnome(on_x11));
             }
-            Ok(Backend::Sway) => print(&[check_desktop::<Sway>()]),
-            Ok(Backend::KWin) => print(&[check_desktop::<KWin>()]),
-            Ok(Backend::X11) => print(&[check_desktop::<X11>()]),
-            Err(missing) => print(&[no_auto_focus(&missing, config.mode)]),
+            Ok(Backend::Sway) => add(vec![check_desktop::<Sway>()]),
+            Ok(Backend::KWin) => add(vec![check_desktop::<KWin>()]),
+            Ok(Backend::X11) => add(vec![check_desktop::<X11>()]),
+            Err(missing) => add(vec![no_auto_focus(&missing, config.mode)]),
         }
     }
-    print(&check_hooks(&config));
-}
+    add(check_hooks(&config));
 
-fn print(checks: &[Check]) {
-    for check in checks {
-        outln!("{check}");
+    if json {
+        outln!("{:#}", serde_json::json!({ "checks": report }));
     }
+    let failed = report
+        .iter()
+        .filter(|check| matches!(check, Check::Fail { .. }))
+        .count();
+    ensure!(failed == 0, "{failed} of {} checks failed", report.len());
+    Ok(())
 }
 
 /// Whether the config can be read and parses. The other checks judge the config

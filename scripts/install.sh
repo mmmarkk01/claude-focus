@@ -77,7 +77,7 @@ can_focus() {
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local shell_changed=0 prefs_changed=0 version_changed=0 new old
+    local shell_changed=0 prefs_changed=0 version_changed=0 relogin_needed=false new old
     for new in "$PROJECT_DIR"/extension/*; do
         old="$EXT_DIR/${new##*/}"
         if [ -f "$old" ] && cmp -s "$new" "$old"; then
@@ -105,12 +105,17 @@ do_ext() {
     if [ "$shell_changed" -eq 1 ] && [ -n "${XDG_CURRENT_DESKTOP:-}${SWAYSOCK:-}" ] && ! on_gnome; then
         echo "    Only GNOME uses it, from the next time you log in there."
     elif [ "$shell_changed" -eq 1 ]; then
+        # `claude-focus update` up to 0.5.0 looks for "Log out/in" in what this
+        # script prints. Keep that for as long as people update from those.
         echo "    Log out/in to load the updated extension."
+        relogin_needed=true
     elif [ "$prefs_changed" -eq 1 ]; then
         echo "    Settings window updated — reopen it to see the change (no log-out needed)."
     else
         echo "    Extension unchanged — nothing to reload."
     fi
+    # Later versions read this line. It isn't for people, who read the above.
+    [ -t 1 ] || echo "relogin_needed=$relogin_needed"
 }
 
 do_config() {
@@ -228,8 +233,8 @@ print_full_summary() {
     echo "  Extension: $EXT_DIR/"
     echo ""
     echo "==> Verifying install (claude-focus doctor):"
-    # doctor reports each leg as PASS/FAIL and always exits 0 in real use; the
-    # `|| true` also keeps a non-real binary from aborting the script.
+    # It fails if something is left to do, which is no reason to stop here. After
+    # a first install that is the log-out.
     "$BIN_DIR/claude-focus" doctor || true
 }
 

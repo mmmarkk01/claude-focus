@@ -72,8 +72,7 @@ fn hook(cmd: &mut Command, payload: &str) -> Output {
 fn a_command_stops_quietly_when_nobody_reads_its_output() {
     let dir = TestDir::new("closed-stdout");
     for args in [
-        &["doctor"][..],
-        &["list"],
+        &["list"][..],
         &["list", "--json"],
         &["config"],
         &["config", "get", "--json"],
@@ -94,6 +93,16 @@ fn a_command_stops_quietly_when_nobody_reads_its_output() {
             .expect("run claude-focus");
         assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
         assert_eq!(stderr(&out), "", "{args:?}");
+    }
+    // This folder has no hooks. The exit code still says that something is wrong.
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        let mut cmd = dir.claude_focus();
+        cmd.args(args).stdout(closed_pipe()).stderr(Stdio::piped());
+        let out = cmd.output().expect("run claude-focus");
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+        let message = stderr(&out);
+        assert!(message.ends_with(" checks failed\n"), "{message}");
+        assert_eq!(message.lines().count(), 1, "{message}");
     }
 }
 
@@ -206,7 +215,7 @@ fn without_a_home_folder_nothing_is_written_elsewhere() {
             );
         }
         let out = run(home, &["doctor"]);
-        assert!(out.status.success());
+        assert!(stderr(&out).ends_with(" checks failed\n"));
         let report = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             report.contains("[FAIL] config parses\n         fix: can't find the config file"),
