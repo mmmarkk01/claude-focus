@@ -100,6 +100,9 @@ impl<D> WindowFocuser<D> {
 
 impl<D: Desktop> Focuser for WindowFocuser<D> {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
+        if !target.is_known() {
+            return FocusOutcome::NotFound;
+        }
         let target = target.clone();
         ask(D::NAME, move || raise_target(&mut D::connect()?, &target))
             .unwrap_or(FocusOutcome::Unavailable(D::NAME))

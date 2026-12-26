@@ -136,7 +136,29 @@ fn marker_match_drops_the_alert() {
 fn without_a_marker_the_answer_is_ignored() {
     // An extension older than v7, still loaded until the user logs out, says
     // "already focused" for a PID guess (#68).
-    assert!(alerts("no-marker", NO_ID, None));
+    let name = "no-marker";
+    let cmd = alerter(name, DND_OFF);
+    let calls = common::with_extension(&root_dir(name), ALREADY_FOCUSED);
+    let sent = send_prompt(name, in_a_terminal(name, &cmd), NO_ID, None);
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert!(sent);
+    assert_eq!(calls.list().len(), 1);
+}
+
+#[test]
+fn the_extension_is_only_asked_if_there_is_something_to_find_the_window_by() {
+    let calls = |name: &str, payload: &str| {
+        let mut cmd = alerter(name, DND_OFF);
+        let calls = common::with_extension(&root_dir(name), RAISED);
+        cmd.arg("1"); // the process to look above: no terminal is there
+        let sent = send_prompt(name, cmd, payload, None);
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        assert!(sent);
+        calls.list()
+    };
+    let by_marker = "RaiseSession([cf:50613d2b], 0, 5000, 3, 00ff41)";
+    assert_eq!(calls("only-marker", PAYLOAD), [by_marker]);
+    assert_eq!(calls("nothing", NO_ID), [""; 0]);
 }
 
 #[test]
@@ -168,7 +190,7 @@ fn a_hung_bus_delays_the_alert_by_about_a_second() {
 #[test]
 fn without_a_marker_a_hung_bus_does_not_delay_the_alert() {
     let name = "hung-no-marker";
-    let cmd = alerter(name, DND_OFF);
+    let cmd = in_a_terminal(name, &alerter(name, DND_OFF));
     let _bus = common::hung(&root_dir(name));
     assert_alerts_at_once(name, || assert_alerts_in_time(name, cmd, NO_ID));
 }
@@ -180,8 +202,8 @@ fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
     let calls = common::with_extension(&root_dir(name), RAISED);
     let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
     assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd, NO_ID));
-    // The hook stays until the window is asked for, though it has no PID.
-    assert_eq!(calls.list(), ["RaiseSession(, 0, 5000, 3, 00ff41)"]);
+    // Without an answer from tmux there is no PID to ask for either.
+    assert_eq!(calls.list(), [""; 0]);
 }
 
 /// Check that the banner is sent well within the second that `run`, which sends
@@ -218,7 +240,8 @@ fn every_address_of_the_session_bus_is_tried() {
 #[test]
 fn no_session_bus_still_alerts() {
     for (name, payload) in [("no-bus", PAYLOAD), ("no-bus-no-id", NO_ID)] {
-        assert_alerts_in_time(name, alerter(name, DND_OFF), payload);
+        let cmd = in_a_terminal(name, &alerter(name, DND_OFF));
+        assert_alerts_in_time(name, cmd, payload);
     }
 }
 

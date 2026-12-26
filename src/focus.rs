@@ -26,6 +26,14 @@ pub struct FocusTarget {
     pub flash: Flash,
 }
 
+impl FocusTarget {
+    /// Whether there is anything to find the window by. There isn't when Claude
+    /// Code sent no session id and runs in a terminal that we don't know.
+    pub fn is_known(&self) -> bool {
+        self.pid.is_some() || self.session_marker.is_some()
+    }
+}
+
 /// The result of a focus attempt. Drives 4.3b notify-suppression.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FocusOutcome {
@@ -35,7 +43,7 @@ pub enum FocusOutcome {
     /// The window showing the session, going by its title marker, was already
     /// focused (4.3a no-op'd it).
     AlreadyFocused,
-    /// The backend ran but matched no window.
+    /// The backend ran but matched no window, or there is nothing to find it by.
     NotFound,
     /// The backend with this name was asked, but the call failed/timed out.
     Unavailable(&'static str),
