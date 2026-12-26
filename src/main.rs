@@ -98,6 +98,7 @@ fn run(command: Command) -> Result<()> {
         Command::AlertIfOpen { session, delay } => alert_if_open(&session, delay),
         Command::AlertOnceMarked { pid } => alert_once_marked(pid)?,
         Command::Border { window, flash } => border::show(&window, flash)?,
+        Command::PlaySound(file) => notify::preview_sound(&file)?,
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
         Command::Hooks(cmd) => hooks_cmd::run(&cmd)?,
@@ -129,6 +130,8 @@ enum Command {
         window: String,
         flash: border::Flash,
     },
+    /// Internal too: see `notify::preview_sound`.
+    PlaySound(String),
     Config(config_cmd::ConfigCmd),
     Enable(bool),
     /// For install.sh and uninstall.sh, so not in the help either.
@@ -163,6 +166,10 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "border" => match border::parse_args(rest) {
             Some((window, flash)) => Command::Border { window, flash },
             None => Command::Help,
+        },
+        "play-sound" => match rest {
+            [file] => Command::PlaySound(file.clone()),
+            _ => Command::Help,
         },
         "alert-once-marked" => match rest.first().map(|pid| pid.parse()).transpose() {
             Ok(pid) => Command::AlertOnceMarked { pid },
@@ -571,6 +578,8 @@ mod tests {
                 Command::AlertOnceMarked { pid: None },
             ),
             (&["alert-once-marked", "x"], Command::Help),
+            (&["play-sound", "/a b"], Command::PlaySound("/a b".into())),
+            (&["play-sound"], Command::Help),
             (
                 &["border", "42", "3000", "5", "#ff8800"],
                 Command::Border {

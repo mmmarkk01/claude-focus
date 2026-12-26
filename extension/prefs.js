@@ -725,27 +725,14 @@ class PrefsUi {
         this._toast(message);
     }
 
-    _previewSound(file) {
+    async _previewSound(file) {
         if (!file)
             return;
-        // Same order as the hook's SOUND_PLAYERS in src/notify.rs: use the
-        // first player that's installed.
-        const players = [
-            ['pw-play'],
-            ['paplay'],
-            ['canberra-gtk-play', '-f'],
-            ['ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet'],
-        ];
-        const player = players.find(([prog]) => GLib.find_program_in_path(prog));
-        if (!player) {
-            this._toast('No sound player found (install pipewire-bin or pulseaudio-utils)');
-            return;
-        }
-        try {
-            Gio.Subprocess.new([...player, file], Gio.SubprocessFlags.NONE);
-        } catch (e) {
-            this._toast(`Could not play sound: ${e.message}`);
-        }
+        const r = await Cli.run(['play-sound', file]);
+        if (!r.ok)
+            this._toast(r.stderr.replace(/^claude-focus: /, '') || 'Could not play the sound');
+        else if (!r.stdout)
+            this._toast('The preview needs a newer claude-focus');
     }
 
     async _chooseSound(key, current) {

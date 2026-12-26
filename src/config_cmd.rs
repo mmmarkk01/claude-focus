@@ -975,6 +975,60 @@ mod tests {
         );
     }
 
+    const CLI_JS: &str = include_str!("../extension/cli.js");
+    const CLI_OUTPUT_JS: &str = include_str!("../extension/cliOutput.js");
+    const PREFS_JS: &str = include_str!("../extension/prefs.js");
+
+    /// What each line of the JavaScript list `name` starts with: `['this', …],`.
+    fn names_in<'a>(js: &'a str, name: &str) -> Vec<&'a str> {
+        let (_, list) = js.split_once(&format!("const {name} = [\n")).expect(name);
+        let (list, _) = list.split_once("\n];").expect("the end of the list");
+        list.lines()
+            .map(|line| {
+                let line = line.trim().strip_prefix("['").expect(line);
+                line.split_once('\'').expect(line).0
+            })
+            .collect()
+    }
+
+    /// The names of all variants of `T`, which serde gives for a wrong one:
+    /// "unknown variant `?`, expected one of `both`, …".
+    fn names_of<T: for<'de> Deserialize<'de> + fmt::Debug>() -> Vec<String> {
+        let error = serde_json::from_str::<T>("\"?\"").unwrap_err().to_string();
+        let quoted = error.split('`').skip(1).step_by(2);
+        quoted.skip(1).map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_settings_window_has_the_same_choices() {
+        let types = NotificationType::CONFIGURABLE.each_ref();
+        let types = types.map(NotificationType::name);
+        assert_eq!(names_in(CLI_JS, "TYPES"), types);
+        assert_eq!(names_in(CLI_JS, "MODES"), names_of::<Mode>());
+        assert_eq!(names_in(PREFS_JS, "URGENCIES"), names_of::<Urgency>());
+    }
+
+    #[test]
+    fn the_settings_window_is_made_for_this_api() {
+        let api = format!("export const REQUIRED_API = {API_VERSION};\n");
+        assert!(CLI_OUTPUT_JS.contains(&api), "no {api:?}");
+    }
+
+    #[test]
+    fn the_template_names_all_choices() {
+        let after = |start| {
+            let line = TEMPLATE.lines().find_map(|line| line.strip_prefix(start));
+            let mut names: Vec<_> = line.expect(start).split(", ").collect();
+            names.sort_unstable();
+            names
+        };
+        let mut types = NotificationType::CONFIGURABLE.each_ref();
+        types.sort_unstable_by_key(|t| t.name());
+        assert_eq!(after("# Available: "), types.map(NotificationType::name));
+        let modes = names_of::<Mode>().into_iter().map(|m| format!("{m:?}"));
+        assert_eq!(after("# Mode: "), modes.collect::<Vec<_>>());
+    }
+
     #[test]
     fn template_is_valid_and_enabled() {
         assert!(cfg(TEMPLATE).enabled);
