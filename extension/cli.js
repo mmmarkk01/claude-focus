@@ -13,10 +13,12 @@ export const MODES = [
     ['notify-only', 'Notify only'],
 ];
 
+// Claude's own questions and plans come as permission_prompt too. An elicitation
+// is a question from an MCP server.
 export const TYPES = [
-    ['permission_prompt', 'Permission prompts', 'Claude wants to run a tool'],
+    ['permission_prompt', 'Permissions, questions and plans', 'Claude needs your answer to go on'],
     ['idle_prompt', 'Waiting for input', 'Claude finished and is idle'],
-    ['elicitation_dialog', 'Questions', 'Claude asked you something'],
+    ['elicitation_dialog', 'Questions from MCP servers', 'An MCP server asks for your input'],
     ['auth_success', 'Sign-in complete', 'Authentication succeeded'],
 ];
 
