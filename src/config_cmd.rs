@@ -8,16 +8,23 @@
 //! atomically (temp file + rename) so a hook firing mid-save never reads a
 //! half-written file.
 
-use crate::config::{config_path, describe_toml_error, read_text, Config, Mode};
-use crate::notification::NotificationType;
+use crate::border::{Color, MAX_WIDTH};
+use crate::config::{
+    can_be_process_name, config_path, describe_toml_error, read_text, Config, Mode, KEYS,
+    MAX_ALERT_DELAY_MS, MAX_ALERT_INTERVAL_MS, MAX_TIMEOUT_MS, TYPE_KEYS,
+};
+use crate::debug_log;
+use crate::files::{resolve_symlinks, write_atomic};
+use crate::notification::{Banner, NotificationType, Urgency};
 use crate::output::outln;
 use crate::quiet_hours::QuietHours;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
-use toml_edit::{DocumentMut, Item, Value};
+use std::path::Path;
+use toml_edit::{DocumentMut, InlineTable, Item, RawString, Table, TableLike, Value};
 
 /// Bumped whenever the JSON shape of `config get --json` or the meaning of a
 /// `config set` key changes incompatibly. The UI refuses to drive a binary
@@ -27,24 +34,6 @@ pub const API_VERSION: u32 = 1;
 /// Seed for a config file that doesn't exist yet, so the first `set` writes the
 /// commented template rather than a bare one-line file.
 const TEMPLATE: &str = include_str!("../config/claude-focus.toml");
-
-/// Keys `set`/`unset` accept, in display order.
-pub const KEYS: [&str; 11] = [
-    "enabled",
-    "mode",
-    "notify_types",
-    "notification_timeout_ms",
-    "alert_delay_ms",
-    "play_sound",
-    "sound_file",
-    "quiet_hours",
-    "waiting_list",
-    "waiting_details",
-    "check_for_updates",
-];
-
-const MAX_TIMEOUT_MS: u32 = 600_000;
-const MAX_ALERT_DELAY_MS: u32 = 60_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigCmd {
@@ -64,6 +53,8 @@ pub fn parse(args: &[String]) -> Result<ConfigCmd> {
             key: key.to_string(),
             value: value.to_string(),
         }),
+        // As with an unquoted #ff8800, which the shell leaves out.
+        ["set", key] => bail!("no value for {key} (one that starts with # needs quotes)"),
         ["unset", key] => Ok(ConfigCmd::Unset {
             key: key.to_string(),
         }),
@@ -79,8 +70,16 @@ fn usage() -> String {
          claude-focus config set <key> <value>\n  \
          claude-focus config unset <key>\n  \
          claude-focus config path\n\n\
+         keys: {}\n\n\
+         For one type of notification: notify.<type>.<key>\n\
+         types: {}\n\
          keys: {}",
-        KEYS.join(", ")
+        KEYS.join(", "),
+        NotificationType::CONFIGURABLE
+            .each_ref()
+            .map(NotificationType::name)
+            .join(", "),
+        TYPE_KEYS.join(", ")
     )
 }
 
@@ -92,8 +91,9 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
             let target = resolve_symlinks(&path).unwrap_or_else(|_| path.clone());
             let report = Report::new(&path, &target, read_text(&target));
             if json {
-                // By way of a `Value`, which sorts the keys.
-                outln!("{:#}", serde_json::to_value(&report)?);
+                let mut report = serde_json::to_value(&report)?;
+                report.sort_all_objects();
+                outln!("{report:#}");
             } else {
                 outln!("{report}");
             }
@@ -102,6 +102,9 @@ pub fn run(cmd: ConfigCmd) -> Result<()> {
         ConfigCmd::Set { key, value } => {
             update(&path, |c| apply_set(c, &key, &value))?;
             outln!("{key} updated");
+            if let Some(why) = why_no_effect(&Config::load_file()?, &key) {
+                outln!("note: {why}");
+            }
         }
         ConfigCmd::Unset { key } => {
             update(&path, |c| apply_unset(c, &key))?;
@@ -120,6 +123,18 @@ pub fn set_enabled(on: bool) -> Result<()> {
     Ok(())
 }
 
+/// Make the config from the commented template, unless there is one.
+pub fn create() -> Result<()> {
+    let path = config_path()?;
+    if read_text(&resolve_symlinks(&path)?)?.is_some() {
+        outln!("    Config already exists, skipping");
+        return Ok(());
+    }
+    update(&path, |template| Ok(template.to_string()))?;
+    outln!("    Created {}", path.display());
+    Ok(())
+}
+
 /// What `config get` tells. As JSON it is what the UI reads.
 #[derive(Debug, Serialize)]
 struct Report {
@@ -132,11 +147,21 @@ struct Report {
     /// Why `config` may be showing defaults. Writes will fail until it's fixed
     /// by hand.
     error: Option<String>,
-    /// Values the hook ignores but that a `set` can fix.
+    /// What the file has that alerts don't use, and what they do instead.
     warnings: Vec<String>,
+    /// Where the debug log is, if it's on. `None` without a home folder.
+    debug_log_path: Option<String>,
     /// Always there (defaults when the file is missing or broken), so the UI
     /// can render.
     config: Config,
+    /// What a type has without settings of its own in `config`.
+    type_defaults: BTreeMap<&'static str, TypeDefaults>,
+}
+
+#[derive(Debug, Serialize)]
+struct TypeDefaults {
+    urgency: Urgency,
+    title: &'static str,
 }
 
 impl Report {
@@ -148,21 +173,10 @@ impl Report {
             c.as_deref()
                 .map_or_else(|| Ok(Config::default()), Config::parse)
         });
-        let (mut config, error) = match parsed {
+        let (config, error) = match parsed {
             Ok(config) => (config, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
-        let mut warnings: Vec<String> = config
-            .notify_types_errors()
-            .iter()
-            .map(|e| format!("notify_types has an {e}"))
-            .collect();
-        // The hook treats a malformed window as "never quiet"; report what it
-        // actually does rather than echoing the bad string back.
-        if let Some(e) = config.quiet_hours_error() {
-            warnings.push(format!("quiet_hours {e}, so it is ignored"));
-            config.quiet_hours = None;
-        }
         let mut watch_paths = vec![path.display().to_string()];
         if target != path {
             watch_paths.push(target.display().to_string());
@@ -174,8 +188,16 @@ impl Report {
             watch_paths,
             exists,
             error,
-            warnings,
+            warnings: config.problems.clone(),
+            debug_log_path: debug_log::path().map(|p| p.display().to_string()),
             config,
+            type_defaults: NotificationType::CONFIGURABLE
+                .iter()
+                .map(|notification_type| {
+                    let Banner { title, urgency, .. } = notification_type.banner();
+                    (notification_type.name(), TypeDefaults { urgency, title })
+                })
+                .collect(),
         }
     }
 }
@@ -201,6 +223,11 @@ impl fmt::Display for Report {
                 value => write!(f, "\n{key} = {value}")?,
             }
         }
+        for (name, own) in config["notify"].as_object().into_iter().flatten() {
+            for (setting, value) in own.as_object().into_iter().flatten() {
+                write!(f, "\nnotify.{name}.{setting} = {value}")?;
+            }
+        }
         Ok(())
     }
 }
@@ -216,57 +243,53 @@ fn update(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result<()> {
     write_atomic(&target, &next).with_context(|| format!("can't write {}", target.display()))
 }
 
-/// Follow a chain of symlinks without requiring the final target to exist
-/// (unlike `canonicalize`), so a dangling dotfiles link gets its target
-/// created instead of being replaced by a regular file.
-fn resolve_symlinks(path: &Path) -> Result<PathBuf> {
-    let mut p = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let t = std::fs::read_link(&p)
-                    .with_context(|| format!("can't read symlink {}", p.display()))?;
-                p = if t.is_absolute() {
-                    t
-                } else {
-                    p.parent().unwrap_or_else(|| Path::new("/")).join(t)
-                };
-            }
-            _ => return Ok(p),
-        }
-    }
-    bail!("too many levels of symlinks at {}", path.display())
-}
-
 /// Pure: return `contents` with `key` set from the user-supplied `value`.
 fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
     let mut doc = parse_doc(contents)?;
+    if let Some((notification_type, setting)) = type_key(key)? {
+        let new = type_value(setting, value)?;
+        let own = own_table(&mut doc, &notification_type)?;
+        set_preserving_decor(own, setting, new);
+        return finish(&doc);
+    }
     let new: Value = match key {
-        "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates" => {
-            parse_bool(value)?.into()
-        }
+        "enabled" | "play_sound" | "waiting_list" | "waiting_details" | "check_for_updates"
+        | "debug_log" => parse_bool(value)?.into(),
         "mode" => {
             Mode::deserialize(value.into_deserializer())
                 .map_err(|e: serde::de::value::Error| anyhow!("invalid mode: {e}"))?;
             value.into()
         }
-        "notify_types" => {
-            let mut arr = toml_edit::Array::new();
-            let mut seen: Vec<&str> = Vec::new();
-            for t in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                ensure!(
-                    NotificationType::CONFIGURABLE.contains(&t.into()),
-                    NotificationType::unknown_error(t)
-                );
-                if !seen.contains(&t) {
-                    seen.push(t);
-                    arr.push(t);
-                }
-            }
-            Value::Array(arr)
-        }
+        "notify_types" => parse_list(value, |t| {
+            ensure!(
+                NotificationType::CONFIGURABLE.contains(&t.into()),
+                NotificationType::unknown_error(t)
+            );
+            Ok(())
+        })?,
+        "extra_terminals" => parse_list(value, |name| {
+            ensure!(
+                can_be_process_name(name),
+                "leave out the folder of {name:?}"
+            );
+            Ok(())
+        })?,
         "notification_timeout_ms" => parse_ms("timeout", value, MAX_TIMEOUT_MS)?.into(),
         "alert_delay_ms" => parse_ms("delay", value, MAX_ALERT_DELAY_MS)?.into(),
+        "alert_interval_ms" => parse_ms("interval", value, MAX_ALERT_INTERVAL_MS)?.into(),
+        "border_width" => {
+            let width: Option<u8> = value.trim().parse().ok();
+            let width = width.filter(|n| *n <= MAX_WIDTH).with_context(|| {
+                format!("invalid width {value:?}: expected pixels, from 0 to {MAX_WIDTH}")
+            })?;
+            i64::from(width).into()
+        }
+        "border_color" => {
+            let color: Color = value
+                .parse()
+                .map_err(|e| anyhow!("invalid color: {e}, e.g. \"#ff8800\""))?;
+            color.to_string().into()
+        }
         "sound_file" => {
             ensure!(
                 !value.trim().is_empty(),
@@ -282,8 +305,20 @@ fn apply_set(contents: &str, key: &str, value: &str) -> Result<String> {
         }
         _ => bail!(unknown_key(key)),
     };
-    set_preserving_decor(&mut doc, key, new);
+    set_preserving_decor(doc.as_table_mut(), key, new);
     finish(&doc)
+}
+
+/// What is between the commas in `value`, each once. `check` is for each of them.
+fn parse_list(value: &str, check: impl Fn(&str) -> Result<()>) -> Result<Value> {
+    let mut list: Vec<&str> = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        check(item)?;
+        if !list.contains(&item) {
+            list.push(item);
+        }
+    }
+    Ok(list.into_iter().collect())
 }
 
 /// A number of milliseconds from 0 to `max`; `what` names it in the error.
@@ -298,42 +333,151 @@ fn parse_ms(what: &str, value: &str, max: u32) -> Result<i64> {
 
 /// Pure: return `contents` with `key` removed (so its default applies).
 fn apply_unset(contents: &str, key: &str) -> Result<String> {
-    ensure!(KEYS.contains(&key), unknown_key(key));
+    /// Stands in for the value, to find its line by.
+    const REMOVED: &str = "claude-focus config unset: this line goes";
     let mut doc = parse_doc(contents)?;
-    // Comments above a key live in that key's decor and would vanish with it;
-    // hand them to the next key (or the end of the file) instead.
-    let keys: Vec<String> = doc.as_table().iter().map(|(k, _)| k.to_string()).collect();
-    let Some(pos) = keys.iter().position(|k| k == key) else {
-        return finish(&doc); // already unset
-    };
-    let prefix = doc
-        .as_table()
-        .key(key)
-        .and_then(|k| k.leaf_decor().prefix())
-        .and_then(|r| r.as_str())
-        .unwrap_or("")
-        .to_string();
-    doc.remove(key);
-    if !prefix.trim().is_empty() {
-        match keys.get(pos + 1) {
-            Some(next) => {
-                if let Some(mut k) = doc.as_table_mut().key_mut(next) {
-                    let old = k
-                        .leaf_decor()
-                        .prefix()
-                        .and_then(|r| r.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    k.leaf_decor_mut().set_prefix(format!("{prefix}{old}"));
-                }
-            }
-            None => {
-                let old = doc.trailing().as_str().unwrap_or("").to_string();
-                doc.set_trailing(format!("{prefix}{old}"));
-            }
+    let own = type_key(key)?;
+    ensure!(own.is_some() || KEYS.contains(&key), unknown_key(key));
+    // The tables that `key` is in, one in the other.
+    let mut path = Vec::new();
+    if let Some((notification_type, _)) = &own {
+        path = vec!["notify", notification_type.name()];
+    }
+    let key = own.as_ref().map_or(key, |(_, setting)| setting);
+
+    let mut table: &mut dyn TableLike = doc.as_table_mut();
+    let mut is_inline = false;
+    for name in path {
+        let item = table.get_mut(name);
+        is_inline |= item.as_ref().is_some_and(|i| i.is_inline_table());
+        match item.and_then(Item::as_table_like_mut) {
+            Some(inner) => table = inner,
+            None => return finish(&parse_doc(contents)?), // already unset
         }
     }
+    if !table.contains_key(key) {
+        return finish(&doc);
+    }
+    if is_inline {
+        table.remove(key);
+        return finish(&doc);
+    }
+    // Comments above a key belong to it, and would vanish with it. So remove no
+    // more than its line.
+    set_value(table, key, REMOVED.into());
+    let kept: String = doc
+        .to_string()
+        .split_inclusive('\n')
+        .filter(|line| !line.contains(REMOVED))
+        .collect();
+    let mut doc = parse_doc(&kept)?;
+    if let Some((notification_type, _)) = own {
+        remove_if_empty(&mut doc, &notification_type);
+    }
     finish(&doc)
+}
+
+/// Remove the `[notify.<type>]` line if nothing is left below it, unless it has
+/// a comment.
+fn remove_if_empty(doc: &mut DocumentMut, notification_type: &NotificationType) {
+    let name = notification_type.name();
+    let Some(types) = doc.get_mut("notify").and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let is_spare = types.get(name).and_then(Item::as_table).is_some_and(|own| {
+        let decor = own.decor();
+        let is_blank = |raw: Option<&RawString>| {
+            raw.is_none_or(|raw| raw.as_str().is_some_and(|text| text.trim().is_empty()))
+        };
+        own.is_empty() && is_blank(decor.prefix()) && is_blank(decor.suffix())
+    });
+    if is_spare {
+        types.remove(name);
+    }
+}
+
+/// The type and the setting in a `key` for one type, `notify.<type>.<setting>`.
+/// `None` for any other key.
+fn type_key(key: &str) -> Result<Option<(NotificationType, &str)>> {
+    let Some(rest) = key.strip_prefix("notify.") else {
+        return Ok(None);
+    };
+    let (name, setting) = rest.split_once('.').unwrap_or((rest, ""));
+    let notification_type = name.into();
+    ensure!(
+        NotificationType::CONFIGURABLE.contains(&notification_type),
+        NotificationType::unknown_error(name)
+    );
+    ensure!(
+        TYPE_KEYS.contains(&setting),
+        "unknown setting {setting:?} for {name}: expected one of {}",
+        TYPE_KEYS.join(", ")
+    );
+    Ok(Some((notification_type, setting)))
+}
+
+/// The table with a type's own settings, made if it isn't there.
+fn own_table<'a>(
+    doc: &'a mut DocumentMut,
+    notification_type: &NotificationType,
+) -> Result<&'a mut dyn TableLike> {
+    let types = doc.entry("notify").or_insert_with(|| {
+        let mut types = Table::new();
+        types.set_implicit(true); // no line with only `[notify]`
+        Item::Table(types)
+    });
+    let is_inline = types.is_inline_table();
+    types
+        .as_table_like_mut()
+        .context("notify isn't a table")?
+        .entry(notification_type.name())
+        .or_insert_with(|| {
+            if is_inline {
+                toml_edit::value(InlineTable::new())
+            } else {
+                Item::Table(Table::new())
+            }
+        })
+        .as_table_like_mut()
+        .with_context(|| format!("notify.{notification_type} isn't a table"))
+}
+
+/// The value for the `setting` of a type, one of `TYPE_KEYS`.
+fn type_value(setting: &str, value: &str) -> Result<Value> {
+    Ok(match setting {
+        "urgency" => {
+            Urgency::deserialize(value.into_deserializer())
+                .map_err(|e: serde::de::value::Error| anyhow!("invalid urgency: {e}"))?;
+            value.into()
+        }
+        "ignore_dnd" => parse_bool(value)?.into(),
+        _ => {
+            ensure!(
+                !value.trim().is_empty(),
+                "{setting} can't be empty (use `config unset` for the default)"
+            );
+            value.into()
+        }
+    })
+}
+
+/// Why the setting that was just changed does nothing yet, if it's for one type.
+fn why_no_effect(config: &Config, key: &str) -> Option<String> {
+    let (notification_type, setting) = type_key(key).ok()??;
+    if !config.alerts_for(&notification_type) {
+        return Some(format!(
+            "{notification_type} isn't in notify_types, so it doesn't alert"
+        ));
+    }
+    let own = config.notify.get(&notification_type)?;
+    match setting {
+        "sound" if !config.play_sound => Some("play_sound is off, so there is no sound".into()),
+        "ignore_dnd" if own.ignore_dnd? && !config.ignores_dnd(&notification_type) => Some(
+            "this needs urgency \"critical\": GNOME shows no other banners during Do Not Disturb"
+                .into(),
+        ),
+        _ => None,
+    }
 }
 
 fn parse_doc(contents: &str) -> Result<DocumentMut> {
@@ -356,16 +500,21 @@ fn finish(doc: &DocumentMut) -> Result<String> {
 }
 
 /// Replace a value but keep the comment/whitespace around it.
-fn set_preserving_decor(doc: &mut DocumentMut, key: &str, mut new: Value) {
-    if let Some(old) = doc.get(key).and_then(Item::as_value) {
+fn set_preserving_decor(table: &mut dyn TableLike, key: &str, mut new: Value) {
+    if let Some(old) = table.get(key).and_then(Item::as_value) {
         *new.decor_mut() = old.decor().clone();
     } else {
         new.decor_mut().set_prefix(" ");
     }
-    doc[key] = Item::Value(new);
+    set_value(table, key, new);
 }
 
-fn parse_bool(v: &str) -> Result<bool> {
+/// Unlike `insert`, this keeps the comments above the key.
+fn set_value(table: &mut dyn TableLike, key: &str, value: Value) {
+    *table.entry(key).or_insert(Item::None) = Item::Value(value);
+}
+
+pub fn parse_bool(v: &str) -> Result<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Ok(true),
         "false" | "off" | "no" | "0" => Ok(false),
@@ -374,34 +523,16 @@ fn parse_bool(v: &str) -> Result<bool> {
 }
 
 fn unknown_key(key: &str) -> String {
-    format!("unknown key {key:?}: expected one of {}", KEYS.join(", "))
-}
-
-/// Write via a temp file in the same directory + rename, preserving the
-/// existing file's permissions.
-fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".config.toml.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()?;
-        if let Ok(meta) = std::fs::metadata(path) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
+    format!(
+        "unknown key {key:?}: expected one of {}, or notify.<type>.<key>",
+        KEYS.join(", ")
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::border::MAX_DURATION_MS;
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(ToString::to_string).collect()
@@ -419,10 +550,7 @@ mod tests {
         ] {
             let e = result.unwrap_err().to_string();
             assert!(e.contains("nothing was changed"), "{e}");
-            assert!(
-                e.contains("column 7: unexpected character or end of file"),
-                "{e}"
-            );
+            assert!(e.contains("line 1, column 7: string values must"), "{e}");
         }
     }
 
@@ -525,6 +653,19 @@ mod tests {
     }
 
     #[test]
+    fn extra_terminals_are_names_of_programs() {
+        let set = |value: &str| apply_set("", "extra_terminals", value);
+        let out = set("code, my terminal,code").unwrap();
+        assert_eq!(out, "extra_terminals = [\"code\", \"my terminal\"]\n");
+        assert_eq!(cfg(&out).extra_terminals, ["code", "my terminal"]);
+        assert_eq!(set("").unwrap(), "extra_terminals = []\n");
+        assert_eq!(
+            set("code,/usr/bin/rio").unwrap_err().to_string(),
+            "leave out the folder of \"/usr/bin/rio\""
+        );
+    }
+
+    #[test]
     fn timeout_bounds() {
         assert_eq!(
             cfg(&apply_set("", "notification_timeout_ms", "8000").unwrap()).notification_timeout_ms,
@@ -543,6 +684,36 @@ mod tests {
         assert!(delay("60001").is_err());
         // Configs written before this key existed get the default.
         assert_eq!(cfg("mode = \"both\"\n").alert_delay_ms, 1000);
+    }
+
+    #[test]
+    fn alert_interval_bounds() {
+        let interval = |v| apply_set("", "alert_interval_ms", v).map(|c| cfg(&c).alert_interval_ms);
+        assert_eq!(interval("0").unwrap(), 0);
+        assert_eq!(interval("600000").unwrap(), 600_000);
+        assert!(interval("600001").is_err());
+        assert_eq!(cfg("mode = \"both\"\n").alert_interval_ms, 10_000);
+    }
+
+    #[test]
+    fn the_border_is_checked() {
+        let width = |v| apply_set("", "border_width", v).map(|c| cfg(&c).border_width);
+        assert_eq!(width("0").unwrap(), 0);
+        assert_eq!(width("50").unwrap(), 50);
+        for bad in ["51", "300", "-1", "2.5", "wide"] {
+            let error = width(bad).unwrap_err().to_string();
+            assert!(error.ends_with("from 0 to 50"), "{error}");
+        }
+        let color = |v| apply_set("", "border_color", v);
+        assert_eq!(
+            color("FF8800").unwrap().trim(),
+            "border_color = \"#ff8800\""
+        );
+        let error = color("orange").unwrap_err().to_string();
+        assert!(error.contains("\"orange\" isn't \"#rrggbb\""), "{error}");
+        // What the shell makes of `config set border_color #ff8800`.
+        let error = parse(&s(&["set", "border_color"])).unwrap_err().to_string();
+        assert!(error.contains("needs quotes"), "{error}");
     }
 
     #[test]
@@ -573,6 +744,129 @@ mod tests {
             apply_unset("mode = \"both\"\n", "quiet_hours").unwrap(),
             "mode = \"both\"\n"
         );
+    }
+
+    #[test]
+    fn unset_keeps_the_comments_when_a_table_follows() {
+        let text = "mode = \"both\"\n\n# my notes\ndebug_log = true # on\n\n# loud\n[notify.idle_prompt]\n# why\ntitle = \"x\"\n# end\n";
+        assert_eq!(
+            apply_unset(text, "debug_log").unwrap(),
+            text.replace("debug_log = true # on\n", "")
+        );
+        assert_eq!(
+            apply_unset(text, "notify.idle_prompt.title").unwrap(),
+            text.replace("title = \"x\"\n", "")
+        );
+        let list = "notify_types = [\n  \"idle_prompt\", # a\n]\n# b\nmode = \"both\"\n";
+        let out = apply_unset(list, "notify_types").unwrap();
+        assert_eq!(out, "# b\nmode = \"both\"\n");
+    }
+
+    /// The settings of `idle_prompt` as `config get` prints them.
+    fn idle(contents: &str) -> String {
+        let p = Path::new("/x");
+        let report = Report::new(p, p, Ok(Some(contents.to_string()))).to_string();
+        let own = report.lines().filter(|l| l.starts_with("notify.idle"));
+        own.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_type_has_settings_of_its_own() {
+        let mut text = TEMPLATE.to_string();
+        for (key, value) in [
+            ("urgency", "critical"),
+            ("title", "Your turn"),
+            ("sound", "/x.oga"),
+            ("ignore_dnd", "on"),
+        ] {
+            text = apply_set(&text, &format!("notify.idle_prompt.{key}"), value).unwrap();
+        }
+        assert!(
+            text.contains(
+                "\n\n[notify.idle_prompt]\nurgency = \"critical\"\ntitle = \"Your turn\"\nsound = \"/x.oga\"\nignore_dnd = true\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            idle(&text),
+            "notify.idle_prompt.urgency = \"critical\"\nnotify.idle_prompt.title = \"Your turn\"\nnotify.idle_prompt.sound = \"/x.oga\"\nnotify.idle_prompt.ignore_dnd = true"
+        );
+        // The settings for all types can still be changed.
+        text = apply_unset(&text, "debug_log").unwrap();
+        let config = cfg(&apply_set(&text, "debug_log", "true").unwrap());
+        assert!(config.debug_log);
+        assert_eq!(config.problems, [""; 0]);
+    }
+
+    #[test]
+    fn unsetting_the_last_setting_of_a_type_removes_its_line() {
+        let key = "notify.idle_prompt.title";
+        for text in [
+            "",
+            TEMPLATE,
+            "mode = \"both\"\n\n[notify.auth_success]\nurgency = \"low\"\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert!(set.contains("[notify.idle_prompt]"), "{set}");
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+        for text in [
+            "# loud\n[notify.idle_prompt]\n",
+            "[notify.idle_prompt] # a\n",
+        ] {
+            let set = apply_set(text, key, "x").unwrap();
+            assert_eq!(apply_unset(&set, key).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_type_can_be_written_in_any_way_toml_allows() {
+        for text in [
+            "[notify.idle_prompt]\ntitle = \"x\"\n",
+            "[notify]\nidle_prompt.title = \"x\"\n",
+            "[notify]\nidle_prompt = { title = \"x\" }\n",
+            "notify.idle_prompt.title = \"x\"\n",
+            "notify = { idle_prompt = { title = \"x\" } }\n",
+            "notify = { auth_success = { urgency = \"low\" } }\n",
+        ] {
+            let set = apply_set(text, "notify.idle_prompt.urgency", "low").unwrap();
+            assert!(idle(&set).starts_with("notify.idle_prompt.urgency = \"low\""));
+            let unset = apply_unset(&set, "notify.idle_prompt.urgency").unwrap();
+            assert_eq!(idle(&unset), idle(text), "{unset}");
+        }
+        assert_eq!(apply_unset("", "notify.idle_prompt.title").unwrap(), "");
+        assert!(apply_unset("mode = 1", "notify.idle_prompt.title").is_err());
+    }
+
+    #[test]
+    fn settings_of_a_type_are_checked() {
+        let error = |key: &str, value: &str| {
+            let error = apply_set("", &format!("notify.{key}"), value).unwrap_err();
+            error.to_string()
+        };
+        assert!(error("idle_prompt.urgency", "loud").contains("`critical`"));
+        assert!(error("idle_prompt.title", " ").contains("title can't be empty"));
+        assert!(error("idle_prompt.sound", "").contains("sound can't be empty"));
+        assert!(error("idle_prompt.ignore_dnd", "maybe").contains("true or false"));
+        assert!(error("idle_prompt.mode", "both").contains("expected one of urgency,"));
+        assert!(error("idle_prompt", "x").contains("expected one of urgency,"));
+        assert!(error("idle_promt.title", "x").contains("unknown notification type"));
+        assert!(apply_unset("", "notify.idle_promt.title").is_err());
+    }
+
+    #[test]
+    fn a_setting_that_does_nothing_yet_says_why() {
+        let note = |contents: &str, key: &str| why_no_effect(&cfg(contents), key);
+        let set = "[notify.idle_prompt]\nignore_dnd = true\n";
+        let why = note(set, "notify.idle_prompt.ignore_dnd").unwrap();
+        assert!(why.contains("urgency \"critical\""), "{why}");
+        let critical = format!("{set}urgency = \"critical\"\n");
+        assert_eq!(note(&critical, "notify.idle_prompt.ignore_dnd"), None);
+        assert!(note(set, "notify.idle_prompt.sound").is_some());
+        let ringing = format!("play_sound = true\n{set}");
+        assert_eq!(note(&ringing, "notify.idle_prompt.sound"), None);
+        assert!(note("", "notify.auth_success.title").is_some());
+        assert_eq!(note("", "mode"), None);
     }
 
     #[test]
@@ -610,6 +904,13 @@ mod tests {
         assert_eq!(v["config"]["quiet_hours"], "22:00-08:00");
 
         assert_eq!(v["watch_paths"], serde_json::json!(["/x/config.toml"]));
+        // The settings window needs these for every type it has a row for.
+        assert_eq!(v["config"]["notify"], serde_json::json!({}));
+        assert_eq!(
+            v["type_defaults"]["permission_prompt"],
+            serde_json::json!({"urgency": "critical", "title": "Claude Code — Permission Required"})
+        );
+        assert_eq!(v["type_defaults"].as_object().unwrap().len(), 4);
         assert_eq!(v["warnings"], serde_json::json!([]));
 
         let missing = get_json(p, p, Ok(None));
@@ -618,14 +919,8 @@ mod tests {
         assert!(missing["config"]["quiet_hours"].is_null());
 
         let broken = get_json(p, p, ok("[ nope"));
-        assert!(broken["error"].is_string());
-        // toml gives no reason of its own here; the UI shows ours, like doctor.
-        let no_reason = get_json(p, p, ok("mode ="));
-        let error = no_reason["error"].as_str().unwrap();
-        assert!(
-            error.contains("unexpected character or end of file"),
-            "{error}"
-        );
+        let error = broken["error"].as_str().unwrap();
+        assert!(error.contains("column 7: unclosed table"), "{error}");
 
         // Unreadable is an error, not "not created yet".
         let unreadable = get_json(p, p, Err(anyhow!("can't read: invalid UTF-8")));
@@ -637,6 +932,22 @@ mod tests {
         assert!(bad_quiet["config"]["quiet_hours"].is_null());
         assert_eq!(bad_quiet["warnings"].as_array().unwrap().len(), 1);
         assert!(bad_quiet["error"].is_null());
+
+        // Neither is a setting that we don't know, or a number that is too high.
+        let other = get_json(
+            p,
+            p,
+            ok("play_sounds = true\nnotification_timeout_ms = 4000000000\n"),
+        );
+        assert_eq!(other["config"]["notification_timeout_ms"], 600_000);
+        assert_eq!(other["warnings"].as_array().unwrap().len(), 2);
+        assert!(other["error"].is_null());
+
+        // The same goes for a border that can't be.
+        let bad_border = get_json(p, p, ok("border_width = 99\nborder_color = \"red\"\n"));
+        assert_eq!(bad_border["config"]["border_width"], 50);
+        assert_eq!(bad_border["config"]["border_color"], "#00ff41");
+        assert_eq!(bad_border["warnings"].as_array().unwrap().len(), 2);
 
         // A misspelled type is kept in the list, but said to be unknown.
         let typo = get_json(p, p, ok("notify_types = [\"idle_promt\"]\n"));
@@ -650,6 +961,24 @@ mod tests {
         );
         assert!(typo["error"].is_null());
 
+        // In TOML, a setting below a table's line belongs to that table.
+        let below = get_json(
+            p,
+            p,
+            ok("[notify.idle_prompt]\ntitle = \"x\"\nmode = \"both\"\n[notify.typo]\n"),
+        );
+        let warnings = below["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("\"mode\" below [notify.idle_prompt]"),
+            "{warning}"
+        );
+        assert_eq!(
+            below["config"]["notify"],
+            serde_json::json!({"idle_prompt": {"title": "x"}, "typo": {}})
+        );
+
         let linked = get_json(p, Path::new("/dots/cf.toml"), Ok(None));
         assert_eq!(
             linked["watch_paths"],
@@ -657,8 +986,112 @@ mod tests {
         );
     }
 
+    const CLI_JS: &str = include_str!("../extension/cli.js");
+    const CLI_OUTPUT_JS: &str = include_str!("../extension/cliOutput.js");
+    const PREFS_JS: &str = include_str!("../extension/prefs.js");
+
+    /// What each line of the JavaScript list `name` starts with: `['this', …],`.
+    fn names_in<'a>(js: &'a str, name: &str) -> Vec<&'a str> {
+        let (_, list) = js.split_once(&format!("const {name} = [\n")).expect(name);
+        let (list, _) = list.split_once("\n];").expect("the end of the list");
+        list.lines()
+            .map(|line| {
+                let line = line.trim().strip_prefix("['").expect(line);
+                line.split_once('\'').expect(line).0
+            })
+            .collect()
+    }
+
+    /// The names of all variants of `T`, which serde gives for a wrong one:
+    /// "unknown variant `?`, expected one of `both`, …".
+    fn names_of<T: for<'de> Deserialize<'de> + fmt::Debug>() -> Vec<String> {
+        let error = serde_json::from_str::<T>("\"?\"").unwrap_err().to_string();
+        let quoted = error.split('`').skip(1).step_by(2);
+        quoted.skip(1).map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn the_settings_window_has_the_same_limits() {
+        for row in [
+            format!("'border_width', 1, [0, {MAX_WIDTH}, 1]"),
+            // This one is only about the border there.
+            format!(
+                "'notification_timeout_ms', [1, {}, 1]",
+                MAX_DURATION_MS / 1000
+            ),
+            format!(
+                "'alert_interval_ms', [0, {}, 1]",
+                MAX_ALERT_INTERVAL_MS / 1000
+            ),
+        ] {
+            assert!(PREFS_JS.contains(&row), "no {row}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_has_the_same_choices() {
+        let types = NotificationType::CONFIGURABLE.each_ref();
+        let types = types.map(NotificationType::name);
+        assert_eq!(names_in(CLI_JS, "TYPES"), types);
+        assert_eq!(names_in(CLI_JS, "MODES"), names_of::<Mode>());
+        assert_eq!(names_in(PREFS_JS, "URGENCIES"), names_of::<Urgency>());
+    }
+
+    #[test]
+    fn the_settings_window_is_made_for_this_api() {
+        let api = format!("export const REQUIRED_API = {API_VERSION};\n");
+        assert!(CLI_OUTPUT_JS.contains(&api), "no {api:?}");
+    }
+
+    #[test]
+    fn the_template_names_all_choices() {
+        let after = |start| {
+            let line = TEMPLATE.lines().find_map(|line| line.strip_prefix(start));
+            let mut names: Vec<_> = line.expect(start).split(", ").collect();
+            names.sort_unstable();
+            names
+        };
+        let mut types = NotificationType::CONFIGURABLE.each_ref();
+        types.sort_unstable_by_key(|t| t.name());
+        assert_eq!(after("# Available: "), types.map(NotificationType::name));
+        let modes = names_of::<Mode>().into_iter().map(|m| format!("{m:?}"));
+        assert_eq!(after("# Mode: "), modes.collect::<Vec<_>>());
+    }
+
     #[test]
     fn template_is_valid_and_enabled() {
         assert!(cfg(TEMPLATE).enabled);
+    }
+
+    #[test]
+    fn the_example_in_the_template_works() {
+        let (above, example) = TEMPLATE.split_once("\n# [notify.").unwrap();
+        let example = format!("[notify.{}", example.replace("\n# ", "\n"));
+        let config = cfg(&format!("{above}\n{example}"));
+        assert_eq!(config.problems, [""; 0]);
+        let own = serde_json::to_value(&config.notify).unwrap();
+        let own = own["permission_prompt"].as_object().unwrap().keys();
+        assert_eq!(own.collect::<Vec<_>>(), TYPE_KEYS);
+    }
+
+    #[test]
+    fn the_template_and_the_readme_have_the_defaults() {
+        const README: &str = include_str!("../README.md");
+        let json = |config: &Config| serde_json::to_value(config).unwrap();
+        let defaults = json(&Config::default());
+        assert_eq!(json(&cfg(TEMPLATE)), defaults);
+        assert!(README.contains(&format!("```toml\n{TEMPLATE}```\n")));
+        // | `key` | values | default | description |
+        for key in KEYS {
+            let default = match &defaults[key] {
+                serde_json::Value::Null => "unset".to_string(),
+                value => format!("`{}`", value.to_string().replace(',', ", ")),
+            };
+            let row = README
+                .lines()
+                .find(|line| line.starts_with(&format!("| `{key}` |")))
+                .unwrap_or_else(|| panic!("no row for {key}"));
+            assert_eq!(row.split(" | ").nth(2), Some(default.as_str()), "{key}");
+        }
     }
 }

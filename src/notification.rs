@@ -6,7 +6,7 @@ use std::fmt;
 
 /// `notification_type` in the hook's input, and what `notify_types` in the
 /// config lists.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(from = "String", into = "String")]
 pub enum NotificationType {
     PermissionPrompt,
@@ -21,14 +21,35 @@ pub enum NotificationType {
     Other(String),
 }
 
-/// What an alert for a type looks like when Claude Code sends no message.
+/// What an alert for a type looks like when Claude Code sends no message. The
+/// config can change the title and the urgency.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Banner {
     pub title: &'static str,
     pub message: &'static str,
-    /// For notify-send. `critical` cuts through and stays (GNOME ignores the
-    /// expire time for it).
-    pub urgency: &'static str,
+    pub urgency: Urgency,
+}
+
+/// How notify-send is to show the banner. What each does is up to GNOME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    /// No banner, only in the list of notifications.
+    Low,
+    /// Not during Do Not Disturb, or over a fullscreen window.
+    Normal,
+    /// Always, and it stays until the user closes it.
+    Critical,
+}
+
+impl Urgency {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+        }
+    }
 }
 
 impl NotificationType {
@@ -78,22 +99,22 @@ impl NotificationType {
             Self::PermissionPrompt => Banner {
                 title: "Claude Code — Permission Required",
                 message: "Claude Code needs your permission to continue.",
-                urgency: "critical",
+                urgency: Urgency::Critical,
             },
             Self::IdlePrompt => Banner {
                 title: "Claude Code — Ready for Input",
                 message: "Claude Code is waiting for your input.",
-                urgency: "normal",
+                urgency: Urgency::Normal,
             },
             Self::ElicitationDialog => Banner {
                 title: "Claude Code — Question",
                 message: "Claude Code has a question for you.",
-                urgency: "normal",
+                urgency: Urgency::Normal,
             },
             Self::AuthSuccess => Banner {
                 title: "Claude Code — Authenticated",
                 message: "Authentication successful.",
-                urgency: "normal",
+                urgency: Urgency::Normal,
             },
             Self::ElicitationUrlDialog
             | Self::ElicitationComplete
@@ -101,7 +122,7 @@ impl NotificationType {
             | Self::Other(_) => Banner {
                 title: "Claude Code",
                 message: "Claude Code needs attention.",
-                urgency: "normal",
+                urgency: Urgency::Normal,
             },
         }
     }
@@ -175,10 +196,11 @@ mod tests {
     fn only_permission_prompts_are_critical() {
         assert_eq!(
             NotificationType::PermissionPrompt.banner().urgency,
-            "critical"
+            Urgency::Critical
         );
         for t in ["idle_prompt", "elicitation_dialog", "auth_success", ""] {
-            assert_eq!(NotificationType::from(t).banner().urgency, "normal", "{t}");
+            let banner = NotificationType::from(t).banner();
+            assert_eq!(banner.urgency, Urgency::Normal, "{t}");
         }
     }
 }

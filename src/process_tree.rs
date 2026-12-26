@@ -1,3 +1,4 @@
+use crate::debug_log::debug;
 use crate::subprocess::output_within;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -29,18 +30,24 @@ const KNOWN_TERMINALS: &[&str] = &[
     "st",
     "urxvt",
     "rxvt",
+    "kgx",
+    "ptyxis",
+    "ghostty",
 ];
 
-/// Whether a `/proc` comm name identifies a known terminal emulator.
+/// Whether a process that runs `program` has this `/proc` comm name.
 ///
 /// The kernel truncates the name to 15 chars (`TASK_COMM_LEN`), so
 /// `gnome-terminal-server` (21 chars) arrives as `gnome-terminal-` (15). Match
 /// on exact equality, OR — when the name is exactly 15 chars (i.e. possibly
-/// truncated) — when a known terminal name starts with it.
+/// truncated) — when the program's name starts with it.
+fn is_name_of(program: &str, name: &str) -> bool {
+    name == program || (name.len() == 15 && program.starts_with(name))
+}
+
+/// Whether a `/proc` comm name identifies a known terminal emulator.
 fn is_known_terminal(name: &str) -> bool {
-    KNOWN_TERMINALS
-        .iter()
-        .any(|t| name == *t || (name.len() == 15 && t.starts_with(name)))
+    KNOWN_TERMINALS.iter().any(|t| is_name_of(t, name))
 }
 
 /// Whether a `/proc` comm name is the tmux server's. No terminal is above that
@@ -51,36 +58,152 @@ fn is_tmux_server(name: &str) -> bool {
 }
 
 /// The terminal that `pid` runs in: its nearest ancestor that is one. Inside
-/// tmux, that of a client which shows the session.
-pub fn terminal_pid_from(pid: u32) -> Option<u32> {
-    walk_tree(pid, &mut HashSet::new())
+/// tmux, that of a client which shows the session. `extra` are the names of
+/// terminals that we don't know (`extra_terminals` in the config).
+pub fn terminal_pid_from(pid: u32, extra: &[String]) -> Option<u32> {
+    let terminal = Search::new(&Running, extra).above(pid);
+    if terminal.is_none() {
+        debug!("no known terminal above process {pid}");
+    }
+    terminal
 }
 
-/// `visited` keeps tmux clients that run inside each other's sessions from
-/// leading back to where we came from.
-fn walk_tree(mut pid: u32, visited: &mut HashSet<u32>) -> Option<u32> {
-    let mut child = None;
-    while !visited.contains(&pid) {
-        let stat = Stat::read(pid)?;
-        let name = stat.name()?;
-        if is_known_terminal(name) {
-            return Some(pid);
-        }
-        if is_tmux_server(name) {
-            let Some(clients) = tmux_client_pids(pid, child?) else {
-                visited.insert(pid); // it may hang, so it isn't asked again
-                return None;
-            };
-            // Not every client has a terminal here: think of one over ssh.
-            return clients
-                .into_iter()
-                .find_map(|client| walk_tree(client, visited));
-        }
-        visited.insert(pid);
-        child = Some(pid);
-        pid = stat.parent()?;
+/// What `doctor` tells about the terminal that we run in.
+pub enum OurTerminal {
+    Found {
+        pid: u32,
+        name: String,
+    },
+    /// The names of the processes above us. One may be a terminal.
+    Unknown(Vec<String>),
+    /// We don't run in one, like when the settings window starts us.
+    None,
+}
+
+pub fn our_terminal(extra: &[String]) -> OurTerminal {
+    let mut search = Search::new(&Running, extra);
+    let found = search.above(std::os::unix::process::parent_id());
+    if let Some(pid) = found {
+        let name = Stat::read(pid).and_then(|stat| Some(full_name(stat.name()?, extra)));
+        return OurTerminal::Found {
+            pid,
+            name: name.unwrap_or_default(),
+        };
     }
-    None
+    if !search.visited.iter().any(|v| v.in_terminal) {
+        return OurTerminal::None;
+    }
+    let mut names: Vec<String> = search.visited.into_iter().map(|v| v.name).collect();
+    names.dedup();
+    OurTerminal::Unknown(names)
+}
+
+/// The name of a terminal, with what the kernel cut off.
+fn full_name(name: &str, extra: &[String]) -> String {
+    let known = KNOWN_TERMINALS.iter().copied();
+    let mut terminals = known.chain(extra.iter().map(String::as_str));
+    let full = terminals.find(|t| is_name_of(t, name));
+    full.unwrap_or(name).to_string()
+}
+
+/// What a `Search` asks about processes. Its tests make them up.
+trait Processes {
+    fn stat(&self, pid: u32) -> Option<Stat>;
+    /// See `tmux_client_pids`.
+    fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>>;
+}
+
+/// The processes that run on this computer.
+struct Running;
+
+impl Processes for Running {
+    fn stat(&self, pid: u32) -> Option<Stat> {
+        Stat::read(pid)
+    }
+
+    fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>> {
+        tmux_client_pids(server, child)
+    }
+}
+
+/// A search for the terminal that a process runs in.
+struct Search<'a, P> {
+    processes: &'a P,
+    extra: &'a [String],
+    /// The processes that aren't one. This keeps tmux clients that run inside
+    /// each other's sessions from leading back to where we came from.
+    visited: Vec<Visited>,
+}
+
+struct Visited {
+    pid: u32,
+    name: String,
+    in_terminal: bool,
+}
+
+impl<'a, P: Processes> Search<'a, P> {
+    fn new(processes: &'a P, extra: &'a [String]) -> Self {
+        Self {
+            processes,
+            extra,
+            visited: Vec::new(),
+        }
+    }
+
+    /// The PID of the terminal that `pid` runs in, or that it is.
+    fn above(&mut self, mut pid: u32) -> Option<u32> {
+        let mut child = None;
+        while !self.visited.iter().any(|v| v.pid == pid) {
+            let stat = self.processes.stat(pid)?;
+            let name = stat.name()?;
+            debug!("looking for the terminal: process {pid} is {name:?}");
+            if is_known_terminal(name) {
+                return Some(pid);
+            }
+            if self.extra.iter().any(|t| is_name_of(t, name)) {
+                return self.outermost(pid, stat);
+            }
+            let visited = Visited {
+                pid,
+                name: name.to_string(),
+                in_terminal: stat.in_terminal(),
+            };
+            if is_tmux_server(name) {
+                let Some(clients) = self.processes.tmux_clients(pid, child?) else {
+                    self.visited.push(visited); // it may hang, so it isn't asked again
+                    return None;
+                };
+                // Not every client has a terminal here: think of one over ssh.
+                return clients.into_iter().find_map(|client| self.above(client));
+            }
+            self.visited.push(visited);
+            child = Some(pid);
+            pid = stat.parent()?;
+        }
+        None
+    }
+
+    /// The last process above `pid` that still has its name. An editor like VS Code
+    /// runs its terminals in a helper process, but has its windows in the main one.
+    /// Not for the terminals we know: one that opens another isn't its window.
+    fn outermost(&self, mut pid: u32, stat: Stat) -> Option<u32> {
+        let name = stat.name()?.to_string();
+        let mut parent = stat.parent();
+        // There can't be more, but PIDs are given out again while we look.
+        for _ in 0..10 {
+            let Some((above, stat)) = parent.and_then(|p| Some((p, self.processes.stat(p)?)))
+            else {
+                break;
+            };
+            if stat.name() != Some(&name) {
+                break;
+            }
+            debug!("looking for the terminal: process {above} is {name:?} too");
+            pid = above;
+            parent = stat.parent();
+        }
+        Some(pid)
+    }
 }
 
 /// The one line of `/proc/<pid>/stat`, which has all we want to know about a
@@ -111,6 +234,13 @@ impl Stat {
 
     fn parent(&self) -> Option<u32> {
         self.field(4)
+    }
+
+    /// Whether it runs in a terminal window, known or not, or over ssh: whether its
+    /// terminal is a pseudoterminal. The kernel's documentation has their numbers.
+    fn in_terminal(&self) -> bool {
+        let device: Option<u32> = self.field(7);
+        device.is_some_and(|device| (136..144).contains(&((device >> 8) & 0xfff)))
     }
 
     fn threads(&self) -> Option<usize> {
@@ -174,6 +304,7 @@ fn tmux_client_pids(server: u32, child: u32) -> Option<Vec<u32>> {
     // There is no session when the pane is gone.
     let (pid, session) = first.split_once(' ').unwrap_or((first, ""));
     if pid.parse() != Ok(server) {
+        debug!("tmux server {pid:?} answered instead of {server}");
         return None; // another server's panes and sessions
     }
     let clients = pick_clients(clients, session);
@@ -255,17 +386,17 @@ impl TmuxPane {
 
     /// Make a client show this pane; returns the terminal which that runs in. It
     /// is the first of `pick_clients` that has one here: another may be over ssh.
-    pub fn show(&self) -> Result<Option<u32>> {
+    pub fn show(&self, extra: &[String]) -> Result<Option<u32>> {
         let session = self.tmux(&["display-message", "-p", "-t", &self.pane, "#{session_id}"])?;
         let clients = self.tmux(&["list-clients", "-F", CLIENT_FORMAT])?;
         let clients = pick_clients(&clients, &session);
         let first = clients
             .first()
             .context("that session's tmux isn't attached to any terminal")?;
-        let mut visited = HashSet::new();
+        let mut search = Search::new(&Running, extra);
         let (client, terminal) = clients
             .iter()
-            .find_map(|client| Some((client, Some(walk_tree(client.pid, &mut visited)?))))
+            .find_map(|client| Some((client, Some(search.above(client.pid)?))))
             .unwrap_or((first, None));
         if !client.on_session {
             self.tmux(&["switch-client", "-c", client.name, "-t", &session])?;
@@ -418,7 +549,190 @@ fn lists_pane(shown: &str, pane: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::os::unix::ffi::OsStrExt;
+
+    /// Made-up processes.
+    #[derive(Default)]
+    struct MadeUp {
+        /// The PID, name and parent of each.
+        processes: Vec<(u32, &'static str, u32)>,
+        /// The clients of each tmux server. One that isn't here doesn't answer.
+        clients: Vec<(u32, Vec<u32>)>,
+        /// The tmux servers that were asked, and about which child.
+        asked: RefCell<Vec<(u32, u32)>>,
+    }
+
+    impl Processes for MadeUp {
+        fn stat(&self, pid: u32) -> Option<Stat> {
+            let (_, name, parent) = self.processes.iter().find(|p| p.0 == pid)?;
+            Some(Stat(format!("{pid} ({name}) S {parent}")))
+        }
+
+        fn tmux_clients(&self, server: u32, child: u32) -> Option<Vec<u32>> {
+            self.asked.borrow_mut().push((server, child));
+            let (_, clients) = self.clients.iter().find(|c| c.0 == server)?;
+            Some(clients.clone())
+        }
+    }
+
+    fn terminal_above(pid: u32, processes: &MadeUp) -> Option<u32> {
+        Search::new(processes, &[]).above(pid)
+    }
+
+    #[test]
+    fn the_terminal_is_the_nearest_one_above() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "gnome-terminal-", 1),
+                (20, "kitty", 10),
+                (30, "bash", 20),
+                (40, "claude", 30),
+            ],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(40, &processes), Some(20));
+        assert_eq!(terminal_above(20, &processes), Some(20));
+        assert_eq!(terminal_above(10, &processes), Some(10));
+        assert_eq!(terminal_above(1, &processes), None);
+    }
+
+    #[test]
+    fn the_search_ends_without_a_terminal() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (2, "sshd", 1),
+                (3, "claude", 2),
+                // Its parent has just exited.
+                (4, "claude", 99),
+                // The kernel has no loops, but a PID can be given out again while
+                // we look.
+                (5, "own parent", 5),
+                (6, "claude", 7),
+                (7, "bash", 6),
+            ],
+            ..MadeUp::default()
+        };
+        for pid in [0, 3, 4, 5, 6, 99] {
+            assert_eq!(terminal_above(pid, &processes), None, "{pid}");
+        }
+        assert_eq!(*processes.asked.borrow(), []);
+    }
+
+    #[test]
+    fn an_extra_terminal_has_its_windows_in_the_outermost_process() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "code", 1),
+                (11, "code", 10),
+                (12, "zsh", 11),
+                (13, "tmux: client", 12),
+                // Opened from the terminal above it.
+                (20, "foot", 1),
+                (21, "foot", 20),
+                (22, "code", 21),
+                (30, "a-terminal-with", 1),
+                // Neither can be, but the search must end.
+                (40, "code", 40),
+                (41, "code", 42),
+                (42, "code", 41),
+                (50, "tmux: server", 1),
+                (51, "claude", 50),
+            ],
+            clients: vec![(50, vec![13])],
+            ..MadeUp::default()
+        };
+        let extra = ["code", "a-terminal-with-a-long-name"].map(String::from);
+        let above = |pid| Search::new(&processes, &extra).above(pid);
+        for pid in [10, 11, 12, 51] {
+            assert_eq!(above(pid), Some(10), "{pid}");
+            assert_eq!(terminal_above(pid, &processes), None, "{pid}");
+        }
+        assert_eq!(above(21), Some(21));
+        assert_eq!(above(22), Some(22));
+        assert_eq!(above(30), Some(30));
+        assert_eq!(above(40), Some(40));
+        assert!(above(41).is_some());
+        assert_eq!(full_name("a-terminal-with", &extra), extra[1]);
+        assert_eq!(full_name("gnome-terminal-", &[]), "gnome-terminal-server");
+        assert_eq!(full_name("code", &[]), "code");
+    }
+
+    #[test]
+    fn a_pseudoterminal_is_a_terminal_and_the_console_is_not() {
+        let in_terminal = |device: u32| Stat(format!("7 (a) S 1 7 7 {device} 7")).in_terminal();
+        // As stat(1) and /proc have them: /dev/pts/3, /dev/pts/300, and no
+        // terminal, /dev/tty2, /dev/ttyS0.
+        assert!([34819, 1_083_436].map(in_terminal).iter().all(|t| *t));
+        assert!(![0, 1026, 1088].map(in_terminal).iter().any(|t| *t));
+    }
+
+    #[test]
+    fn in_tmux_the_terminal_is_above_a_client() {
+        let processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "tmux: server", 1),
+                (11, "bash", 10),
+                (12, "claude", 11),
+                (20, "sshd", 1),
+                (21, "tmux: client", 20),
+                (30, "kitty", 1),
+                (31, "tmux: client", 30),
+                (40, "foot", 1),
+                (41, "tmux: client", 40),
+            ],
+            // The best one runs over ssh, so it has no terminal here.
+            clients: vec![(10, vec![21, 31, 41])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(12, &processes), Some(30));
+        assert_eq!(*processes.asked.borrow(), [(10, 11)]);
+        // There is no pane to ask about.
+        assert_eq!(terminal_above(10, &processes), None);
+    }
+
+    #[test]
+    fn tmux_clients_inside_each_others_sessions_are_no_endless_loop() {
+        let mut processes = MadeUp {
+            processes: vec![
+                (1, "systemd", 0),
+                (10, "tmux: server", 1),
+                (11, "claude", 10),
+                (12, "tmux: client", 10),
+                (20, "tmux: server", 1),
+                (21, "tmux: client", 20),
+                (30, "kitty", 1),
+                (31, "tmux: client", 30),
+            ],
+            clients: vec![(10, vec![21]), (20, vec![12])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(11, &processes), None);
+        // The way out can be another client of the outer one.
+        processes.clients = vec![(10, vec![21]), (20, vec![12, 31])];
+        assert_eq!(terminal_above(11, &processes), Some(30));
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_is_asked_once() {
+        let processes = MadeUp {
+            processes: vec![
+                (10, "tmux: server", 1),
+                (11, "tmux: client", 10),
+                (12, "tmux: client", 10),
+                (20, "tmux: server", 1),
+                (21, "claude", 20),
+            ],
+            clients: vec![(20, vec![11, 12])],
+            ..MadeUp::default()
+        };
+        assert_eq!(terminal_above(21, &processes), None);
+        assert_eq!(*processes.asked.borrow(), [(20, 21), (10, 11)]);
+    }
 
     #[test]
     fn a_tmux_target_is_a_pane_or_else_a_session() {
@@ -574,6 +888,11 @@ mod tests {
         assert!(is_known_terminal("gnome-terminal-server"));
         assert!(is_known_terminal("xfce4-terminal"));
         assert!(is_known_terminal("st"));
+        // As seen in GNOME 50. Above the shell is `ptyxis-agent`, then `ptyxis`.
+        assert!(is_known_terminal("kgx"));
+        assert!(is_known_terminal("ptyxis"));
+        assert!(!is_known_terminal("ptyxis-agent"));
+        assert!(is_known_terminal("ghostty"));
     }
 
     #[test]

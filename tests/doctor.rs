@@ -5,7 +5,7 @@ mod common;
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// An empty folder inside target/ for one test in one run, removed afterwards.
 struct TestDir(PathBuf);
@@ -39,21 +39,28 @@ fn stub(dir: &Path, name: &str, mode: u32) {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod stub");
 }
 
-/// The binary with nothing in its environment but these. `desktop` is
-/// `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
-fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
+/// The binary with nothing in its environment but these, in a Wayland session.
+/// `desktop` is `XDG_CURRENT_DESKTOP`; `None` leaves it unset.
+fn run(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claude-focus"));
     cmd.args(args)
         .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_DIRS", home.join("usr/share")) // or it finds an installed package
         .env("XDG_RUNTIME_DIR", home) // or `list` cleans up the real session files
         .env("DBUS_SESSION_BUS_ADDRESS", common::address(home))
+        .env("WAYLAND_DISPLAY", "wayland-0")
         .env("PATH", std::env::join_paths(path).expect("join PATH"));
     if let Some(d) = desktop {
         cmd.env("XDG_CURRENT_DESKTOP", d);
     }
-    let out = cmd.output().expect("run claude-focus");
+    cmd.output().expect("run claude-focus")
+}
+
+/// What it prints then.
+fn claude_focus(home: &Path, path: &[&Path], desktop: Option<&str>, args: &[&str]) -> String {
+    let out = run(home, path, desktop, args);
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
@@ -188,18 +195,54 @@ fn no_config_yet_passes() {
     );
 }
 
-/// The same file is what tests/extension/cliOutput.test.mjs gives the settings
-/// window's parser.
 #[test]
 fn a_config_mistake_shows_its_reason_and_the_line() {
     let dir = TestDir::new("config-mistake");
     write_config(&dir, "# my config\nmode = \"loud\"\n");
+    let expected = "claude-focus doctor
+
+  [FAIL] config parses
+         fix: fix the TOML error: TOML parse error at line 2, column 8: unknown variant `loud`, expected one of `both`, `focus-only`, `notify-only`
+  |
+2 | mode = \"loud\"
+  |        ^^^^^^
+";
     let out = doctor(&dir);
-    let expected = include_str!("extension/doctorConfigMistake.txt");
-    let report = out
-        .strip_prefix("claude-focus doctor\n\n")
-        .expect("doctor's header");
-    assert!(report.starts_with(expected), "{out}");
+    assert!(out.starts_with(expected), "{out}");
+}
+
+/// The same file is what tests/extension/cliOutput.test.mjs gives the settings
+/// window's reader.
+#[test]
+fn the_report_can_be_had_as_json() {
+    let dir = TestDir::new("json");
+    write_config(&dir, "# my config\nmode = \"loud\"\n");
+    let out = run(&dir, &[&dir], None, &["doctor", "--json"]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor's JSON");
+    let expected = include_str!("extension/doctor.json");
+    let expected: serde_json::Value = serde_json::from_str(expected).expect("the file's JSON");
+    assert_eq!(report, expected, "{report:#}");
+}
+
+#[test]
+fn a_failed_check_shows_in_the_exit_code_but_a_warning_does_not() {
+    let dir = TestDir::new("exit-code");
+    stub(&dir, "notify-send", 0o755);
+    write_hooks(&dir);
+    let result = |config: &str, args: &[&str]| {
+        write_config(&dir, config);
+        let out = run(&dir, &[&dir], None, args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), stderr)
+    };
+    for args in [&["doctor"][..], &["doctor", "--json"]] {
+        // Auto-focus doesn't work here, and alerts are off.
+        let fine = (Some(0), String::new());
+        assert_eq!(result("enabled = false\n", args), fine, "{args:?}");
+        let message = "claude-focus: 1 of 9 checks failed\n".to_string();
+        let config = "play_sound = true\nsound_file = \"/dev/null\"\n";
+        assert_eq!(result(config, args), (Some(1), message), "{args:?}");
+    }
 }
 
 #[test]
@@ -240,7 +283,7 @@ fn no_settings_json_means_the_hook_is_missing() {
     let out = doctor(&dir);
     assert_eq!(
         rows(&out, "hook"),
-        ["[FAIL] Notification hook registered | fix: run scripts/install.sh"]
+        ["[FAIL] Notification hook registered | fix: claude-focus setup"]
     );
     assert_eq!(rows(&out, "settings.json"), [""; 0]);
     assert!(!list_says_hooks_are_ok(&dir));
@@ -267,17 +310,16 @@ fn each_hook_is_checked_on_its_own() {
         rows(&doctor(&dir), "hook"),
         [
             "[PASS] Notification hook registered",
-            "[FAIL] SessionStart hook registered (title tagging) | fix: re-run scripts/install.sh",
+            "[FAIL] SessionStart hook registered (title tagging) | fix: claude-focus setup",
         ]
     );
     assert!(!list_says_hooks_are_ok(&dir));
 }
 
-#[test]
-fn registered_hooks_are_found() {
-    let dir = TestDir::new("settings-full");
+/// Register all hooks.
+fn write_hooks(home: &Path) {
     let entry = serde_json::json!([{"hooks": [{"type": "command",
-        "command": format!("{}/.local/bin/claude-focus", dir.display())}]}]);
+        "command": format!("{}/.local/bin/claude-focus", home.display())}]}]);
     let events = [
         "Notification",
         "SessionStart",
@@ -292,7 +334,13 @@ fn registered_hooks_are_found() {
         .map(|event| (event.to_string(), entry.clone()))
         .collect();
     let settings = serde_json::json!({"hooks": hooks});
-    write_claude_settings(&dir, &settings.to_string());
+    write_claude_settings(home, &settings.to_string());
+}
+
+#[test]
+fn registered_hooks_are_found() {
+    let dir = TestDir::new("settings-full");
+    write_hooks(&dir);
     let out = doctor(&dir);
     assert_eq!(
         rows(&out, "hook"),
@@ -354,31 +402,39 @@ fn an_installed_sound_player_is_named_even_while_sound_is_off() {
 /// Doctor's desktop row for this `mode` and `XDG_CURRENT_DESKTOP`.
 fn desktop_rows(home: &Path, mode: &str, desktop: Option<&str>) -> Vec<String> {
     write_config(home, &format!("mode = \"{mode}\"\n"));
-    rows(
-        &claude_focus(home, &[home], desktop, &["doctor"]),
-        "desktop is",
-    )
+    let out = claude_focus(home, &[home], desktop, &["doctor"]);
+    [rows(&out, "desktop is"), rows(&out, "auto-focus works")].concat()
 }
 
 #[test]
-fn another_desktop_warns_that_auto_focus_is_off() {
+fn a_desktop_without_a_backend_warns_that_auto_focus_is_off() {
     let dir = TestDir::new("desktop-other");
-    for mode in ["both", "focus-only"] {
+    const OFF: &str = "[WARN] auto-focus works on this desktop | auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP";
+    for other in ["Hyprland", "Budgie:GNOME"] {
         assert_eq!(
-            desktop_rows(&dir, mode, Some("KDE")),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"KDE\""]
+            desktop_rows(&dir, "both", Some(other)),
+            [format!("{OFF} is \"{other}\"")]
         );
-        assert_eq!(
-            desktop_rows(&dir, mode, Some("Budgie:GNOME")),
-            ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP is \"Budgie:GNOME\""]
-        );
-        for unset in [None, Some("")] {
-            assert_eq!(
-                desktop_rows(&dir, mode, unset),
-                ["[WARN] desktop is GNOME | auto-focus is off: it needs GNOME Shell, and XDG_CURRENT_DESKTOP isn't set"]
-            );
-        }
     }
+    for unset in [None, Some("")] {
+        assert_eq!(
+            desktop_rows(&dir, "both", unset),
+            [format!("{OFF} isn't set")]
+        );
+    }
+}
+
+#[test]
+fn focus_only_fails_where_it_makes_alerts_do_nothing() {
+    let dir = TestDir::new("desktop-focus-only");
+    assert_eq!(
+        desktop_rows(&dir, "focus-only", Some("Hyprland")),
+        ["[FAIL] auto-focus works on this desktop | fix: claude-focus config set mode notify-only — alerts do nothing now, because auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP is \"Hyprland\""]
+    );
+    assert_eq!(
+        desktop_rows(&dir, "focus-only", Some("GNOME")),
+        ["[PASS] desktop is GNOME"]
+    );
 }
 
 #[test]
@@ -393,21 +449,133 @@ fn gnome_gets_no_desktop_warning() {
 }
 
 #[test]
+fn names_the_terminal_that_it_runs_in() {
+    let dir = TestDir::new("terminal");
+    let terminal = dir.join("my-terminal");
+    std::fs::write(&terminal, "#!/bin/sh\necho $$\n\"$@\"\nexit\n").expect("write terminal");
+    std::fs::set_permissions(&terminal, PermissionsExt::from_mode(0o755)).expect("chmod it");
+    let found = |config: &str, desktop: &str| {
+        write_config(&dir, config);
+        let mut cmd = Command::new(&terminal);
+        cmd.args([env!("CARGO_BIN_EXE_claude-focus"), "doctor"])
+            .env_clear()
+            .env("HOME", &*dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", common::address(&dir))
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .env("XDG_CURRENT_DESKTOP", desktop)
+            .env("PATH", &*dir);
+        let out = cmd.output().expect("run the terminal");
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        let pid = out.lines().next().expect("the terminal's PID");
+        let row = format!("[PASS] terminal recognized (my-terminal, process {pid})");
+        rows(&out, "terminal recognized").contains(&row)
+    };
+    let extra = "extra_terminals = [\"my-terminal\"]\n";
+    assert!(found(extra, "GNOME"));
+    assert!(!found("", "GNOME"));
+    // Alerts don't look for the window then.
+    assert!(!found(&format!("mode = \"notify-only\"\n{extra}"), "GNOME"));
+    assert!(!found(extra, "Hyprland"));
+}
+
+#[test]
+fn another_backend_is_asked_whether_it_answers() {
+    let dir = TestDir::new("desktop-kwin");
+    let row = || desktop_rows(&dir, "both", Some("KDE")).join("\n");
+    let no_bus = row();
+    assert!(
+        no_bus.starts_with("[FAIL] auto-focus works on this desktop (KWin) | fix: "),
+        "{no_bus}"
+    );
+    common::with_kwin(&dir, &[]);
+    assert_eq!(row(), "[PASS] auto-focus works on this desktop (KWin)");
+}
+
+#[test]
 fn notifications_only_gets_no_desktop_warning() {
     let dir = TestDir::new("desktop-notify-only");
-    assert_eq!(desktop_rows(&dir, "notify-only", Some("KDE")), [""; 0]);
+    for desktop in ["KDE", "Hyprland"] {
+        assert_eq!(desktop_rows(&dir, "notify-only", Some(desktop)), [""; 0]);
+    }
+}
+
+#[test]
+fn the_extension_is_only_checked_where_alerts_use_it() {
+    let dir = TestDir::new("extension-unused");
+    let extension_rows = |mode: &str, desktop: &str| {
+        write_config(&dir, &format!("mode = \"{mode}\"\n"));
+        let out = claude_focus(&dir, &[&dir], Some(desktop), &["doctor"]);
+        rows(&out, "extension")
+    };
+    for mode in ["both", "focus-only"] {
+        // Neither answering nor enabled.
+        assert_eq!(extension_rows(mode, "GNOME").len(), 2, "{mode}");
+        assert_eq!(extension_rows(mode, "KDE"), [""; 0], "{mode}");
+    }
+    assert_eq!(extension_rows("notify-only", "GNOME"), [""; 0]);
+    assert_eq!(extension_rows("notify-only", "KDE"), [""; 0]);
+}
+
+#[test]
+fn notifications_and_sound_are_not_checked_with_focus_only() {
+    let dir = TestDir::new("notify-unused");
+    // Everything they need is missing.
+    let missing = |mode: &str| {
+        write_config(
+            &dir,
+            &format!("mode = \"{mode}\"\nplay_sound = true\nsound_file = \"/no/such/file\"\n"),
+        );
+        let out = doctor(&dir);
+        let mut found = rows(&out, "notify-send");
+        found.extend(rows(&out, "sound"));
+        found
+    };
+    for mode in ["both", "notify-only"] {
+        let found = missing(mode);
+        assert_eq!(found.len(), 3, "{mode}: {found:?}");
+        assert!(
+            found.iter().all(|row| row.starts_with("[FAIL]")),
+            "{found:?}"
+        );
+    }
+    assert_eq!(missing("focus-only"), [""; 0]);
+}
+
+#[test]
+fn settings_per_type_are_checked() {
+    let dir = TestDir::new("per-type");
+    write_config(
+        &dir,
+        "mode = \"notify-only\"\nplay_sound = true\nsound_file = \"/dev/null\"\n\
+         [notify.permission_prompt]\nsound = \"/no/such/file\"\n\
+         [notify.idle_prompt]\nsound = \"none\"\ndebug_log = true\n\
+         [notify.elicitation_dialog]\nurgency = \"low\"\n\
+         [notify.auth_success]\nsound = \"/not/used\"\n",
+    );
+    let out = doctor(&dir);
+    assert_eq!(
+        rows(&out, "sound file"),
+        [
+            "[PASS] sound file exists",
+            "[FAIL] sound file for permission_prompt exists | fix: set notify.permission_prompt.sound to a real path or \"none\"",
+        ]
+    );
+    let ignored = rows(&out, "can't be used");
+    assert_eq!(ignored.len(), 1, "{ignored:?}");
+    assert!(ignored[0].contains("\"debug_log\" below [notify.idle_prompt]"));
 }
 
 /// Doctor's rows about the running extension, with `installed` as the version in
 /// the installed metadata.json.
 fn extension_rows(home: &Path, installed: u32) -> Vec<String> {
+    extension_rows_with(home, &format!("{{\"version\": {installed}}}"))
+}
+
+/// The same with this text as the installed metadata.json.
+fn extension_rows_with(home: &Path, metadata: &str) -> Vec<String> {
     let dir = home.join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
     std::fs::create_dir_all(&dir).expect("create extension dir");
-    std::fs::write(
-        dir.join("metadata.json"),
-        format!("{{\"version\": {installed}}}"),
-    )
-    .expect("write metadata.json");
+    std::fs::write(dir.join("metadata.json"), metadata).expect("write metadata.json");
     let out = doctor(home);
     let mut found = rows(&out, "extension answering on D-Bus");
     found.extend(rows(&out, "running extension"));
@@ -448,10 +616,25 @@ fn an_extension_that_cannot_report_its_version_is_older() {
 }
 
 #[test]
-fn a_shell_without_the_extension_does_not_answer() {
+fn a_shell_without_the_extension_says_which_version_it_is() {
     let dir = TestDir::new("extension-missing");
     common::without_extension(&dir);
-    assert_eq!(extension_rows(&dir, 7), [NOT_ANSWERING]);
+    let not_loaded = format!("{NOT_ANSWERING} (GNOME Shell 49.1 is running)");
+    assert_eq!(extension_rows(&dir, 7), [not_loaded.as_str()]);
+    assert_eq!(
+        extension_rows_with(&dir, r#"{"version": 7, "shell-version": ["48", "49"]}"#),
+        [not_loaded.as_str()]
+    );
+}
+
+#[test]
+fn an_extension_not_made_for_the_running_shell_needs_an_update() {
+    let dir = TestDir::new("extension-other-shell");
+    common::without_extension(&dir);
+    assert_eq!(
+        extension_rows_with(&dir, r#"{"version": 7, "shell-version": ["47", "48"]}"#),
+        ["[FAIL] extension answering on D-Bus | fix: update claude-focus — GNOME Shell 49.1 is running, but the installed extension is only for 47, 48"]
+    );
 }
 
 #[test]
@@ -463,30 +646,30 @@ fn a_missing_or_hung_bus_does_not_answer() {
 }
 
 #[test]
-fn quiet_hours_that_are_ignored_are_reported() {
-    let dir = TestDir::new("quiet-hours");
-    let report = |value: &str| {
-        write_config(&dir, &format!("quiet_hours = \"{value}\"\n"));
-        rows(&doctor(&dir), "quiet_hours")
+fn settings_that_cannot_be_used_are_reported() {
+    let dir = TestDir::new("unusable");
+    let report = |settings: &str| {
+        write_config(&dir, settings);
+        rows(&doctor(&dir), "a setting can't be used")
     };
-    assert_eq!(report("22:00-08:00"), [""; 0]);
+    let row = |problem: &str| format!("[WARN] a setting can't be used | {problem}");
+    // The last type alerts when it's in the file, though `config set` refuses it.
+    let good = "quiet_hours = \"22:00-08:00\"\nborder_width = 0\nborder_color = \"#ff8800\"\n\
+                notify_types = [\"idle_prompt\", \"elicitation_complete\"]\n";
+    assert_eq!(report(good), [""; 0]);
+    let bad = "play_sounds = true\nnotify_types = [\"permision_prompt\", \"idle_prompt\"]\n\
+               notification_timeout_ms = 4000000000\nborder_width = 99\nborder_color = \"red\"\n\
+               quiet_hours = \"22:00-24:00\"\n";
     assert_eq!(
-        report("22:00-24:00"),
-        ["[WARN] quiet_hours is ignored | \"22:00-24:00\" isn't \"HH:MM-HH:MM\". Set it, for example: claude-focus config set quiet_hours 22:00-08:00"]
-    );
-}
-
-#[test]
-fn unknown_names_in_notify_types_are_reported() {
-    let dir = TestDir::new("notify-types");
-    let report = |types: &str| {
-        write_config(&dir, &format!("notify_types = [{types}]\n"));
-        rows(&doctor(&dir), "notify_types")
-    };
-    // The second alerts when it's in the file, though `config set` refuses it.
-    assert_eq!(report(r#""idle_prompt", "elicitation_complete""#), [""; 0]);
-    assert_eq!(
-        report(r#""permision_prompt", "idle_prompt""#),
-        ["[WARN] notify_types has an unknown name | unknown notification type \"permision_prompt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success"]
+        report(bad),
+        [
+            "unknown setting \"play_sounds\": `claude-focus config` shows the ones there are",
+            "notify_types has an unknown notification type \"permision_prompt\": expected any of permission_prompt, idle_prompt, elicitation_dialog, auth_success",
+            "notification_timeout_ms 4000000000 is too high, so it is 600000",
+            "border_width 99 is too high, so it is 50",
+            "border_color \"red\" isn't \"#rrggbb\", so it is \"#00ff41\"",
+            "quiet_hours \"22:00-24:00\" isn't \"HH:MM-HH:MM\", so it is ignored",
+        ]
+        .map(row)
     );
 }

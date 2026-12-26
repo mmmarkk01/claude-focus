@@ -1,14 +1,18 @@
-//! Calls to the GNOME Shell extension over the session bus.
+//! The session bus, and the calls to the GNOME Shell extension over it.
 
 use std::future::Future;
-use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use zbus::{connection, Connection, Type};
+use zbus::{block_on, connection, Connection, OwnedVariant, Type, Variant};
 
+use crate::border::Flash;
+use crate::debug_log::debug;
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
+use crate::gnome_x11::GnomeOnX11;
+use crate::time_limit::{ask, within, DOCTOR_LIMIT};
+use crate::windows::{is_target_focused, raise_target, Desktop};
 
 /// The bus name we call. The extension runs inside GNOME Shell and shares its
 /// connection, so its object answers under the Shell's own name. It also owns
@@ -16,50 +20,18 @@ use crate::focus::{FocusOutcome, FocusTarget, Focuser};
 /// screen lock, and whoever takes it could then answer "already focused" and
 /// so silence our alerts.
 const DEST: &str = "org.gnome.Shell";
+/// The Shell's own object, which is there without the extension too.
+const SHELL_PATH: &str = "/org/gnome/Shell";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
-/// How long the extension gets to answer, connecting to the bus included.
-const CALL_LIMIT: Duration = Duration::from_secs(1);
-
-/// The same for `doctor`, which nobody's alert is waiting for: a Shell that is
-/// only slow shouldn't be reported as not answering.
-const DOCTOR_LIMIT: Duration = Duration::from_secs(3);
-
-/// An answer that is still on its way.
-struct Pending<T> {
-    answer: Option<Receiver<T>>,
-    deadline: Instant,
-}
-
-impl<T: Send + 'static> Pending<T> {
-    /// Run `work` on a thread of its own, giving it until `limit` from now.
-    /// zbus can limit only the wait for a reply, but a hung bus can also hold up
-    /// connecting. A thread that is out of time is left behind; it ends with the
-    /// process.
-    fn start(limit: Duration, work: impl Future<Output = T> + Send + 'static) -> Self {
-        let deadline = Instant::now() + limit;
-        let (tx, rx) = mpsc::channel();
-        let thread = std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(zbus::block_on(work));
-        });
-        Self {
-            answer: thread.is_ok().then_some(rx),
-            deadline,
-        }
-    }
-
-    /// Wait for the answer. `None` when it isn't there by the deadline. One that
-    /// has already come counts even after that.
-    fn wait(self) -> Option<T> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
-        self.answer?.recv_timeout(left).ok()
-    }
-}
+/// What messages to the user call it.
+const EXTENSION: &str = "the GNOME extension";
 
 /// Connect to the session bus. `DBUS_SESSION_BUS_ADDRESS` may list several
 /// addresses, to be tried in order, but zbus takes the whole list for one.
-async fn session_bus() -> zbus::Result<Connection> {
+pub(crate) async fn session_bus() -> zbus::Result<Connection> {
     let Ok(addresses) = std::env::var("DBUS_SESSION_BUS_ADDRESS") else {
         return Connection::session().await;
     };
@@ -87,7 +59,7 @@ async fn call<R: DeserializeOwned + Type>(
 }
 
 /// Whether a call failed because the running extension has no such method, i.e.
-/// it predates `HighlightBySession`. GNOME Shell gives the same error when the
+/// it is older than that. GNOME Shell gives the same error when the
 /// extension isn't loaded at all; retrying then fails too, but at once. Other
 /// failures, such as a timeout, don't qualify: the Shell may still run the first
 /// call late, and both would act.
@@ -95,7 +67,12 @@ fn is_unknown_method(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::UnknownMethod(_)))
 }
 
-/// What the reply of `HighlightBySession` says.
+/// Whether a call failed because there is nothing at that path.
+pub(crate) fn is_unknown_object(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::FDO(e) if matches!(**e, zbus::fdo::Error::UnknownObject(_)))
+}
+
+/// What the reply of `RaiseSession` says.
 fn session_outcome((found, already_focused): (bool, bool)) -> FocusOutcome {
     match (found, already_focused) {
         (true, true) => FocusOutcome::AlreadyFocused,
@@ -114,20 +91,35 @@ fn legacy_outcome(found: bool) -> FocusOutcome {
     }
 }
 
-/// Ask the extension to raise a window: `HighlightBySession(marker, pid,
-/// duration_ms)`, or `HighlightByPid(pid, duration_ms)` if it is too old for that.
-async fn highlight(
-    marker: String,
+/// Ask the extension to raise a window and flash a border around it. One that is
+/// too old for `RaiseSession` always draws the default border.
+async fn raise(
+    bus: &Connection,
+    marker: &str,
     pid: Option<u32>,
-    duration_ms: u32,
+    flash: Flash,
 ) -> zbus::Result<FocusOutcome> {
-    let bus = session_bus().await?;
-    let args = (marker, pid.unwrap_or(0), duration_ms);
-    match (call(&bus, IFACE, "HighlightBySession", &args).await, pid) {
+    let Flash {
+        duration_ms,
+        width,
+        color,
+    } = flash;
+    let id = pid.unwrap_or(0);
+    let args = (marker, id, duration_ms, width, color.0);
+    let mut reply = call(bus, IFACE, "RaiseSession", &args).await;
+    if let Err(e) = &reply {
+        if is_unknown_method(e) {
+            debug!("the extension is old or not loaded, so using its older method: {e}");
+            let args = (marker, id, duration_ms);
+            reply = call(bus, IFACE, "HighlightBySession", &args).await;
+        }
+    }
+    match (reply, pid) {
         (Ok(reply), _) => Ok(session_outcome(reply)),
         // Without a PID there is nothing to ask the old method.
         (Err(e), Some(pid)) if is_unknown_method(&e) => {
-            call(&bus, IFACE, "HighlightByPid", &(pid, duration_ms))
+            debug!("the extension is old or not loaded, so asking by PID: {e}");
+            call(bus, IFACE, "HighlightByPid", &(pid, duration_ms))
                 .await
                 .map(legacy_outcome)
         }
@@ -135,46 +127,139 @@ async fn highlight(
     }
 }
 
+/// Ask the extension whether the window whose title has `marker` is focused:
+/// `IsSessionFocused(marker)`. If it is too old for that, `raise` finds out.
+async fn is_focused(
+    bus: &Connection,
+    marker: &str,
+    pid: Option<u32>,
+    flash: Flash,
+) -> zbus::Result<bool> {
+    match call(bus, IFACE, "IsSessionFocused", &marker).await {
+        Err(e) if is_unknown_method(&e) => {
+            debug!("the extension is old or not loaded, so it can only raise the window: {e}");
+            let outcome = raise(bus, marker, pid, flash).await?;
+            Ok(outcome == FocusOutcome::AlreadyFocused)
+        }
+        answer => answer,
+    }
+}
+
 /// Focus backend that drives the GNOME Shell extension over D-Bus.
 /// Works on GNOME under both Wayland and X11.
 ///
-/// It calls `HighlightBySession`, and falls back to the older `HighlightByPid`
-/// when the running extension doesn't have that method yet. That happens right
-/// after an update: the new binary is live at once, but on Wayland the Shell
-/// keeps running the old extension until the user logs out and back in.
-pub struct GnomeShellFocuser;
+/// Without the extension it goes through X11, if GNOME runs on that.
+///
+/// It calls `RaiseSession`, and falls back to the older `HighlightBySession` and
+/// `HighlightByPid` when the running extension doesn't have that method yet. That
+/// happens right after an update: the new binary is live at once, but on Wayland
+/// the Shell keeps running the old extension until the user logs out and back in.
+pub struct GnomeShellFocuser {
+    pub on_x11: bool,
+}
 
 impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
+        if !target.is_known() {
+            return FocusOutcome::NotFound;
+        }
         let marker = target.session_marker.clone().unwrap_or_default();
-        let (pid, duration_ms) = (target.pid, target.duration_ms);
-        Pending::start(CALL_LIMIT, highlight(marker, pid, duration_ms))
-            .wait()
-            .and_then(Result::ok)
-            .unwrap_or(FocusOutcome::Unavailable)
+        let (pid, flash, target) = (target.pid, target.flash, target.clone());
+        self.ask_extension(
+            async move { raise(&session_bus().await?, &marker, pid, flash).await },
+            move |desktop| raise_target(desktop, &target),
+        )
+        .unwrap_or(FocusOutcome::Unavailable(EXTENSION))
     }
+
+    fn is_focused(&self, target: &FocusTarget) -> bool {
+        let Some(marker) = target.session_marker.clone() else {
+            return false;
+        };
+        let (pid, flash, target) = (target.pid, target.flash, target.clone());
+        self.ask_extension(
+            async move { is_focused(&session_bus().await?, &marker, pid, flash).await },
+            move |desktop| is_target_focused(desktop, &target),
+        )
+        .unwrap_or(false)
+    }
+}
+
+impl GnomeShellFocuser {
+    /// The extension's answer, or that of `without_it` when there is no extension
+    /// to ask, which only X11 allows. `None` when there is none in time. An
+    /// extension that is only slow may still act, so nothing else does then.
+    fn ask_extension<T: Send + 'static>(
+        &self,
+        question: impl Future<Output = zbus::Result<T>> + Send + 'static,
+        without_it: impl FnOnce(&mut GnomeOnX11) -> Result<T> + Send + 'static,
+    ) -> Option<T> {
+        let on_x11 = self.on_x11;
+        ask(EXTENSION, move || match block_on(question) {
+            Err(e) if on_x11 => {
+                debug!("asking {EXTENSION} failed, so using X11: {e:#}");
+                without_it(&mut GnomeOnX11::connect()?)
+            }
+            answer => Ok(answer?),
+        })
+    }
+}
+
+/// What `doctor` asks. `None` when there is no answer, or not in time.
+fn ask_for_doctor<T: Send + 'static>(
+    question: impl Future<Output = zbus::Result<T>> + Send + 'static,
+) -> Option<T> {
+    within(DOCTOR_LIMIT, || block_on(question))?.ok()
 }
 
 /// The introspection XML of the extension's object, whether or not the extension
 /// is loaded: GNOME Shell answers for a path that doesn't exist too.
 pub(crate) fn introspect() -> Option<String> {
-    Pending::start(DOCTOR_LIMIT, async {
+    ask_for_doctor(async {
         let bus = session_bus().await?;
         let interface = "org.freedesktop.DBus.Introspectable";
         call(&bus, interface, "Introspect", &()).await
     })
-    .wait()?
-    .ok()
+}
+
+/// A property of GNOME Shell itself.
+async fn shell_property(name: &str) -> zbus::Result<OwnedVariant> {
+    let property = (DEST, name);
+    let reply = session_bus()
+        .await?
+        .call_method(Some(DEST), SHELL_PATH, Some(PROPERTIES), "Get", &property)
+        .await?;
+    reply.body().deserialize()
+}
+
+/// The version of the running GNOME Shell, such as `49.1`.
+pub(crate) fn shell_version() -> Option<String> {
+    ask_for_doctor(async { String::try_from(shell_property("ShellVersion").await?) })
+}
+
+/// Whether GNOME Shell shows its overview. Without an answer it doesn't.
+pub(crate) fn is_overview_open() -> bool {
+    let is_open = async { bool::try_from(shell_property("OverviewActive").await?) };
+    block_on(is_open).unwrap_or(false)
+}
+
+pub(crate) fn close_overview() -> zbus::Result<()> {
+    block_on(async {
+        let property = (DEST, "OverviewActive", Variant::from(false));
+        session_bus()
+            .await?
+            .call_method(Some(DEST), SHELL_PATH, Some(PROPERTIES), "Set", &property)
+            .await?;
+        Ok(())
+    })
 }
 
 /// The `metadata.json` version of the running extension.
 pub(crate) fn extension_version() -> Option<u32> {
-    Pending::start(DOCTOR_LIMIT, async {
+    ask_for_doctor(async {
         let bus = session_bus().await?;
         call(&bus, IFACE, "ExtensionVersion", &()).await
     })
-    .wait()?
-    .ok()
 }
 
 #[cfg(test)]
@@ -204,20 +289,5 @@ mod tests {
         assert!(!is_unknown_method(&error(Error::ServiceUnknown("".into()))));
         assert!(!is_unknown_method(&error(Error::NoReply("".into()))));
         assert!(!is_unknown_method(&zbus::Error::InvalidReply));
-    }
-
-    #[test]
-    fn a_pending_answer_is_given_up_on_at_its_deadline() {
-        let start = Instant::now();
-        let never = Pending::start(Duration::from_millis(50), std::future::pending::<()>());
-        assert_eq!(never.wait(), None);
-        assert!(start.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn an_answer_that_came_in_time_counts_after_the_deadline() {
-        let pending = Pending::start(Duration::from_millis(100), async { 7 });
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(pending.wait(), Some(7));
     }
 }

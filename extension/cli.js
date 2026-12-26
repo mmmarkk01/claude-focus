@@ -13,10 +13,12 @@ export const MODES = [
     ['notify-only', 'Notify only'],
 ];
 
+// Claude's own questions and plans come as permission_prompt too. An elicitation
+// is a question from an MCP server.
 export const TYPES = [
-    ['permission_prompt', 'Permission prompts', 'Claude wants to run a tool'],
+    ['permission_prompt', 'Permissions, questions and plans', 'Claude needs your answer to go on'],
     ['idle_prompt', 'Waiting for input', 'Claude finished and is idle'],
-    ['elicitation_dialog', 'Questions', 'Claude asked you something'],
+    ['elicitation_dialog', 'Questions from MCP servers', 'An MCP server asks for your input'],
     ['auth_success', 'Sign-in complete', 'Authentication succeeded'],
 ];
 
@@ -71,7 +73,7 @@ export const unsetValue = key => serialWrite(['config', 'unset', key]);
 export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
-// {current, latest, update_available, channel, release_url, error} or
+// {current, latest, update_available, channel, how_to_update, release_url, error} or
 // {error} when the binary predates `update` or the check failed. `refresh`
 // skips the binary's 6-hour cache (it otherwise asks GitHub at most that often).
 export async function checkUpdate(refresh = false, cancellable = null) {
@@ -79,6 +81,17 @@ export async function checkUpdate(refresh = false, cancellable = null) {
     if (refresh)
         args.push('--refresh');
     return parseJson(await run(args, cancellable), 'Update checks need a newer claude-focus');
+}
+
+// {checks: [{level, label, note or fix}]} or {error}: see `doctorRows`.
+export async function doctor() {
+    return parseJson(await run(['doctor', '--json']), 'The health check needs a newer claude-focus');
+}
+
+// {version, install: the command to install it with} or {error}. Only for a
+// claude-focus from a .deb or .rpm, which can't install its own update.
+export async function downloadUpdate(folder) {
+    return parseJson(await run(['update', '--download', folder, '--json']), 'Downloading needs a newer claude-focus');
 }
 
 // {updated, from, to, relogin_needed} or {error}.
@@ -106,8 +119,9 @@ export async function listWaiting(cancellable = null) {
     return r.ok && data.api === 1 ? data : null;
 }
 
-// Show the session's tmux pane, if it has one. {pid, marker, duration_ms} of
-// the window to raise, or {error}.
+// Show the session's tmux pane, if it has one. {pid, marker, duration_ms,
+// border_width, border_color} for the window to raise, or {error}. Older binaries
+// leave out the last two.
 export async function focusTarget(id) {
     const r = await run(['focus', id, '--target']);
     if (!r.ok)

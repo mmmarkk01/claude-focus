@@ -1,0 +1,6 @@
+# The Rust that rustup uses in this folder, so that CI and releases don't change
+# when a new Rust comes out. The oldest that works is `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

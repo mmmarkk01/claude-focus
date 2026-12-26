@@ -28,18 +28,22 @@ export function stateOf(result) {
     return {status: 'ok', ...data};
 }
 
-// `claude-focus doctor` prints "  [PASS] label" lines, with FAIL/WARN followed
-// by an indented "fix: …" or note line.
-export function parseDoctor(stdout) {
-    const out = [];
-    for (const line of stdout.split('\n')) {
-        const m = line.match(/^\s*\[(PASS|FAIL|WARN)\]\s+(.*)$/);
-        if (m) {
-            out.push({level: m[1], label: m[2], note: ''});
-        } else if (out.length && line.trim() && /^\s{4,}/.test(line)) {
-            const last = out[out.length - 1];
-            last.note = (last.note ? `${last.note} ` : '') + line.trim().replace(/^fix:\s*/, 'Fix: ');
-        }
-    }
-    return out;
+// The rows of the health check, from the answer to `doctor --json` (see `doctor`
+// in cli.js): {level: 'pass' | 'warn' | 'fail', label, note}.
+export function doctorRows({checks, error}) {
+    if (!Array.isArray(checks))
+        return [{level: 'fail', label: 'Could not run claude-focus doctor', note: error ?? ''}];
+    return checks.map(({level, label, note = '', fix}) => {
+        const text = fix ? `Fix: ${fix}` : note;
+        // The reason is on the first line. After it comes the wrong line in the
+        // config, which is only readable in a terminal's font.
+        return {level, label, note: text.split('\n')[0]};
+    });
+}
+
+// Where a claude-focus that can't update itself comes from, and how to update it,
+// from the answer to `update --check --json`. Binaries that leave it out are from
+// before there were packages.
+export function howToUpdate({how_to_update: how}) {
+    return how ?? 'built from source: update with git pull && make update';
 }

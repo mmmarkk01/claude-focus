@@ -2,6 +2,7 @@
 //! version schemes are intentionally INCOMPATIBLE — the crate uses semver
 //! (Cargo.toml) while GNOME mandates a bare integer in extension/metadata.json
 //! — so this asserts each scheme is well-formed rather than that they are equal.
+//! The crate's version is in metadata.json too, as the `version-name` for people.
 //! See the "Versioning" section of README.md for the documented bump rule.
 
 const METADATA_JSON: &str = include_str!("../extension/metadata.json");
@@ -16,6 +17,15 @@ fn metadata_version_is_a_positive_integer() {
         .as_u64()
         .expect("GNOME requires metadata.json version to be an integer");
     assert!(n >= 1, "the extension revision starts at 1");
+}
+
+#[test]
+fn metadata_version_name_matches_cargo_version() {
+    // The Extensions app shows it. release-please sets it (`extra-files` in
+    // release-please-config.json).
+    let v: serde_json::Value =
+        serde_json::from_str(METADATA_JSON).expect("metadata.json is valid JSON");
+    assert_eq!(v["version-name"].as_str(), Some(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

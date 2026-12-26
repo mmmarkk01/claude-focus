@@ -2,7 +2,8 @@
 # Enforce the metadata.json version-bump rule documented in README "Versioning":
 # if anything under extension/ (any .js file, the icon, the stylesheet,
 # metadata.json itself…) changed versus the given base ref, the integer `version` in
-# extension/metadata.json must have been incremented.
+# extension/metadata.json must have been incremented. Its `version-name` doesn't
+# count: that is the crate's version, which every release pull request sets.
 #
 # Usage: check-extension-version.sh <base-ref>
 #   <base-ref>  a git ref to diff against (e.g. origin/staging, or FETCH_HEAD in CI)
@@ -27,7 +28,8 @@ if ! git rev-parse --verify --quiet "$BASE" >/dev/null; then
 fi
 
 # Nothing to enforce unless an extension file actually changed vs the base.
-if git diff --quiet "$BASE" -- "$EXT_DIR"; then
+changes="$(git diff --no-ext-diff -I '^ *"version-name": "[^"]*",?$' "$BASE" -- "$EXT_DIR")"
+if [ -z "$changes" ]; then
     echo "check-extension-version: $EXT_DIR/ unchanged vs $BASE — nothing to enforce."
     exit 0
 fi

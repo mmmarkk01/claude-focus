@@ -25,7 +25,9 @@ uninstall: ## Remove everything (config preserved)
 
 watch: ## Auto-rebuild + reinstall binary on every source save (needs cargo-watch)
 	@command -v cargo-watch >/dev/null 2>&1 || { echo "cargo-watch not found. Install with: cargo install cargo-watch"; exit 1; }
-	cargo watch -w src -w Cargo.toml -s './scripts/install.sh --bin'
+	@# Bigger binaries than [profile.release] in Cargo.toml makes, but built in a third of the time.
+	CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+		cargo watch -w src -w Cargo.toml -s './scripts/install.sh --bin'
 
 check: ## Run the update-flow test suite
 	@bash tests/test_update_flow.sh

@@ -9,8 +9,8 @@
 
 mod common;
 
+use common::stub;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,20 +33,6 @@ const NO_ID: &str = r#"{"cwd":"/tmp","hook_event_name":"Notification","notificat
 struct Tmux {
     pane: Option<&'static str>,
     shown: Option<&'static str>,
-}
-
-/// `sh` writes the file, so no other test's fork can hold it open for writing:
-/// running it would then fail with "Text file busy".
-fn stub(dir: &Path, name: &str, body: &str) {
-    let path = dir.join(name);
-    let written = Command::new("sh")
-        .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
-        .arg(&path)
-        .arg(body)
-        .status()
-        .unwrap();
-    assert!(written.success());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn root_dir(name: &str) -> PathBuf {
@@ -98,7 +84,9 @@ fn command(name: &str, gsettings: &str) -> Command {
     let _ = std::fs::remove_dir_all(&root);
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir_all(root.join("config/claude-focus")).unwrap();
+    for dir in ["config/claude-focus", "run"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
     std::fs::write(
         root.join("config/claude-focus/config.toml"),
         "mode = \"both\"\nplay_sound = false\n",
@@ -114,6 +102,7 @@ fn command(name: &str, gsettings: &str) -> Command {
     cmd.env_clear()
         .env("HOME", &root)
         .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_CURRENT_DESKTOP", "GNOME")
         .env("DBUS_SESSION_BUS_ADDRESS", common::address(&root))
         .env("PATH", &bin);
@@ -147,7 +136,29 @@ fn marker_match_drops_the_alert() {
 fn without_a_marker_the_answer_is_ignored() {
     // An extension older than v7, still loaded until the user logs out, says
     // "already focused" for a PID guess (#68).
-    assert!(alerts("no-marker", NO_ID, None));
+    let name = "no-marker";
+    let cmd = alerter(name, DND_OFF);
+    let calls = common::with_extension(&root_dir(name), ALREADY_FOCUSED);
+    let sent = send_prompt(name, in_a_terminal(name, &cmd), NO_ID, None);
+    let _ = std::fs::remove_dir_all(root_dir(name));
+    assert!(sent);
+    assert_eq!(calls.list().len(), 1);
+}
+
+#[test]
+fn the_extension_is_only_asked_if_there_is_something_to_find_the_window_by() {
+    let calls = |name: &str, payload: &str| {
+        let mut cmd = alerter(name, DND_OFF);
+        let calls = common::with_extension(&root_dir(name), RAISED);
+        cmd.arg("1"); // the process to look above: no terminal is there
+        let sent = send_prompt(name, cmd, payload, None);
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        assert!(sent);
+        calls.list()
+    };
+    let by_marker = "RaiseSession([cf:50613d2b], 0, 5000, 3, 00ff41)";
+    assert_eq!(calls("only-marker", PAYLOAD), [by_marker]);
+    assert_eq!(calls("nothing", NO_ID), [""; 0]);
 }
 
 #[test]
@@ -179,7 +190,7 @@ fn a_hung_bus_delays_the_alert_by_about_a_second() {
 #[test]
 fn without_a_marker_a_hung_bus_does_not_delay_the_alert() {
     let name = "hung-no-marker";
-    let cmd = alerter(name, DND_OFF);
+    let cmd = in_a_terminal(name, &alerter(name, DND_OFF));
     let _bus = common::hung(&root_dir(name));
     assert_alerts_at_once(name, || assert_alerts_in_time(name, cmd, NO_ID));
 }
@@ -191,8 +202,8 @@ fn without_a_marker_a_hung_tmux_does_not_delay_the_alert() {
     let calls = common::with_extension(&root_dir(name), RAISED);
     let cmd = in_tmux(name, &["kitty", "tmux: server"], &hook);
     assert_alerts_at_once(name, || assert_hung_tmux_delays_little(name, cmd, NO_ID));
-    // The hook stays until the window is asked for, though it has no PID.
-    assert_eq!(calls.list(), ["HighlightBySession(, 0, 5000)"]);
+    // Without an answer from tmux there is no PID to ask for either.
+    assert_eq!(calls.list(), [""; 0]);
 }
 
 /// Check that the banner is sent well within the second that `run`, which sends
@@ -229,7 +240,8 @@ fn every_address_of_the_session_bus_is_tried() {
 #[test]
 fn no_session_bus_still_alerts() {
     for (name, payload) in [("no-bus", PAYLOAD), ("no-bus-no-id", NO_ID)] {
-        assert_alerts_in_time(name, alerter(name, DND_OFF), payload);
+        let cmd = in_a_terminal(name, &alerter(name, DND_OFF));
+        assert_alerts_in_time(name, cmd, payload);
     }
 }
 
@@ -285,9 +297,57 @@ fn an_extension_that_answers_is_asked_once() {
         assert_alerts_in_time(name, in_a_terminal(name, &cmd), payload);
         let calls = calls.list();
         assert_eq!(calls.len(), 1, "{calls:?}");
-        let expected = format!("HighlightBySession({marker}, ");
+        let expected = format!("RaiseSession({marker}, ");
         assert!(calls[0].starts_with(&expected), "{calls:?}");
     }
+}
+
+#[test]
+fn the_border_is_as_set() {
+    let asked = |name: &str, extension: fn(&Path) -> common::Calls| {
+        let mut cmd = alerter(name, DND_OFF);
+        let config = root_dir(name).join("config/claude-focus/config.toml");
+        let settings =
+            "notification_timeout_ms = 2000\nborder_width = 5\nborder_color = \"#ff8800\"\n";
+        std::fs::write(config, settings).unwrap();
+        let calls = extension(&root_dir(name));
+        assert!(run(&mut cmd, PAYLOAD));
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        calls.list()
+    };
+    assert_eq!(
+        asked("border", |dir| common::with_extension(dir, RAISED)),
+        ["RaiseSession([cf:50613d2b], 0, 2000, 5, ff8800)"]
+    );
+    // One that can't do that still raises the window.
+    let old = |dir: &Path| common::with_previous_extension(dir, RAISED);
+    assert_eq!(
+        asked("border-old", old),
+        ["HighlightBySession([cf:50613d2b], 0, 2000)"]
+    );
+}
+
+#[test]
+fn a_type_can_alert_during_do_not_disturb() {
+    let sent = |name: &str, settings: &str| {
+        let mut cmd = alerter(name, DND_ON);
+        let config = root_dir(name).join("config/claude-focus/config.toml");
+        std::fs::write(config, format!("mode = \"notify-only\"\n{settings}")).unwrap();
+        assert!(run(&mut cmd, PAYLOAD));
+        let sent = banner_sent(name);
+        let _ = std::fs::remove_dir_all(root_dir(name));
+        sent
+    };
+    let own = "[notify.permission_prompt]\nignore_dnd = true\n";
+    assert!(!sent("dnd-kept", ""));
+    assert!(sent("dnd-ignored", own));
+    // GNOME wouldn't show it.
+    assert!(!sent("dnd-normal", &format!("{own}urgency = \"normal\"\n")));
+    // The stub `date` says that it's 12:00.
+    assert!(!sent(
+        "dnd-quiet",
+        &format!("quiet_hours = \"11:00-13:00\"\n{own}")
+    ));
 }
 
 #[test]
@@ -349,8 +409,7 @@ fn going_to_a_session_shows_its_tmux_pane() {
     let name = "tmux-show";
     let root = root_dir(name);
     let mut cmd = command(name, DND_OFF);
-    cmd.args(["focus", "50613d2b", "--target"])
-        .env("XDG_RUNTIME_DIR", root.join("run"));
+    cmd.args(["focus", "50613d2b", "--target"]);
     wait_in_tmux(&root);
     let asked = root.join("asked");
     // What tmux is asked to do when its only client shows `session`.
@@ -449,6 +508,12 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
     let hook = alerter(name, DND_OFF);
     let calls = common::with_extension(&root, RAISED);
     wait_in_tmux(&root);
+    // The second alert must look for the window too.
+    std::fs::write(
+        root.join("config/claude-focus/config.toml"),
+        "alert_interval_ms = 0\n",
+    )
+    .unwrap();
 
     // These wait until their input is closed.
     let mut terminals = ["foot", "xterm"].map(|terminal| {
@@ -476,7 +541,7 @@ fn in_tmux_a_terminal_that_shows_our_session_is_raised() {
         );
         stub(&root.join("bin"), "tmux", &tmux);
         assert!(run(&mut in_tmux, PAYLOAD));
-        // HighlightBySession(marker, pid, duration_ms)
+        // RaiseSession(marker, pid, …)
         let call = calls.list().pop().expect("the extension was asked");
         let by_hook = call.split(", ").nth(1).unwrap().to_string();
 
@@ -691,6 +756,35 @@ fn a_broken_config_still_alerts_but_one_that_says_off_does_not() {
     };
     assert!(alerts("config-broken", "enabled = maybe\n"));
     assert!(!alerts("config-off", "enabled = false\n"));
+}
+
+#[test]
+fn the_banner_says_that_a_broken_config_is_ignored() {
+    let banner = |name: &str, config: &str| {
+        let cmd = alerter(name, DND_OFF);
+        let root = root_dir(name);
+        common::with_extension(&root, RAISED);
+        std::fs::write(root.join("config/claude-focus/config.toml"), config).unwrap();
+        // The text is the last argument. `sent` comes after it, so that it's all
+        // there once `banner_sent` sees that.
+        let text = root.join("text");
+        let body = format!(
+            "for text; do :; done; printf '%s' \"$text\" > '{}'; : > '{}'",
+            text.display(),
+            root.join("sent").display()
+        );
+        stub(&root.join("bin"), "notify-send", &body);
+        assert!(send_prompt(name, cmd, PAYLOAD, None));
+        let text = std::fs::read_to_string(text).unwrap();
+        let _ = std::fs::remove_dir_all(root);
+        text
+    };
+    // One typo, and none of the settings count.
+    assert_eq!(
+        banner("banner-broken", "mode = \"focus\"\nplay_sound = false\n"),
+        "needs you\nYour settings are ignored: claude-focus can't use config.toml. To see why: claude-focus doctor"
+    );
+    assert_eq!(banner("banner-fine", "mode = \"both\"\n"), "needs you");
 }
 
 #[test]

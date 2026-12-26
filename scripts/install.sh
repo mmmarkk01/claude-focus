@@ -41,56 +41,81 @@ do_bin() {
     mv -f "$BIN_DIR/.claude-focus.new" "$BIN_DIR/claude-focus"
 }
 
-# Files GNOME Shell itself loads: a change needs a log-out/in on Wayland, except
-# a new version in metadata.json that only comes with a settings window change.
-SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
-# Loaded by the separate preferences process: reopening the window is enough.
-PREFS_FILES=(prefs.js)
+# The one file in extension/ that only the settings window loads. That has a
+# process of its own, so reopening it is enough after a change. The others need a
+# log-out/in on Wayland, because GNOME Shell itself loads them. Except for a new
+# version in metadata.json that only comes with a settings window change, and a
+# new version-name.
+PREFS_FILE=prefs.js
 
-# Whether two metadata.json files are the same apart from the version number.
-# A layout this doesn't recognise, or a file it can't read, counts as a
-# difference, which asks for a log-out.
-same_but_version() {
-    local version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*$'
+# Whether two metadata.json files ($2 and $3) are the same apart from the fields
+# that the regex $1 matches. A layout this doesn't recognise, or a file it can't
+# read, counts as a difference, which asks for a log-out.
+same_but() {
+    local line="^[[:space:]]*\"($1)\"[[:space:]]*:[[:space:]]*([0-9]+|\"[^\"]*\")[[:space:]]*,?[[:space:]]*\$"
     local new old
-    new="$(grep -vE "$version_line" "$1")" && old="$(grep -vE "$version_line" "$2")" && [ "$new" = "$old" ]
+    new="$(grep -vE "$line" "$2")" && old="$(grep -vE "$line" "$3")" && [ "$new" = "$old" ]
+}
+
+# Same tests as Backend::pick in src/focus.rs. The first is for GNOME Shell, on
+# Wayland or X11: Budgie and GNOME Flashback name GNOME too, but don't run it.
+on_gnome() {
+    grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" &&
+        ! grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"
+}
+
+can_focus() {
+    if on_gnome || [ -n "${SWAYSOCK:-}" ]; then
+        return 0
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        grep -qiE '(^|:)kde(:|$)' <<<"${XDG_CURRENT_DESKTOP:-}"
+    else
+        [ -n "${DISPLAY:-}" ]
+    fi
 }
 
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
-    local shell_changed=0 prefs_changed=0 version_changed=0 f
-    for f in "${SHELL_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ]; then
-            shell_changed=1
-        elif ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            if [ "$f" = metadata.json ] && same_but_version "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-                version_changed=1
-            else
-                shell_changed=1
-            fi
-        fi
-    done
-    for f in "${PREFS_FILES[@]}"; do
-        if [ ! -f "$EXT_DIR/$f" ] || ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+    local shell_changed=0 prefs_changed=0 version_changed=0 relogin_needed=false new old
+    for new in "$PROJECT_DIR"/extension/*; do
+        old="$EXT_DIR/${new##*/}"
+        if [ -f "$old" ] && cmp -s "$new" "$old"; then
+            continue
+        elif [ "${new##*/}" = "$PREFS_FILE" ]; then
             prefs_changed=1
+        elif [ ! -f "$old" ] || [ "${new##*/}" != metadata.json ]; then
+            shell_changed=1
+        # Every release has a new version-name, also without a change here.
+        elif same_but version-name "$new" "$old"; then
+            :
+        elif same_but 'version|version-name' "$new" "$old"; then
+            version_changed=1
+        else
+            shell_changed=1
         fi
-    done
-    for f in "${SHELL_FILES[@]}" "${PREFS_FILES[@]}"; do
-        cp "$PROJECT_DIR/extension/$f" "$EXT_DIR/"
+        cp "$new" "$old"
     done
     # Every extension change raises the version, so next to a settings window
     # change a new version number alone is no reason to log out.
     if [ "$version_changed" -eq 1 ] && [ "$prefs_changed" -eq 0 ]; then
         shell_changed=1
     fi
-    if [ "$shell_changed" -eq 1 ]; then
+    # Without a name for the desktop, such as over SSH, it may well be GNOME.
+    if [ "$shell_changed" -eq 1 ] && [ -n "${XDG_CURRENT_DESKTOP:-}${SWAYSOCK:-}" ] && ! on_gnome; then
+        echo "    Only GNOME uses it, from the next time you log in there."
+    elif [ "$shell_changed" -eq 1 ]; then
+        # `claude-focus update` up to 0.5.0 looks for "Log out/in" in what this
+        # script prints. Keep that for as long as people update from those.
         echo "    Log out/in to load the updated extension."
+        relogin_needed=true
     elif [ "$prefs_changed" -eq 1 ]; then
         echo "    Settings window updated — reopen it to see the change (no log-out needed)."
     else
         echo "    Extension unchanged — nothing to reload."
     fi
+    # Later versions read this line. It isn't for people, who read the above.
+    [ -t 1 ] || echo "relogin_needed=$relogin_needed"
 }
 
 do_config() {
@@ -104,148 +129,22 @@ do_config() {
     fi
 }
 
-# Claude Code before this version ignores its whole settings file, every hook and
-# setting in it, when it sees a hook name it doesn't know. Found by running
-# releases from 2.0.30 up with our hooks: 2.1.100 breaks, 2.1.101 doesn't.
-TRACKING_MIN_CLAUDE=2.1.101
-
-# Print Claude Code's version, or nothing. An update started from the settings
-# window has the desktop's PATH, which can lack what the user's shell adds (nvm,
-# say), so try the native installer's location and then ask that shell.
-claude_version() {
-    local out bin
-    for bin in claude "$HOME/.local/bin/claude"; do
-        if command -v "$bin" &>/dev/null; then
-            out="$(timeout 10 "$bin" --version 2>/dev/null </dev/null || true)"
-            break
-        fi
-    done
-    if [ -z "${out:-}" ]; then
-        # setsid: an interactive shell would otherwise take over the terminal.
-        out="$(timeout 10 setsid -w "${SHELL:-bash}" -ic 'claude --version' 2>/dev/null </dev/null || true)"
-    fi
-    # The shell's startup files may print things of their own.
-    printf '%s\n' "$out" | sed -nE 's/^([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\).*/\1/p' | head -1
-}
-
-# Whether the hooks for the list of waiting sessions are safe to add. When we
-# can't tell, no: a missing list is better than broken settings.
-tracking_supported() {
-    local version
-    version="$(claude_version)"
-    if [ -z "$version" ]; then
-        echo "    [warn] can't tell your Claude Code version ('claude --version'), so not setting up"
-        echo "           the list of waiting sessions. Alerts work. Later: install.sh --hooks"
-        return 1
-    fi
-    if [ "$(printf '%s\n' "$TRACKING_MIN_CLAUDE" "$version" | sort -V | head -1)" != "$TRACKING_MIN_CLAUDE" ]; then
-        echo "    [warn] the list of waiting sessions needs Claude Code $TRACKING_MIN_CLAUDE or newer (you have"
-        echo "           $version). Alerts work. After updating Claude Code: install.sh --hooks"
-        return 1
-    fi
-}
-
 do_hook() {
     echo "==> Merging hooks into Claude Code settings..."
-    mkdir -p "$(dirname "$SETTINGS_FILE")"
-
-    local tracking=0
-    if tracking_supported; then tracking=1; fi
-
-    SETTINGS_FILE="$SETTINGS_FILE" BIN_DIR="$BIN_DIR" TRACKING="$tracking" python3 - <<'PY'
-import json, os, stat, tempfile
-settings_file = os.environ['SETTINGS_FILE']
-hook_command = os.path.join(os.environ['BIN_DIR'], 'claude-focus')
-
-settings = {}
-if os.path.exists(settings_file):
-    try:
-        with open(settings_file) as f:
-            settings = json.load(f)
-    except (ValueError, OSError) as e:
-        raise SystemExit(
-            "    ERROR: %s is not valid JSON (%s).\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % (settings_file, e)
-        )
-    if not isinstance(settings, dict):
-        raise SystemExit(
-            "    ERROR: %s is valid JSON but not a JSON object.\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % settings_file
-        )
-
-changed = False
-
-
-def ensure_hook(event, with_matcher=False, timeout=None):
-    global changed
-    entries = settings.setdefault('hooks', {}).setdefault(event, [])
-    if not isinstance(entries, list):
-        raise SystemExit(
-            "    ERROR: %s has a non-list hooks.%s.\n"
-            "    Fix it or back it up, then re-run install. Left it untouched."
-            % (settings_file, event)
-        )
-    present = any(
-        any(h.get('command') == hook_command for h in entry.get('hooks', []))
-        for entry in entries
-    )
-    if present:
-        print('    %s hook already present, skipping' % event)
-        return
-    hook = {'type': 'command', 'command': hook_command}
-    if timeout:
-        hook['timeout'] = timeout
-    entry = {'hooks': [hook]}
-    if with_matcher:
-        entry['matcher'] = '*'
-    entries.append(entry)
-    print('    %s hook added' % event)
-    changed = True
-
-
-ensure_hook('Notification', with_matcher=True)
-ensure_hook('SessionStart')
-# These tell which sessions are waiting (TRACKING_EVENTS in src/sessions.rs).
-# They take milliseconds; the timeout is so that they can never hold up Claude.
-if os.environ['TRACKING'] == '1':
-    for event in ('UserPromptSubmit', 'PermissionRequest', 'PostToolUse',
-                  'PostToolUseFailure', 'PostToolBatch', 'Stop', 'SubagentStop',
-                  'Interrupt', 'SessionEnd'):
-        ensure_hook(event, timeout=5)
-
-if changed:
-    # Atomic write: temp file in the same dir + os.replace, so a crash never
-    # truncates the user's Claude settings.
-    d = os.path.dirname(settings_file) or '.'
-    fd, tmp = tempfile.mkstemp(dir=d, prefix='.settings.', suffix='.tmp')
-    try:
-        with os.fdopen(fd, 'w') as f:
-            json.dump(settings, f, indent=2)
-        # mkstemp creates 0600; preserve the original file's mode so the merge
-        # doesn't silently downgrade an existing settings.json's permissions.
-        if os.path.exists(settings_file):
-            os.chmod(tmp, stat.S_IMODE(os.stat(settings_file).st_mode))
-        os.replace(tmp, settings_file)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        raise
-    print('    Wrote', settings_file)
-else:
-    print('    No settings changes needed')
-PY
+    local bin="$BIN_DIR/claude-focus"
+    # Without this, Claude Code would run something that isn't there. A version
+    # that doesn't know the command shows its help and exits 0.
+    if [[ "$("$bin" hooks 2>&1)" != *"hooks install"* ]]; then
+        echo "    ERROR: there is no claude-focus in $BIN_DIR, or it's older than this script." >&2
+        echo "    Install it too: install.sh --bin --hooks" >&2
+        exit 1
+    fi
+    "$bin" hooks install "$SETTINGS_FILE" "$bin"
 }
 
 do_enable() {
     echo "==> Enabling GNOME Shell extension..."
-    if command -v gnome-extensions &>/dev/null; then
-        gnome-extensions enable focus-by-pid@claude.local 2>/dev/null || true
-        echo "    Extension enabled (may require log out/in to take effect)"
-    else
-        echo "    gnome-extensions not found, skip enabling"
-    fi
+    "$BIN_DIR/claude-focus" enable-extension
 }
 
 preflight() {
@@ -271,11 +170,8 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sound alerts (off by default) won't play until you install one: sudo apt install pipewire-bin"
     fi
-    # Same test as is_gnome in src/focus.rs: Wayland and X11 both work. Budgie and
-    # GNOME Flashback name GNOME too, but don't run GNOME Shell.
-    if ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
-        grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"; then
-        echo "    [warn] auto-focus needs GNOME; desktop notifications still work elsewhere"
+    if ! can_focus; then
+        echo "    [warn] auto-focus needs GNOME, KDE Plasma or Sway, or any desktop on X11; notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
         echo "    Aborting: install the hard requirement(s) above and re-run." >&2
@@ -290,8 +186,8 @@ print_full_summary() {
     echo "  Extension: $EXT_DIR/"
     echo ""
     echo "==> Verifying install (claude-focus doctor):"
-    # doctor reports each leg as PASS/FAIL and always exits 0 in real use; the
-    # `|| true` also keeps a non-real binary from aborting the script.
+    # It fails if something is left to do, which is no reason to stop here. After
+    # a first install that is the log-out.
     "$BIN_DIR/claude-focus" doctor || true
 }
 

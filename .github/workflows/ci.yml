@@ -25,7 +25,7 @@ jobs:
     name: build · test · lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Empty on push and pull_request: the ref that triggered the run.
           ref: ${{ inputs.ref }}
@@ -34,32 +34,30 @@ jobs:
           # uses the origin.)
           persist-credentials: false
 
-      - name: Install Rust (stable + rustfmt + clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - name: Install Rust (rust-toolchain.toml says which)
+        run: rustup toolchain install --no-self-update
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Format check
         run: cargo fmt --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Unit + integration tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Smoke test — release binary exits 0 on a payload
         run: |
           payload='{"notification_type":"permission_prompt","message":"ci smoke"}'
           # Empty PATH so the fire-and-forget notify spawns are no-ops; the
           # binary is invoked by relative path, so it still execs. It doesn't try
-          # to focus a window, as the runner has no GNOME desktop.
+          # to focus a window, as the runner has no desktop.
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 
@@ -71,17 +69,17 @@ jobs:
 
       # package.json says which Node versions the lint tools support.
       - name: Install Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
       - name: Install ESLint
         run: npm ci --ignore-scripts
 
-      - name: Lint the extension's JavaScript
+      - name: Lint the JavaScript
         run: npm run lint
 
-      - name: Unit-test the parts of the extension that run outside GNOME
+      - name: Unit-test the JavaScript that runs outside GNOME and KDE
         run: npm test
 
       - name: Install shellcheck
@@ -90,14 +88,23 @@ jobs:
           sudo apt-get install -y shellcheck
 
       - name: Shellcheck scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh packaging/*.sh tests/test_packages.sh
+
+      # As in release.yml, where a mistake would only show at the next release.
+      - name: Build the .deb and .rpm, and install them in clean containers
+        run: |
+          scripts/install-nfpm.sh "$RUNNER_TEMP/nfpm"
+          export PATH="$RUNNER_TEMP/nfpm:$PATH"
+          scripts/package-release.sh target/release/claude-focus x86_64 dist
+          scripts/package-native.sh dist/claude-focus-x86_64-linux.tar.gz x86_64 dist
+          tests/test_packages.sh dist
 
   version-bump:
     name: extension version bump
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 

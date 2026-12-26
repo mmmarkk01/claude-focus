@@ -1,18 +1,27 @@
 [package]
 name = "claude-focus"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
+description = "Focuses your terminal and alerts you when Claude Code needs your attention (Linux: GNOME, KDE Plasma, Sway and X11)"
+repository = "https://github.com/mmmarkk01/claude-focus"
 license = "MIT"
+keywords = ["claude", "claude-code", "notifications", "gnome", "terminal"]
+categories = ["command-line-utilities"]
 # What zbus needs.
 rust-version = "1.89"
 
 [dependencies]
 anyhow = "1"
+# x11rb uses it too, so it adds next to nothing.
+rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "0.8"
-toml_edit = "0.22"
+# preserve_order: `hooks` rewrites the user's settings.json.
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "1.2"
+toml_edit = "0.25"
+# Pure Rust, so the static release builds need no C library for it.
+x11rb = { version = "0.14", default-features = false, features = ["shape"] }
 zbus = { version = "6.8", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]
@@ -22,6 +31,11 @@ zbus = { version = "6.8", default-features = false, features = ["default-rt", "p
 [profile.release]
 # Smaller release binaries; nothing here needs debug symbols in production.
 strip = true
+lto = true
+codegen-units = 1
+# No `panic = "abort"`, which would save another 12%: when a thread that asks the
+# extension panics, the alert must still come (see `Pending` in src/time_limit.rs),
+# and the hook must always exit 0 (see `never_fail` in src/main.rs).
 
 [lints.clippy]
 # These panic when the reader is gone; use `outln!` and `errln!` (src/output.rs).

@@ -23,7 +23,11 @@ impl Fake {
         let fake_bin = root.join("fake-claude-focus");
         std::fs::write(
             &fake_bin,
-            format!("#!/usr/bin/env bash\necho \"claude-focus {version} (fake)\"\nexit 0\n"),
+            // It leaves the settings to the real one.
+            format!(
+                "#!/usr/bin/env bash\n[ \"$1\" = hooks ] && exec {BIN:?} \"$@\"\n\
+                 echo \"claude-focus {version} (fake)\"\nexit 0\n"
+            ),
         )
         .unwrap();
         make_executable(&fake_bin);
@@ -42,16 +46,20 @@ impl Fake {
             "{}",
             String::from_utf8_lossy(&status.stderr)
         );
-        let sums = Command::new("sh")
-            .arg("-c")
-            .arg("sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS")
-            .current_dir(&dl)
-            .status()
-            .unwrap();
-        assert!(sums.success());
         let f = Fake { root };
+        f.sh(tag, "sha256sum claude-focus-*-linux.tar.gz > SHA256SUMS");
         f.set_latest(tag);
         f
+    }
+
+    /// Run this in the folder with the downloads of release `tag`.
+    fn sh(&self, tag: &str, script: &str) {
+        let status = Command::new("sh")
+            .args(["-ec", script])
+            .current_dir(self.root.join("dl").join(tag))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{script}");
     }
 
     fn set_latest(&self, tag: &str) {
@@ -76,6 +84,7 @@ impl Fake {
             .env("HOME", self.home())
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_FOCUS_DEBUG")
             .env(
                 "CLAUDE_FOCUS_RELEASES_API",
                 format!("file://{}", self.root.join("api.json").display()),
@@ -142,11 +151,27 @@ fn force_update_installs_the_release() {
 }
 
 #[test]
+fn a_release_that_says_it_in_other_words_still_needs_a_relogin() {
+    let f = Fake::new("words", "v9.9.9", "9.9.9");
+    f.sh(
+        "v9.9.9",
+        "tar xzf *.tar.gz
+         grep -q 'Log out/in to load' claude-focus/scripts/install.sh
+         sed -i 's|Log out/in to load|Sign in again for|' claude-focus/scripts/install.sh
+         tar czf *.tar.gz claude-focus
+         sha256sum *.tar.gz > SHA256SUMS",
+    );
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["relogin_needed"], true, "{v}");
+}
+
+#[test]
 fn settings_window_only_update_needs_no_relogin() {
     let f = Fake::new("prefs", "v9.9.9", "9.9.9");
     f.json(&["update", "--force", "--json"]);
     // Make the installed copy an older one that differs only in the settings
-    // window and the version number.
+    // window and the versions.
     let ext = f
         .home()
         .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
@@ -156,12 +181,36 @@ fn settings_window_only_update_needs_no_relogin() {
     let version = serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].to_string();
     let older = text.replace(&format!("\"version\": {version}"), "\"version\": 1");
     assert_ne!(older, text);
-    std::fs::write(&meta, older).unwrap();
+    std::fs::write(&meta, with_older_name(&older)).unwrap();
 
     let v = f.json(&["update", "--force", "--json"]);
     assert_eq!(v["updated"], true, "{v}");
     assert_eq!(v["relogin_needed"], false, "{v}");
     assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+}
+
+#[test]
+fn update_without_extension_changes_needs_no_relogin() {
+    let f = Fake::new("name", "v9.9.9", "9.9.9");
+    f.json(&["update", "--force", "--json"]);
+    let meta = f
+        .home()
+        .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    std::fs::write(&meta, with_older_name(&text)).unwrap();
+
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["relogin_needed"], false, "{v}");
+    assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+}
+
+/// The text of a `metadata.json`, with the `version-name` of an older release.
+fn with_older_name(metadata: &str) -> String {
+    let name = concat!("\"version-name\": \"", env!("CARGO_PKG_VERSION"), "\"");
+    let older = metadata.replace(name, "\"version-name\": \"0.0.1\"");
+    assert_ne!(older, metadata);
+    older
 }
 
 #[test]

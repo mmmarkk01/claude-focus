@@ -7,7 +7,6 @@
 mod common;
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,18 +55,8 @@ impl Session {
         std::fs::write(self.0.join("config/claude-focus/config.toml"), toml).unwrap();
     }
 
-    /// `sh` writes the file, so no other test's fork can hold it open for
-    /// writing: running it would then fail with "Text file busy".
     fn stub(&self, name: &str, body: &str) {
-        let path = self.0.join("bin").join(name);
-        let written = Command::new("sh")
-            .args(["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$0""#])
-            .arg(&path)
-            .arg(body)
-            .status()
-            .unwrap();
-        assert!(written.success());
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::stub(&self.0.join("bin"), name, body);
     }
 
     fn command(&self) -> Command {
@@ -328,7 +317,7 @@ fn the_terminal_is_found_after_the_hook_has_exited() {
     terminal.wait().unwrap();
     assert_eq!(
         call,
-        format!("HighlightBySession([cf:50613d2b], {pid}, 5000)")
+        format!("RaiseSession([cf:50613d2b], {pid}, 5000, 3, 00ff41)")
     );
 }
 

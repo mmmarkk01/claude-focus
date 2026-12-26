@@ -46,9 +46,7 @@ pub fn at_start(input: &HookInput) -> Option<String> {
 /// marker behind it, `✳ Fix login bug [cf:<id8>]`. Before the session has a name
 /// it's the one from the start. `None` where nothing looks for the marker.
 pub fn while_waiting(input: &HookInput) -> Option<String> {
-    if !focus::is_gnome(focus::current_desktop().as_deref()) {
-        return None;
-    }
+    focus::Backend::detect().ok()?;
     let name = input
         .transcript_path
         .as_deref()

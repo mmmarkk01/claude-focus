@@ -21,12 +21,14 @@ use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::claude_settings::ClaudeSettings;
 use crate::config::Config;
+use crate::debug_log::debug;
+use crate::dirs::{self, create_private};
 use crate::notification::NotificationType;
 use crate::output::outln;
 use crate::process_tree::{self, TmuxPane};
@@ -36,8 +38,7 @@ use crate::HookInput;
 /// Bumped when the shape of `list --json` changes incompatibly.
 const API_VERSION: u32 = 1;
 
-/// The hook events that tracking needs, besides `Notification`. Keep in step
-/// with scripts/install.sh and scripts/uninstall.sh (a test compares them).
+/// The hook events that tracking needs, besides `Notification`.
 pub const TRACKING_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
     "PermissionRequest",
@@ -302,8 +303,8 @@ fn take_alerted(s: &mut Session, running: impl Fn(&Request) -> bool) -> bool {
 fn hash_input(input: &HookInput) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
-    // serde_json keeps object keys sorted, so equal inputs print equally.
-    input.tool_input.as_ref().map(Value::to_string).hash(&mut h);
+    // The order of an object's keys makes no difference to its hash.
+    input.tool_input.hash(&mut h);
     h.finish()
 }
 
@@ -425,26 +426,23 @@ fn waiting(s: &Session, running: impl Fn(&Request) -> bool) -> Option<Waiting<'_
 /// `$XDG_RUNTIME_DIR/claude-focus`, or the same under `/run/user/<uid>` when
 /// the variable is missing. `None` without a private runtime directory; we
 /// don't fall back to a shared one like /tmp.
-fn base_dir() -> Option<PathBuf> {
-    let dir = match crate::dirs::from_env("XDG_RUNTIME_DIR") {
+pub fn base_dir() -> Option<PathBuf> {
+    let dir = match dirs::from_env("XDG_RUNTIME_DIR") {
         Some(dir) => dir,
         None => {
             let uid = fs::metadata("/proc/self").ok()?.uid();
             PathBuf::from(format!("/run/user/{uid}"))
         }
     };
-    (dir.is_absolute() && dir.is_dir()).then(|| dir.join("claude-focus"))
+    if !dir.is_absolute() || !dir.is_dir() {
+        debug!("sessions and alerts aren't tracked: there is no folder {dir:?}");
+        return None;
+    }
+    Some(dir.join("claude-focus"))
 }
 
 fn sessions_dir(base: &Path) -> PathBuf {
     base.join("sessions")
-}
-
-fn create_private(dir: &Path) -> std::io::Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
 }
 
 /// The file of session `id`. `None` for an id that isn't safe as a file name.
@@ -458,7 +456,9 @@ fn session_file(base: &Path, id: &str) -> Option<PathBuf> {
 }
 
 fn read_session(path: &Path) -> Option<Session> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    serde_json::from_str(&fs::read_to_string(path).ok()?)
+        .inspect_err(|e| debug!("can't use {path:?}: {e}"))
+        .ok()
 }
 
 /// Write via a temp file outside the watched directory, so the extension sees
@@ -473,26 +473,29 @@ fn write_session(base: &Path, path: &Path, s: &Session) -> std::io::Result<()> {
         .open(&tmp)
         .and_then(|f| Ok(serde_json::to_writer(f, s)?))
         .and_then(|()| fs::rename(&tmp, path));
-    if result.is_err() {
+    if let Err(e) = &result {
+        debug!("can't write {path:?}: {e}");
         let _ = fs::remove_file(&tmp);
     }
     result
 }
 
-/// Hold the lock that hooks take to change a session: a subagent's and the main
-/// session's can run at the same time. Gives up after a moment, since losing an
+/// Hold the lock that hooks take to change a file in `base`: a subagent's and the
+/// main session's can run at the same time. Gives up after a moment, since losing an
 /// update beats holding up Claude.
-fn lock(base: &Path) -> Option<fs::File> {
+pub fn lock(base: &Path) -> Option<fs::File> {
     let f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .open(base.join("lock"))
+        .inspect_err(|e| debug!("can't open the lock on {base:?}: {e}"))
         .ok()?;
     let deadline = Instant::now() + Duration::from_millis(300);
-    while f.try_lock().is_err() {
+    while let Err(e) = f.try_lock() {
         if Instant::now() >= deadline {
+            debug!("going on without the lock on {base:?}: {e}");
             return None;
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -501,7 +504,7 @@ fn lock(base: &Path) -> Option<fs::File> {
 }
 
 /// Record a hook event. `on` is whether sessions should be tracked at all.
-/// Failures are ignored: tracking must never get in Claude's way. Returns
+/// Failures are only logged: tracking must never get in Claude's way. Returns
 /// whether this is a Notification that we already alerted for.
 pub fn record(input: &HookInput, on: bool) -> bool {
     let Some(base) = base_dir() else {
@@ -531,7 +534,8 @@ pub fn record(input: &HookInput, on: bool) -> bool {
         Some(s) if !starts && event != "Notification" && s.requests.is_empty() => return false,
         _ => {}
     }
-    if create_private(&sessions_dir(&base)).is_err() {
+    if let Err(e) = create_private(&sessions_dir(&base)) {
+        debug!("sessions aren't tracked: can't make their folder: {e}");
         return false;
     }
     let _lock = lock(&base);
@@ -568,7 +572,10 @@ fn change<T>(id: &str, f: impl FnOnce(&mut Session) -> T) -> Option<T> {
     let base = base_dir()?;
     let path = session_file(&base, id)?;
     let _lock = lock(&base);
-    let before = read_session(&path)?;
+    let Some(before) = read_session(&path) else {
+        debug!("session {id:?} isn't tracked");
+        return None;
+    };
     let mut s = before.clone();
     let result = f(&mut s);
     if s != before {
@@ -585,15 +592,21 @@ pub struct Asker {
 }
 
 /// List the requests of session `id` that have been open for `delay`. `Some`
-/// when that calls for an alert, which is then the caller's to send.
+/// when that calls for an alert, which is then the caller's to send. The debug log
+/// has the reason when it doesn't.
 pub fn claim_alert(id: &str, delay: Duration) -> Option<Asker> {
     change(id, |s| {
+        if !s.alive() {
+            debug!("no alert: the session's Claude has ended");
+            return None;
+        }
         let as_is = s.clone();
-        let alert = s.alive()
-            && claim(s, delay.as_secs_f64(), Now::read(), |r| {
-                is_running(&as_is, r)
-            });
-        alert.then(|| Asker {
+        let running = |r: &Request| is_running(&as_is, r);
+        if !claim(s, delay.as_secs_f64(), Now::read(), running) {
+            debug!("no alert: the prompt is closed, already listed, or behind an older one");
+            return None;
+        }
+        Some(Asker {
             cwd: s.cwd.clone(),
             pid: s.pid,
         })
@@ -758,20 +771,26 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     use crate::focus::{detect_focuser, session_marker, FocusOutcome, FocusTarget};
     let sessions = load_all();
     let s = find(&sessions, &cmd.session)?;
+    let config = Config::load();
+    let extra = &config.extra_terminals;
     let pid = match &s.tmux {
-        Some(pane) => pane.show()?,
-        None => s.pid.and_then(process_tree::terminal_pid_from),
+        Some(pane) => pane.show(extra)?,
+        None => s
+            .pid
+            .and_then(|pid| process_tree::terminal_pid_from(pid, extra)),
     };
     let target = FocusTarget {
         pid,
         session_marker: session_marker(&s.id),
-        duration_ms: Config::load().notification_timeout_ms,
+        flash: config.flash(),
     };
     if cmd.target_only {
         let v = serde_json::json!({
             "pid": target.pid.unwrap_or(0),
             "marker": target.session_marker.unwrap_or_default(),
-            "duration_ms": target.duration_ms,
+            "duration_ms": target.flash.duration_ms,
+            "border_width": target.flash.width,
+            "border_color": target.flash.color.0,
         });
         outln!("{v}");
         return Ok(());
@@ -779,8 +798,8 @@ pub fn focus(cmd: &FocusCmd) -> Result<()> {
     let problem = match detect_focuser().focus(&target) {
         FocusOutcome::Raised | FocusOutcome::AlreadyFocused => return Ok(()),
         FocusOutcome::NotFound => "couldn't find that session's terminal window".into(),
-        FocusOutcome::Unavailable => {
-            "the GNOME extension didn't answer (see `claude-focus doctor`)".into()
+        FocusOutcome::Unavailable(name) => {
+            format!("{name} didn't answer (see `claude-focus doctor`)")
         }
         FocusOutcome::NotAsked(missing) => format!("can't raise the window: {missing}"),
     };
@@ -849,6 +868,13 @@ mod tests {
     }
 
     const NEEDS_LS: Option<(Reason, Option<&str>)> = Some((Reason::Permission, Some("ls")));
+
+    #[test]
+    fn the_extension_is_made_for_this_api() {
+        let cli = include_str!("../extension/cli.js");
+        let check = format!("data.api === {API_VERSION} ");
+        assert!(cli.contains(&check), "no {check:?}");
+    }
 
     #[test]
     fn a_request_is_listed_from_its_notification_until_the_tool_ran() {
@@ -1132,15 +1158,13 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_scripts_handle_the_same_events() {
-        // A hook only one of them knows is never added, or never removed.
-        for (name, script) in [
-            ("install.sh", include_str!("../scripts/install.sh")),
-            ("uninstall.sh", include_str!("../scripts/uninstall.sh")),
-        ] {
-            for e in TRACKING_EVENTS {
-                assert!(script.contains(&format!("'{e}'")), "{name} lacks {e}");
-            }
-        }
+    fn a_tool_call_is_the_same_in_any_key_order() {
+        let hash = |tool_input: &str| {
+            let json = format!(r#"{{"tool_input": {tool_input}}}"#);
+            hash_input(&serde_json::from_str(&json).unwrap())
+        };
+        let call = hash(r#"{"a": 1, "b": {"c": 2, "d": 3}}"#);
+        assert_eq!(call, hash(r#"{"b": {"d": 3, "c": 2}, "a": 1}"#));
+        assert_ne!(call, hash(r#"{"a": 1, "b": {"c": 3, "d": 2}}"#));
     }
 }

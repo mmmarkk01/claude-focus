@@ -1,21 +1,22 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
-import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {QuickMenuToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Cli from './cli.js';
+import {Highlights} from './highlight.js';
 import {WaitingMenu} from './waitingMenu.js';
 import {isKnownTerminal, resolveWindow} from './windowMatch.js';
 
 // Trust model: everything on the session bus is trusted as the logged-in user.
 // The bus only admits that user's processes, and those can already do far worse
 // than raise a window, so callers aren't authenticated (the real one is a
-// short-lived `gdbus`, with nothing about it to verify). What we do limit is
-// what a call can reach: by PID, only windows of known terminals; by marker,
-// only windows titled with a full `[cf:<id8>]` tag. See README "Security".
+// short-lived `claude-focus`, with nothing about it to verify). What we do limit
+// is what a call can reach: by PID, only windows of known terminals and of the
+// user's `extra_terminals`; by marker, only windows titled with a full
+// `[cf:<id8>]` tag. See README "Security".
 const IFACE_XML = `
 <node>
   <interface name="org.gnome.Shell.Extensions.FocusByPid">
@@ -28,6 +29,15 @@ const IFACE_XML = `
       <arg type="u" direction="in" name="duration_ms"/>
       <arg type="b" direction="out" name="success"/>
     </method>
+    <method name="RaiseSession">
+      <arg type="s" direction="in" name="marker"/>
+      <arg type="u" direction="in" name="pid"/>
+      <arg type="u" direction="in" name="duration_ms"/>
+      <arg type="y" direction="in" name="border_width"/>
+      <arg type="u" direction="in" name="border_color"/>
+      <arg type="b" direction="out" name="found"/>
+      <arg type="b" direction="out" name="already_focused"/>
+    </method>
     <method name="HighlightBySession">
       <arg type="s" direction="in" name="marker"/>
       <arg type="u" direction="in" name="pid"/>
@@ -35,15 +45,15 @@ const IFACE_XML = `
       <arg type="b" direction="out" name="found"/>
       <arg type="b" direction="out" name="already_focused"/>
     </method>
+    <method name="IsSessionFocused">
+      <arg type="s" direction="in" name="marker"/>
+      <arg type="b" direction="out" name="focused"/>
+    </method>
     <method name="ExtensionVersion">
       <arg type="u" direction="out" name="version"/>
     </method>
   </interface>
 </node>`;
-
-const BORDER_WIDTH = 3;
-const BORDER_COLOR = '#00ff41';
-const FADE_DURATION = 300;
 
 // The Quick Settings tile: click = on/off, chevron = mode, sound, test, settings.
 const FocusToggle = GObject.registerClass(
@@ -90,10 +100,10 @@ class FocusToggle extends QuickMenuToggle {
         });
     }
 
-    // `info` from Cli.checkUpdate, or null to hide. Source builds are updated
-    // with git, so they don't get the prompt.
+    // `info` from Cli.checkUpdate, or null to hide. Who builds from source gets
+    // updates with git, so they don't get the prompt.
     setUpdate(info) {
-        const show = Boolean(info?.update_available && info.channel === 'release');
+        const show = Boolean(info?.update_available && info.channel !== 'source');
         this._update.visible = show;
         if (show)
             this._update.label.text = `Update available: ${info.latest} — open Settings`;
@@ -151,8 +161,7 @@ class FocusIndicator extends SystemIndicator {
 
 export default class FocusByPidExtension extends Extension {
     _dbusId = null;
-    _highlights = [];
-    _timeouts = [];
+    _highlights = new Highlights();
     _indicator = null;
     _waiting = null;
     // Which window each session was last used in. Kept here because GNOME
@@ -164,6 +173,7 @@ export default class FocusByPidExtension extends Extension {
     _watchedPath = null;
     _state = {status: 'missing'};
     _updateTimer = 0;
+    _refocus = 0;
 
     enable() {
         this._impl = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this);
@@ -195,7 +205,8 @@ export default class FocusByPidExtension extends Extension {
 
     disable() {
         this._disableUi();
-        this._clearHighlights();
+        this._highlights.clear();
+        this._cancelRefocus();
         if (this._impl) {
             this._impl.unexport();
             this._impl = null;
@@ -325,18 +336,6 @@ export default class FocusByPidExtension extends Extension {
         await this.refresh();
     }
 
-    _clearHighlights() {
-        for (const id of this._timeouts)
-            GLib.source_remove(id);
-        this._timeouts = [];
-
-        for (const borders of this._highlights) {
-            for (const b of borders)
-                b.destroy();
-        }
-        this._highlights = [];
-    }
-
     // Not called by claude-focus: for trying things out by hand with `gdbus call`.
     ActivateByPid(pid) {
         const win = this._findBestWindowByPid(pid);
@@ -372,7 +371,7 @@ export default class FocusByPidExtension extends Extension {
         // calls activateWindow unconditionally — this mirrors it.
         Main.activateWindow(win);
 
-        this._highlightWindow(win, duration_ms || 3000);
+        this._highlights.flash(win, duration_ms || 3000);
         return true;
     }
 
@@ -382,7 +381,14 @@ export default class FocusByPidExtension extends Extension {
         return this.metadata.version ?? 0;
     }
 
+    // For claude-focus binaries older than RaiseSession.
     HighlightBySession(marker, pid, duration_ms) {
+        return this.RaiseSession(marker, pid, duration_ms);
+    }
+
+    // Go to the session's window and flash a border around it: see `flash` in
+    // highlight.js for the look.
+    RaiseSession(marker, pid, duration_ms, border_width, border_color) {
         // PID 0 means "unknown" to resolveWindow, which then matches by title only.
         const {win, certain} = resolveWindow(
             this.windows(), marker, this.terminalPid(pid),
@@ -395,11 +401,24 @@ export default class FocusByPidExtension extends Extension {
         // drops the banner on that answer (4.3b), and with a guess the
         // session may live in another window, or in a background tab of this
         // one.
-        if (global.display.get_focus_window() === win)
+        if (this._isInFront(win))
             return [true, certain];
 
-        this.raise(win, duration_ms);
+        this.raise(win, duration_ms, border_width, border_color);
         return [true, false];
+    }
+
+    // Whether RaiseSession would say "already focused", without raising
+    // the window if not. Without a PID, as a match by that is never certain.
+    IsSessionFocused(marker) {
+        const {win, certain} = resolveWindow(this.windows(), marker, 0);
+        return certain && this._isInFront(win);
+    }
+
+    // Whether the user has `win` in front and types in it. In the overview it can
+    // still have the focus, but what the user types goes to the search there.
+    _isInFront(win) {
+        return global.display.get_focus_window() === win && !Main.overview.visible;
     }
 
     windows() {
@@ -414,21 +433,53 @@ export default class FocusByPidExtension extends Extension {
     }
 
     // Go to `win`, on whichever workspace it is, and flash its border.
-    raise(win, duration_ms) {
+    raise(win, duration_ms, border_width, border_color) {
+        this._cancelRefocus();
+        if (Main.overview.visible)
+            this._refocusAfterOverview(win);
         const workspace = win.get_workspace();
         const activeWorkspace = global.workspace_manager.get_active_workspace();
         if (workspace && workspace !== activeWorkspace) {
             workspace.activate(global.get_current_time());
         }
         Main.activateWindow(win);
-        this._highlightWindow(win, duration_ms || 3000);
+        this._highlights.flash(win, duration_ms || 3000, border_width, border_color);
+    }
+
+    // Going to `win` closes the overview. If another window opened while that was
+    // open, GNOME gives it the focus once the overview has closed: right after
+    // logging in, that can be any program that starts by itself. So go to `win`
+    // again after that.
+    _refocusAfterOverview(win) {
+        Main.overview.connectObject('hidden', () => {
+            Main.overview.disconnectObject(this);
+            // GNOME does it right after this signal.
+            this._refocus = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                this._refocus = 0;
+                // `win` may have closed meanwhile, or the user went back to the overview.
+                if (this.windows().includes(win) && !Main.overview.visible &&
+                    !this._isInFront(win))
+                    Main.activateWindow(win);
+                return GLib.SOURCE_REMOVE;
+            });
+        }, this);
+    }
+
+    _cancelRefocus() {
+        Main.overview.disconnectObject(this);
+        if (this._refocus) {
+            GLib.source_remove(this._refocus);
+            this._refocus = 0;
+        }
     }
 
     // Whether `pid` is a running terminal emulator, going by its process name.
     _isTerminalPid(pid) {
         try {
             const [, bytes] = GLib.file_get_contents(`/proc/${pid}/comm`);
-            return isKnownTerminal(new TextDecoder().decode(bytes).trimEnd());
+            const comm = new TextDecoder().decode(bytes).trimEnd();
+            // Binaries from before that setting don't have it.
+            return isKnownTerminal(comm, this._state.config?.extra_terminals);
         } catch {
             return false; // no such process
         }
@@ -448,49 +499,5 @@ export default class FocusByPidExtension extends Extension {
         // Sort by most recently focused first
         matches.sort((a, b) => b.get_user_time() - a.get_user_time());
         return matches[0];
-    }
-
-    _highlightWindow(win, duration_ms) {
-        const rect = win.get_frame_rect();
-        const bw = BORDER_WIDTH;
-
-        const borders = [
-            // Top
-            this._createBorder(rect.x - bw, rect.y - bw, rect.width + 2 * bw, bw),
-            // Bottom
-            this._createBorder(rect.x - bw, rect.y + rect.height, rect.width + 2 * bw, bw),
-            // Left
-            this._createBorder(rect.x - bw, rect.y, bw, rect.height),
-            // Right
-            this._createBorder(rect.x + rect.width, rect.y, bw, rect.height),
-        ];
-
-        this._highlights.push(borders);
-
-        const timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, duration_ms, () => {
-            for (const border of borders) {
-                border.ease({
-                    opacity: 0,
-                    duration: FADE_DURATION,
-                    onComplete: () => border.destroy(),
-                });
-            }
-            const idx = this._highlights.indexOf(borders);
-            if (idx >= 0) this._highlights.splice(idx, 1);
-            const tidx = this._timeouts.indexOf(timeoutId);
-            if (tidx >= 0) this._timeouts.splice(tidx, 1);
-            return GLib.SOURCE_REMOVE;
-        });
-        this._timeouts.push(timeoutId);
-    }
-
-    _createBorder(x, y, width, height) {
-        const border = new St.Bin({
-            style: `background-color: ${BORDER_COLOR};`,
-            x, y, width, height,
-            reactive: false,
-        });
-        Main.layoutManager.uiGroup.add_child(border);
-        return border;
     }
 }

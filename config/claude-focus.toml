@@ -9,13 +9,22 @@ mode = "both"
 # Available: permission_prompt, idle_prompt, auth_success, elicitation_dialog
 notify_types = ["permission_prompt", "idle_prompt", "elicitation_dialog"]
 
-# Desktop notification timeout (ms)
+# How long the border around the window flashes (ms), up to a minute. Also the
+# timeout of the banner, but GNOME decides that by itself.
 notification_timeout_ms = 5000
+
+# The border's width in pixels, up to 50, and its color. 0 = no border.
+border_width = 3
+border_color = "#00ff41"
 
 # How long a permission prompt, question or plan may stay open before the alert
 # (ms). Answer sooner and there is none. 10000 = wait for Claude Code's own
 # notification, about 6 seconds. Needs waiting_list = true.
 alert_delay_ms = 1000
+
+# After an alert, others of the same type only show a banner for this long (ms):
+# they don't raise the window or play the sound again. 0 = every alert does.
+alert_interval_ms = 10000
 
 # Sound alert
 play_sound = false
@@ -32,7 +41,32 @@ waiting_list = true
 # it's waiting.
 waiting_details = true
 
+# Terminals that claude-focus doesn't know by itself, by the name of their process.
+# `claude-focus doctor` tells whether it knows yours. Example: ["code"] for the
+# terminal in VS Code.
+extra_terminals = []
+
 # Let the GNOME Quick Settings tile check GitHub for a newer release (about
 # every 6 hours; it sends nothing but the request). `claude-focus update
 # --check` works either way.
 check_for_updates = true
+
+# Write down what every alert does and why, for when one doesn't come. The log is
+# ~/.local/state/claude-focus/debug.log. It leaves out what Claude asks or says.
+debug_log = false
+
+# Settings for one type of notification, instead of the ones above or its own
+# banner. Whether it alerts at all is up to notify_types. Keep these at the end:
+# what comes after a [notify.…] line belongs to it.
+#
+# urgency: "low" (GNOME shows no banner, only an entry in its list), "normal", or
+#   "critical" (stays until you close it, also over a fullscreen window)
+# title: the project's name still comes after it
+# sound: a file, or "none". play_sound = false turns this off too
+# ignore_dnd: alert during Do Not Disturb too. Needs urgency = "critical"
+#
+# [notify.permission_prompt]
+# urgency = "critical"
+# title = "Claude needs you"
+# sound = "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga"
+# ignore_dnd = true

@@ -1,6 +1,6 @@
 {
   "name": "claude-focus-dev",
-  "description": "Development tools for the GNOME extension's JavaScript. Nothing here is shipped.",
+  "description": "Development tools for the JavaScript that runs in GNOME and KDE. Nothing here is shipped.",
   "private": true,
   "type": "module",
   "engines": {

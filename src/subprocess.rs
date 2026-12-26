@@ -6,36 +6,60 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use crate::debug_log::{self, debug};
+
 /// Start `cmd` and leave it to run on its own: apart from our terminal's
-/// signals, without input, and with nobody to read its output.
+/// signals, without input, and with only the debug log to read its errors.
 pub(crate) fn start_detached(cmd: &mut Command) -> Result<()> {
-    spawn_detached(cmd.stdin(Stdio::null())).map(drop)
+    spawn_detached(cmd.stdin(Stdio::null()).stderr(debug_log::stderr())).map(drop)
 }
 
-/// `start_detached` for a program that first reads all of `input`.
-pub(crate) fn start_detached_with_input(cmd: &mut Command, input: &str) -> Result<()> {
-    let mut child = spawn_detached(cmd.stdin(Stdio::piped()))?;
+/// Start this program again with `args`, to go on after the hook has exited. It
+/// can read `input`.
+pub(crate) fn start_ourselves(args: &[String], input: &str) -> Result<()> {
+    let exe = std::env::current_exe()
+        .inspect_err(|e| debug!("can't find our own program to start it again: {e}"))?;
+    let mut cmd = Command::new(exe);
+    // It writes its errors to the debug log by itself.
+    cmd.args(args).stdin(Stdio::piped()).stderr(Stdio::null());
+    let mut child = spawn_detached(&mut cmd)?;
     let mut stdin = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
     stdin.write_all(input.as_bytes())
 }
 
 fn spawn_detached(cmd: &mut Command) -> Result<Child> {
-    cmd.process_group(0)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+    let child = cmd.process_group(0).stdout(Stdio::null()).spawn();
+    // Not its arguments: notify-send's hold what Claude says.
+    let program = cmd.get_program().display();
+    match &child {
+        Ok(child) => debug!("started {program} [{}]", child.id()),
+        Err(e) => debug!("can't start {program}: {e}"),
+    }
+    child
 }
 
 /// Run `cmd` to its end and return what it printed. After `limit` it is killed,
-/// which is an error.
+/// which is an error. The debug log tells how it went, `cmd`'s arguments included.
 pub(crate) fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output> {
-    let child = cmd
+    let output = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    output_by(child, Instant::now() + limit)
-        .ok_or_else(|| Error::new(ErrorKind::TimedOut, format!("no answer within {limit:?}")))
+        .spawn()
+        .and_then(|child| {
+            output_by(child, Instant::now() + limit).ok_or_else(|| {
+                Error::new(ErrorKind::TimedOut, format!("no answer within {limit:?}"))
+            })
+        });
+    match &output {
+        Ok(out) => debug!(
+            "{cmd:?}: {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(e) => debug!("{cmd:?}: {e}"),
+    }
+    output
 }
 
 /// Wait until `deadline` for `child` to exit and return its output. When it

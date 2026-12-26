@@ -1,10 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_DIR="$HOME/.local/bin"
-EXT_DIR="$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claude.local"
-CONFIG_DIR="$HOME/.config/claude-focus"
-SETTINGS_FILE="$HOME/.claude/settings.json"
+# The same as in install.sh, to find what that installed.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="${PROJECT_DIR:-$(dirname "$SCRIPT_DIR")}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+EXT_DIR="${EXT_DIR:-$HOME/.local/share/gnome-shell/extensions/focus-by-pid@claude.local}"
+CONFIG_DIR="${CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-focus}"
+SETTINGS_FILE="${SETTINGS_FILE:-$HOME/.claude/settings.json}"
+
+# Before anything is deleted: Claude Code reports an error for each hook whose
+# binary is gone. If this fails, everything stays.
+remove_hooks() {
+    echo "==> Removing hooks from Claude Code settings..."
+    local bin
+    # A release's own binary first, since the installed one can be older. A version
+    # that doesn't know the command shows its help and exits 0.
+    for bin in "$PROJECT_DIR/bin/claude-focus" "$BIN_DIR/claude-focus" "$PROJECT_DIR/target/release/claude-focus"; do
+        if [[ "$("$bin" hooks 2>&1)" == *"hooks uninstall"* ]]; then
+            "$bin" hooks uninstall "$SETTINGS_FILE" "$BIN_DIR/claude-focus"
+            return
+        fi
+    done
+    if grep -qs "/claude-focus\"" "$SETTINGS_FILE"; then
+        echo "    ERROR: found no claude-focus that can remove its hooks from $SETTINGS_FILE." >&2
+        echo "    Nothing was removed. Install this version first, then try again:" >&2
+        echo "    $PROJECT_DIR/scripts/install.sh --bin" >&2
+        exit 1
+    fi
+    echo "    Hook not found, skipping"
+}
+remove_hooks
 
 echo "==> Disabling GNOME Shell extension..."
 if command -v gnome-extensions &>/dev/null; then
@@ -12,79 +38,26 @@ if command -v gnome-extensions &>/dev/null; then
 fi
 
 echo "==> Removing binary..."
+[ -e "$BIN_DIR/claude-focus" ] || echo "    Not found in $BIN_DIR, skipping"
 rm -f "$BIN_DIR/claude-focus"
 
 echo "==> Removing GNOME Shell extension..."
-rm -rf "$EXT_DIR"
+# GNOME Shell only loads it from a folder with this name. One with another name
+# can have the user's own files in it.
+if [ "${EXT_DIR##*/}" = focus-by-pid@claude.local ]; then
+    rm -rf "$EXT_DIR"
+else
+    echo "    Left $EXT_DIR alone: its name isn't the extension's (remove manually if desired)."
+fi
 
 echo "==> Removing update-check cache..."
 rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/claude-focus"
 
+echo "==> Removing the debug log..."
+rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/claude-focus"
+
 echo "==> Removing the list of waiting sessions..."
 rm -rf "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/claude-focus"
-
-echo "==> Removing hooks from Claude Code settings..."
-if [ -f "$SETTINGS_FILE" ]; then
-    python3 -c "
-import json
-
-settings_file = '$SETTINGS_FILE'
-hook_command = '$BIN_DIR/claude-focus'
-
-with open(settings_file) as f:
-    settings = json.load(f)
-
-hooks = settings.get('hooks', {})
-removed = []
-
-# install.sh registers the same command under all these events. Remove only our
-# own hook from each entry; an entry is dropped only once nothing is left in
-# it, so other tools' hooks that share an entry with ours survive.
-for event in ('Notification', 'SessionStart', 'UserPromptSubmit',
-              'PermissionRequest', 'PostToolUse', 'PostToolUseFailure',
-              'PostToolBatch', 'Stop', 'SubagentStop', 'Interrupt',
-              'SessionEnd'):
-    entries = hooks.get(event, [])
-    kept = []
-    found = False
-    for entry in entries:
-        inner = entry.get('hooks', [])
-        others = [h for h in inner if h.get('command') != hook_command]
-        if len(others) != len(inner):
-            found = True
-            if not others:
-                continue
-            entry = dict(entry, hooks=others)
-        kept.append(entry)
-    if found:
-        removed.append(event)
-        if kept:
-            hooks[event] = kept
-        else:
-            del hooks[event]
-
-# Older versions of install.sh could turn off Claude's own terminal title (they
-# asked first); give it back.
-env = settings.get('env', {})
-title_restored = env.get('CLAUDE_CODE_DISABLE_TERMINAL_TITLE') == '1'
-if title_restored:
-    del env['CLAUDE_CODE_DISABLE_TERMINAL_TITLE']
-    if not env:
-        del settings['env']
-
-if removed or title_restored:
-    if not hooks:
-        settings.pop('hooks', None)
-    with open(settings_file, 'w') as f:
-        json.dump(settings, f, indent=2)
-if removed:
-    print('    Removed hooks from %s: %s' % (settings_file, ', '.join(removed)))
-else:
-    print('    Hook not found, skipping')
-if title_restored:
-    print('    Removed CLAUDE_CODE_DISABLE_TERMINAL_TITLE (Claude\'s own terminal title is back)')
-"
-fi
 
 echo ""
 echo "Uninstalled. Config left at $CONFIG_DIR/config.toml (remove manually if desired)."

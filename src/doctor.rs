@@ -1,22 +1,33 @@
 //! `claude-focus doctor`: check everything an alert depends on, and say how to
-//! fix what's wrong.
+//! fix what's wrong. What alerts don't use in this mode or on this desktop is
+//! left out: it can't be why one didn't come.
 
 use crate::claude_settings::ClaudeSettings;
-use crate::config::{config_path, read_text, Config};
+use crate::config::{config_path, read_text, Config, Mode};
 use crate::dbus::{self, IFACE};
-use crate::dirs;
-use crate::focus::{current_desktop, is_gnome, needs_gnome, on_path};
+use crate::extension;
+use crate::focus::{on_path, Backend};
+use crate::gnome_x11::GnomeOnX11;
+use crate::installed;
+use crate::kwin::KWin;
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
+use crate::process_tree::{our_terminal, OurTerminal};
+use crate::sway::Sway;
+use crate::windows::{self, Desktop};
+use crate::x11::X11;
+use anyhow::{ensure, Result};
+use serde::Serialize;
 use std::fmt;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
-const EXTENSION: &str = "focus-by-pid@claude.local";
+/// The fix for what a user needs next to the installed files.
+const SETUP: &str = "claude-focus setup";
 
-/// One row of the report. The settings window reads them (`parseDoctor` in
+/// One row of the report. The settings window reads them as JSON (`doctorRows` in
 /// extension/cliOutput.js).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "level", rename_all = "lowercase")]
 enum Check {
     Pass {
         label: String,
@@ -53,6 +64,15 @@ impl Check {
         }
     }
 
+    /// The same, but something wrong isn't in the way of alerts. `more` goes after
+    /// how to fix it.
+    fn or_warn(self, more: &str) -> Self {
+        match self {
+            Self::Fail { label, fix } => Self::warn(label, format!("{fix}{more}")),
+            other => other,
+        }
+    }
+
     fn warn_unless(ok: bool, label: &str, note: &str) -> Self {
         if ok {
             Self::pass(label)
@@ -80,22 +100,60 @@ impl fmt::Display for Check {
     }
 }
 
-pub fn run() {
-    outln!("claude-focus doctor\n");
-    // Group by group, because asking the extension can take a while.
-    let (config, parses) = check_config_file();
-    print(&[parses]);
-    print(&check_settings(&config));
-    print(&check_programs(&config));
-    print(&check_extension());
-    print(&[check_extension_enabled()]);
-    print(&check_hooks(&config));
-}
-
-fn print(checks: &[Check]) {
-    for check in checks {
-        outln!("{check}");
+/// Print the report. A failed check is an error, for scripts; a warning isn't.
+pub fn run(json: bool) -> Result<()> {
+    let mut report = Vec::new();
+    // Group by group, because asking the desktop can take a while.
+    let mut add = |checks: Vec<Check>| {
+        if !json {
+            for check in &checks {
+                outln!("{check}");
+            }
+        }
+        report.extend(checks);
+    };
+    if !json {
+        outln!("claude-focus doctor\n");
     }
+    let (config, parses) = check_config_file();
+    add(vec![parses]);
+    add(check_copies(&installed::in_the_way_of_a_package())
+        .into_iter()
+        .collect());
+    add(check_settings(&config));
+    if config.mode.notifies() {
+        add(check_programs(&config));
+    }
+    // Unless the user chose notifications only.
+    if config.mode.focuses() {
+        let backend = Backend::detect();
+        let can_raise = backend.is_ok();
+        match backend {
+            Ok(Backend::GnomeShell { on_x11 }) => {
+                add(vec![Check::pass("desktop is GNOME")]);
+                add(check_gnome(on_x11));
+            }
+            Ok(Backend::Sway) => add(vec![check_desktop::<Sway>()]),
+            Ok(Backend::KWin) => add(vec![check_desktop::<KWin>()]),
+            Ok(Backend::X11) => add(vec![check_desktop::<X11>()]),
+            Err(missing) => add(vec![no_auto_focus(&missing, config.mode)]),
+        }
+        if can_raise {
+            let terminal = our_terminal(&config.extra_terminals);
+            add(check_terminal(terminal).into_iter().collect());
+        }
+    }
+    add(check_hooks(&config));
+
+    if json {
+        outln!("{:#}", serde_json::json!({ "checks": report }));
+    }
+    let failed = report
+        .iter()
+        .filter(|check| matches!(check, Check::Fail { .. }))
+        .count();
+    ensure!(failed == 0, "{failed} of {} checks failed", report.len());
+    Ok(())
 }
 
 /// Whether the config can be read and parses. The other checks judge the config
@@ -119,6 +177,18 @@ fn check_config_file() -> (Config, Check) {
     }
 }
 
+/// Whether there are files in the home folder that are used instead of a
+/// package's.
+fn check_copies(in_the_way: &[PathBuf]) -> Option<Check> {
+    let files: Vec<_> = in_the_way.iter().map(|f| f.to_string_lossy()).collect();
+    (!files.is_empty()).then(|| {
+        Check::warn(
+            "claude-focus is installed twice",
+            format!("there is a package, but these go first: {0}. To use the package: rm -r {0}, then claude-focus setup. Or remove the package", files.join(" ")),
+        )
+    })
+}
+
 /// What the settings ask for, and whether that can work here.
 fn check_settings(config: &Config) -> Vec<Check> {
     // Master switch: off is a deliberate choice, so it's a warning, not a fail.
@@ -127,7 +197,7 @@ fn check_settings(config: &Config) -> Vec<Check> {
         "claude-focus is on",
         "it's switched off — notifications are ignored. Turn on: claude-focus on",
     )];
-    if config.play_sound {
+    if config.mode.notifies() && config.play_sound {
         checks.push(match &config.sound_file {
             Some(file) => Check::fail_unless(
                 Path::new(file).exists(),
@@ -136,36 +206,71 @@ fn check_settings(config: &Config) -> Vec<Check> {
             ),
             None => Check::fail("sound file set", "set sound_file or play_sound=false"),
         });
+        for (notification_type, own) in &config.notify {
+            if own.sound.is_none() || !config.alerts_for(notification_type) {
+                continue;
+            }
+            if let Some(file) = config.sound_for(notification_type) {
+                checks.push(Check::fail_unless(
+                    Path::new(file).exists(),
+                    &format!("sound file for {notification_type} exists"),
+                    &format!("set notify.{notification_type}.sound to a real path or \"none\""),
+                ));
+            }
+        }
     }
-    for e in config.notify_types_errors() {
-        checks.push(Check::warn(
-            "notify_types has an unknown name",
-            e.to_string(),
-        ));
-    }
-    if let Some(e) = config.quiet_hours_error() {
-        checks.push(Check::warn(
-            "quiet_hours is ignored",
-            format!("{e}. Set it, for example: claude-focus config set quiet_hours 22:00-08:00"),
-        ));
-    }
-    // The desktop allows auto-focus, unless the user chose notifications only.
-    if config.mode.focuses() {
-        checks.push(check_desktop(current_desktop().as_deref()));
+    for problem in &config.problems {
+        checks.push(Check::warn("a setting can't be used", problem));
     }
     checks
 }
 
-/// On any other desktop than GNOME, alerts don't try to raise the window.
-fn check_desktop(current_desktop: Option<&str>) -> Check {
-    Check::warn_unless(
-        is_gnome(current_desktop),
-        "desktop is GNOME",
-        &format!("auto-focus is off: {}", needs_gnome(current_desktop)),
-    )
+/// Without a backend, alerts don't try to raise the window. That can be fine,
+/// unless raising it is all that `mode` has them do.
+fn no_auto_focus(missing: &str, mode: Mode) -> Check {
+    const LABEL: &str = "auto-focus works on this desktop";
+    let off = format!("auto-focus is off: {missing}");
+    if mode.notifies() {
+        Check::warn(LABEL, off)
+    } else {
+        Check::fail(
+            LABEL,
+            format!(
+                "claude-focus config set mode notify-only — alerts do nothing now, because {off}"
+            ),
+        )
+    }
 }
 
-/// The programs that alerts run.
+/// Whether the desktop lets us look for the terminal's window.
+fn check_desktop<D: Desktop>() -> Check {
+    let label = format!("auto-focus works on this desktop ({})", D::NAME);
+    match windows::check::<D>() {
+        Ok(()) => Check::pass(label),
+        Err(e) => Check::fail(label, format!("{e:#}")),
+    }
+}
+
+/// Whether we know the terminal that we run in, if we run in one. Its windows are
+/// where alerts look if no title has the session's mark.
+fn check_terminal(terminal: OurTerminal) -> Option<Check> {
+    const LABEL: &str = "terminal recognized";
+    match terminal {
+        OurTerminal::Found { pid, name } => {
+            Some(Check::pass(format!("{LABEL} ({name}, process {pid})")))
+        }
+        OurTerminal::Unknown(above) => Some(Check::warn(
+            LABEL,
+            format!(
+                "without that, only the mark in its title tells which window to raise. If your terminal is one of these, add its name to extra_terminals: {}",
+                above.join(", ")
+            ),
+        )),
+        OurTerminal::None => None,
+    }
+}
+
+/// The programs that show the banner and play the sound.
 fn check_programs(config: &Config) -> Vec<Check> {
     let mut checks = vec![Check::fail_unless(
         on_path("notify-send"),
@@ -179,7 +284,10 @@ fn check_programs(config: &Config) -> Vec<Check> {
     match player {
         Some(p) => checks.push(Check::pass(format!("sound player on PATH ({p})"))),
         None if config.play_sound => checks.push(Check::fail(
-            "sound player on PATH (pw-play/paplay/canberra-gtk-play/ffplay)",
+            format!(
+                "sound player on PATH ({})",
+                SOUND_PLAYERS.map(|(prog, _)| prog).join("/")
+            ),
             "install pipewire-bin or pulseaudio-utils (or set play_sound=false)",
         )),
         None => {} // sound is off, so none is needed
@@ -187,54 +295,103 @@ fn check_programs(config: &Config) -> Vec<Check> {
     checks
 }
 
+/// The GNOME Shell extension, and what auto-focus uses without it.
+fn check_gnome(on_x11: bool) -> Vec<Check> {
+    let extension = check_extension();
+    let enabled = check_extension_enabled();
+    if !on_x11 || matches!(extension[0], Check::Pass { .. }) {
+        return [extension, vec![enabled]].concat();
+    }
+    let x11 = check_desktop::<GnomeOnX11>();
+    if matches!(x11, Check::Fail { .. }) {
+        return [extension, vec![enabled, x11]].concat();
+    }
+    const MISSING: &str = ". Without it auto-focus still works, but the tile, the settings window and the list of waiting sessions aren't there";
+    let extension = extension.into_iter().map(|check| check.or_warn(MISSING));
+    extension.chain([enabled.or_warn(""), x11]).collect()
+}
+
 /// The GNOME Shell extension: loaded and up to date.
 fn check_extension() -> Vec<Check> {
-    let introspection = dbus_introspect();
-    let mut checks = vec![Check::fail_unless(
-        introspection.is_some(),
-        "extension answering on D-Bus",
-        "log out/in or restart GNOME Shell to load the extension",
-    )];
-    if let Some(xml) = introspection {
-        checks.push(check_extension_version(
-            loaded_extension_version(&xml),
-            installed_extension_version(),
-        ));
+    const ANSWERING: &str = "extension answering on D-Bus";
+    let metadata = installed_metadata();
+    match dbus::introspect() {
+        Some(xml) if has_extension_interface(&xml) => vec![
+            Check::pass(ANSWERING),
+            check_extension_version(
+                loaded_extension_version(&xml),
+                metadata.as_deref().and_then(metadata_version),
+            ),
+        ],
+        answer => {
+            // Only a Shell that answered can say which version it is.
+            let shell = answer.and_then(|_| dbus::shell_version());
+            let fix = how_to_load(shell.as_deref(), metadata.as_deref());
+            vec![Check::fail(ANSWERING, fix)]
+        }
     }
-    checks
+}
+
+/// How to get the installed extension running in GNOME Shell version `shell`.
+/// The Shell doesn't load an extension that isn't made for its version, and
+/// logging out doesn't change that.
+fn how_to_load(shell: Option<&str>, metadata: Option<&str>) -> String {
+    const RELOGIN: &str = "log out/in or restart GNOME Shell to load the extension";
+    let Some(shell) = shell else {
+        return RELOGIN.into();
+    };
+    let supported = metadata.and_then(supported_shells).unwrap_or_default();
+    if supported.is_empty() || supports(&supported, shell) {
+        return format!("{RELOGIN} (GNOME Shell {shell} is running)");
+    }
+    // Later versions of the extension are for newer Shells, not for older ones.
+    match supported.iter().filter_map(|v| major(v)).min() {
+        Some(oldest) if major(shell).is_some_and(|m| m < oldest) => format!(
+            "upgrade GNOME — GNOME Shell {shell} is running, but the extension needs {oldest} or newer"
+        ),
+        _ => format!(
+            "update claude-focus — GNOME Shell {shell} is running, but the installed extension is only for {}",
+            supported.join(", ")
+        ),
+    }
+}
+
+/// The first number of a GNOME Shell version.
+fn major(version: &str) -> Option<u32> {
+    version.split('.').next()?.parse().ok()
+}
+
+/// Whether GNOME Shell version `shell` loads an extension made for `supported`.
+/// Same rule as `_isOutOfDate` in the Shell's extensionSystem.js.
+fn supports(supported: &[String], shell: &str) -> bool {
+    let major = shell.split('.').next().unwrap_or(shell);
+    supported.iter().any(|version| version.starts_with(major))
 }
 
 fn check_extension_enabled() -> Check {
-    let enabled = Command::new("gnome-extensions")
-        .args(["list", "--enabled"])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(EXTENSION));
-    Check::fail_unless(
-        enabled,
-        "extension enabled",
-        &format!("gnome-extensions enable {EXTENSION}"),
-    )
+    const LABEL: &str = "extension enabled";
+    match extension::state() {
+        extension::State::On => Check::pass(LABEL),
+        extension::State::OnAfterLogin => Check::pass(format!("{LABEL} (from your next log-in)")),
+        extension::State::Off => Check::fail(LABEL, SETUP),
+    }
 }
 
-/// Our hooks in Claude Code's settings.json (exact match to install.sh).
+/// Our hooks in Claude Code's settings.json (exact match to what adds them).
 fn check_hooks(config: &Config) -> Vec<Check> {
     const NOTIFICATION: &str = "Notification hook registered";
     let settings = match ClaudeSettings::load() {
         Ok(Some(settings)) => settings,
-        Ok(None) => return vec![Check::fail(NOTIFICATION, "run scripts/install.sh")],
+        Ok(None) => return vec![Check::fail(NOTIFICATION, SETUP)],
         // Nothing is known about the hooks then, so this is all there is to say.
         Err(e) => return vec![Check::fail("settings.json parses", format!("{e:#}"))],
     };
     let mut checks = vec![
-        Check::fail_unless(
-            settings.has_hook("Notification"),
-            NOTIFICATION,
-            "re-run scripts/install.sh",
-        ),
+        Check::fail_unless(settings.has_hook("Notification"), NOTIFICATION, SETUP),
         Check::fail_unless(
             settings.has_hook("SessionStart"),
             "SessionStart hook registered (title tagging)",
-            "re-run scripts/install.sh",
+            SETUP,
         ),
     ];
     if config.waiting_list {
@@ -243,7 +400,7 @@ fn check_hooks(config: &Config) -> Vec<Check> {
             missing.is_empty(),
             "hooks for the list of waiting sessions registered",
             &format!(
-                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run install.sh --hooks (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
+                "missing {} — sessions may not be listed, and alerts for prompts can come about 5 s later. Run claude-focus setup (needs Claude Code 2.1.101 or newer), or set waiting_list=false",
                 missing.join(", ")
             ),
         ));
@@ -251,15 +408,9 @@ fn check_hooks(config: &Config) -> Vec<Check> {
     checks
 }
 
-/// The running extension's D-Bus introspection XML, or `None` when the
-/// extension isn't loaded.
-fn dbus_introspect() -> Option<String> {
-    dbus::introspect().filter(|xml| has_extension_interface(xml))
-}
-
 /// Whether introspection XML describes the extension's object. GNOME Shell
 /// answers for a path that doesn't exist too, with an empty `<node>`.
-fn has_extension_interface(xml: &str) -> bool {
+pub fn has_extension_interface(xml: &str) -> bool {
     xml.contains(&format!("<interface name=\"{IFACE}\""))
 }
 
@@ -291,12 +442,17 @@ fn metadata_version(metadata_json: &str) -> Option<u32> {
         .and_then(|v| u32::try_from(v).ok())
 }
 
-/// The version of the extension's files, which the Shell loads at the next
-/// log-in.
-fn installed_extension_version() -> Option<u32> {
-    let dir = dirs::home()?.join(".local/share/gnome-shell/extensions");
-    let metadata = read_text(&dir.join(EXTENSION).join("metadata.json"));
-    metadata_version(&metadata.ok()??)
+/// The GNOME Shell versions in an extension `metadata.json`.
+fn supported_shells(metadata_json: &str) -> Option<Vec<String>> {
+    let mut metadata: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    serde_json::from_value(metadata.get_mut("shell-version")?.take()).ok()
+}
+
+/// The `metadata.json` of the extension's files, which the Shell loads at the
+/// next log-in.
+fn installed_metadata() -> Option<String> {
+    let dir = extension::folders().find(|dir| dir.exists())?;
+    read_text(&dir.join("metadata.json")).ok()?
 }
 
 /// The first extension version that reports itself over D-Bus.
@@ -312,7 +468,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
     let Some(i) = installed else {
         return Check::warn(
             UNAVAILABLE,
-            "couldn't read the version from the installed extension's metadata.json — reinstall the extension (make ext) if it's missing",
+            "couldn't read the version from the installed extension's metadata.json — reinstall claude-focus if it's missing",
         );
     };
     match loaded {
@@ -325,7 +481,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
         ),
         LoadedVersion::Reported(l) => Check::warn(
             format!("running extension v{l} is newer than the installed v{i}"),
-            "the installed files are older than what's running; the next log-in loads them — reinstall the extension (make ext or claude-focus update)",
+            "the installed files are older than what's running; the next log-in loads them — reinstall or update claude-focus",
         ),
         LoadedVersion::PreSelfReporting if i >= FIRST_SELF_REPORTING_VERSION => Check::warn(
             format!("running extension is older than the installed v{i}"),
@@ -333,7 +489,7 @@ fn check_extension_version(loaded: LoadedVersion, installed: Option<u32>) -> Che
         ),
         LoadedVersion::PreSelfReporting => Check::warn(
             UNAVAILABLE,
-            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall the extension (make ext)"),
+            format!("the running extension can't report its version (installed v{i} predates v{FIRST_SELF_REPORTING_VERSION}) — reinstall claude-focus"),
         ),
         LoadedVersion::QueryFailed => Check::warn(
             UNAVAILABLE,
@@ -357,6 +513,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_unknown_terminal_is_a_warning_that_names_the_processes() {
+        let row = |terminal| check_terminal(terminal).map(|check| check.to_string());
+        let names = ["zsh", "code", "systemd"].map(String::from).to_vec();
+        assert_eq!(
+            row(OurTerminal::Unknown(names)).unwrap(),
+            "  [WARN] terminal recognized\n         without that, only the mark in its title tells which window to raise. If your terminal is one of these, add its name to extra_terminals: zsh, code, systemd"
+        );
+        assert_eq!(row(OurTerminal::None), None);
+    }
+
     /// The label and the note of a warning.
     fn warning(check: Check) -> (String, String) {
         match check {
@@ -370,6 +537,72 @@ mod tests {
         assert_eq!(metadata_version(r#"{"uuid":"x","version":5}"#), Some(5));
         assert_eq!(metadata_version(r#"{"version":"5"}"#), None);
         assert_eq!(metadata_version("not json"), None);
+    }
+
+    #[test]
+    fn an_extension_for_other_shells_needs_an_update_not_a_relogin() {
+        let metadata = Some(r#"{"version":12,"shell-version":["45","46"]}"#);
+        assert_eq!(
+            how_to_load(Some("49.1"), metadata),
+            "update claude-focus — GNOME Shell 49.1 is running, but the installed extension is only for 45, 46"
+        );
+        // No version of claude-focus helps an older one.
+        for shell in ["42.9", "3.38.4"] {
+            assert_eq!(
+                how_to_load(Some(shell), metadata),
+                format!("upgrade GNOME — GNOME Shell {shell} is running, but the extension needs 45 or newer")
+            );
+        }
+        // One that fits isn't loaded yet. Pre-releases are called "46.rc".
+        for shell in ["46", "46.10", "46.rc"] {
+            assert_eq!(
+                how_to_load(Some(shell), metadata),
+                format!("log out/in or restart GNOME Shell to load the extension (GNOME Shell {shell} is running)")
+            );
+        }
+    }
+
+    #[test]
+    fn a_relogin_is_the_advice_while_the_versions_are_unknown() {
+        const RELOGIN: &str = "log out/in or restart GNOME Shell to load the extension";
+        let metadata = Some(r#"{"shell-version":["45"]}"#);
+        assert_eq!(how_to_load(None, metadata), RELOGIN);
+        for unknown in [
+            None,
+            Some("not json"),
+            Some("{}"),
+            Some(r#"{"shell-version":45}"#),
+        ] {
+            assert_eq!(
+                how_to_load(Some("49.1"), unknown),
+                format!("{RELOGIN} (GNOME Shell 49.1 is running)")
+            );
+        }
+    }
+
+    #[test]
+    fn the_extension_has_the_same_id_everywhere() {
+        let metadata = include_str!("../extension/metadata.json");
+        let metadata: serde_json::Value = serde_json::from_str(metadata).unwrap();
+        assert_eq!(metadata["uuid"], extension::ID);
+        // GNOME Shell only loads it from a folder with that name.
+        const FOLDER: &str = "gnome-shell/extensions/";
+        for (script, commands) in [
+            (include_str!("../scripts/install.sh"), &[FOLDER][..]),
+            (
+                include_str!("../scripts/uninstall.sh"),
+                &[FOLDER, "gnome-extensions disable "],
+            ),
+        ] {
+            for command in commands {
+                let mut uses = script.split(command).skip(1).peekable();
+                assert!(uses.peek().is_some(), "no {command:?}");
+                for id in uses {
+                    let line = id.lines().next().unwrap();
+                    assert!(id.starts_with(extension::ID), "{command}{line}");
+                }
+            }
+        }
     }
 
     #[test]

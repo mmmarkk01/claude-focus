@@ -216,7 +216,10 @@ export class WaitingMenu {
             y_align: Clutter.ActorAlign.START,
         }));
 
-        const text = new St.BoxLayout({vertical: true, x_expand: true});
+        const text = new St.BoxLayout({x_expand: true});
+        // Set here because St.BoxLayout lost `vertical` in GNOME 51, and only
+        // has `orientation` since 48.
+        text.layout_manager.orientation = Clutter.Orientation.VERTICAL;
         const line = (string, styleClass) => {
             const l = new St.Label({text: string, style_class: styleClass, x_expand: true});
             l.clutter_text.ellipsize = Pango.EllipsizeMode.END;
@@ -248,7 +251,7 @@ export class WaitingMenu {
         const win = resolveWindow(this._ext.windows(), target.marker,
             this._ext.terminalPid(target.pid), this._sessionWindows.get(id)?.windowId).win;
         if (win)
-            this._ext.raise(win, target.duration_ms);
+            this._ext.raise(win, target.duration_ms, target.border_width, target.border_color);
         else
             Main.notifyError('Claude Focus', "Couldn't find that session's terminal window");
     }
