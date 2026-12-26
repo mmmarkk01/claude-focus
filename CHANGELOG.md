@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0](https://github.com/mmmarkk01/claude-focus/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* keep a debug log of what alerts do ([#136](https://github.com/mmmarkk01/claude-focus/issues/136)) ([c2d4e00](https://github.com/mmmarkk01/claude-focus/commit/c2d4e00b458b2fbeadf6ddfacd07d93171702379))
+* only show a banner for alerts right after another one ([#146](https://github.com/mmmarkk01/claude-focus/issues/146)) ([0d4d109](https://github.com/mmmarkk01/claude-focus/commit/0d4d109c76b0d766aaac6edd67ae04f7fa1da666)), refs [#18](https://github.com/mmmarkk01/claude-focus/issues/18)
+* settings per notification type ([#152](https://github.com/mmmarkk01/claude-focus/issues/152)) ([0d36c93](https://github.com/mmmarkk01/claude-focus/commit/0d36c9342c50961b620fec997f556f48cfaf620a))
+
+
+### Bug Fixes
+
+* **doctor:** only check what alerts use in this mode and on this desktop ([#142](https://github.com/mmmarkk01/claude-focus/issues/142)) ([cd020da](https://github.com/mmmarkk01/claude-focus/commit/cd020daba9c7a58470411bff6890b82fbb57f54a)), refs [#99](https://github.com/mmmarkk01/claude-focus/issues/99)
+* **extension:** say in the settings which alerts each choice is for ([#150](https://github.com/mmmarkk01/claude-focus/issues/150)) ([d0497e9](https://github.com/mmmarkk01/claude-focus/commit/d0497e9aa40c5f504951db9f6880b2e472aeddfe))
+* **extension:** support GNOME Shell 49, 50 and 51 ([#132](https://github.com/mmmarkk01/claude-focus/issues/132)) ([d887834](https://github.com/mmmarkk01/claude-focus/commit/d88783461d8b831b6f1c4a78e660f7c971e859f1)), refs [#47](https://github.com/mmmarkk01/claude-focus/issues/47)
+* **install:** change Claude Code's settings with the binary, not python ([#151](https://github.com/mmmarkk01/claude-focus/issues/151)) ([74890a4](https://github.com/mmmarkk01/claude-focus/commit/74890a4026c26b1e22ab8d2b92240303b6514585)), refs [#26](https://github.com/mmmarkk01/claude-focus/issues/26) [#48](https://github.com/mmmarkk01/claude-focus/issues/48)
+* keep the flashing border on its window ([#131](https://github.com/mmmarkk01/claude-focus/issues/131)) ([0b2e699](https://github.com/mmmarkk01/claude-focus/commit/0b2e6996ec1e9a9d57cbb7804c39c8293d1f16d1))
+* say in the alert when your settings are ignored ([#144](https://github.com/mmmarkk01/claude-focus/issues/144)) ([36679d8](https://github.com/mmmarkk01/claude-focus/commit/36679d86b5219763db9824c99fd0483505247d5a)), refs [#9](https://github.com/mmmarkk01/claude-focus/issues/9)
+
 ## [0.5.0](https://github.com/mmmarkk01/claude-focus/compare/v0.4.0...v0.5.0) (2026-12-25)
 
 

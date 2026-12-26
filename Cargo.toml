@@ -1,6 +1,6 @@
 [package]
 name = "claude-focus"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Focuses your terminal and alerts you when Claude Code needs your attention (GNOME on Linux)"
 repository = "https://github.com/mmmarkk01/claude-focus"
