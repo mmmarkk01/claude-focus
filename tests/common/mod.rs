@@ -57,13 +57,26 @@ impl Bus {
 }
 
 /// GNOME Shell's own object.
-struct Shell;
+struct Shell {
+    calls: Calls,
+    is_overview_open: bool,
+}
 
 #[interface(name = "org.gnome.Shell")]
 impl Shell {
     #[zbus(property)]
     fn shell_version(&self) -> &str {
         "49.1"
+    }
+
+    #[zbus(property)]
+    fn overview_active(&self) -> bool {
+        self.is_overview_open
+    }
+
+    #[zbus(property)]
+    fn set_overview_active(&self, is_open: bool) {
+        self.calls.add(format!("OverviewActive = {is_open}"));
     }
 }
 
@@ -232,12 +245,24 @@ pub fn with_old_extension(dir: &Path) -> Calls {
 
 /// A bus for `dir` whose Shell, version 49.1, doesn't run the extension.
 pub fn without_extension(dir: &Path) {
-    serve(dir, |bus| {
-        bus.serve_at("/org/gnome/Shell", Shell)
+    without_extension_but_overview(dir, false);
+}
+
+/// The same, with the Shell's overview open or not. It stays so.
+pub fn without_extension_but_overview(dir: &Path, is_overview_open: bool) -> Calls {
+    let calls = Calls::default();
+    let log = calls.clone();
+    serve(dir, move |bus| {
+        let shell = Shell {
+            calls: log.clone(),
+            is_overview_open,
+        };
+        bus.serve_at("/org/gnome/Shell", shell)
             // The real Shell describes any path, also one without an object. Here
             // that takes an object below it.
             .serve_at(format!("{EXTENSION_PATH}/below"), Below)
     });
+    calls
 }
 
 /// A window that the fake KWin has.

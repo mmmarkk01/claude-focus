@@ -2,14 +2,17 @@
 
 use std::future::Future;
 
+use anyhow::Result;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use zbus::{block_on, connection, Connection, OwnedVariant, Type};
+use zbus::{block_on, connection, Connection, OwnedVariant, Type, Variant};
 
 use crate::border::Flash;
 use crate::debug_log::debug;
 use crate::focus::{FocusOutcome, FocusTarget, Focuser};
+use crate::gnome_x11::GnomeOnX11;
 use crate::time_limit::{ask, within, DOCTOR_LIMIT};
+use crate::windows::{is_target_focused, raise_target, Desktop};
 
 /// The bus name we call. The extension runs inside GNOME Shell and shares its
 /// connection, so its object answers under the Shell's own name. It also owns
@@ -19,6 +22,7 @@ use crate::time_limit::{ask, within, DOCTOR_LIMIT};
 const DEST: &str = "org.gnome.Shell";
 /// The Shell's own object, which is there without the extension too.
 const SHELL_PATH: &str = "/org/gnome/Shell";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const OBJECT_PATH: &str = "/org/gnome/Shell/Extensions/FocusByPid";
 pub(crate) const IFACE: &str = "org.gnome.Shell.Extensions.FocusByPid";
 
@@ -144,35 +148,58 @@ async fn is_focused(
 /// Focus backend that drives the GNOME Shell extension over D-Bus.
 /// Works on GNOME under both Wayland and X11.
 ///
+/// Without the extension it goes through X11, if GNOME runs on that.
+///
 /// It calls `RaiseSession`, and falls back to the older `HighlightBySession` and
 /// `HighlightByPid` when the running extension doesn't have that method yet. That
 /// happens right after an update: the new binary is live at once, but on Wayland
 /// the Shell keeps running the old extension until the user logs out and back in.
-pub struct GnomeShellFocuser;
+pub struct GnomeShellFocuser {
+    pub on_x11: bool,
+}
 
 impl Focuser for GnomeShellFocuser {
     fn focus(&self, target: &FocusTarget) -> FocusOutcome {
         let marker = target.session_marker.clone().unwrap_or_default();
-        let (pid, flash) = (target.pid, target.flash);
-        ask_extension(async move { raise(&session_bus().await?, &marker, pid, flash).await })
-            .unwrap_or(FocusOutcome::Unavailable(EXTENSION))
+        let (pid, flash, target) = (target.pid, target.flash, target.clone());
+        self.ask_extension(
+            async move { raise(&session_bus().await?, &marker, pid, flash).await },
+            move |desktop| raise_target(desktop, &target),
+        )
+        .unwrap_or(FocusOutcome::Unavailable(EXTENSION))
     }
 
     fn is_focused(&self, target: &FocusTarget) -> bool {
         let Some(marker) = target.session_marker.clone() else {
             return false;
         };
-        let (pid, flash) = (target.pid, target.flash);
-        ask_extension(async move { is_focused(&session_bus().await?, &marker, pid, flash).await })
-            .unwrap_or(false)
+        let (pid, flash, target) = (target.pid, target.flash, target.clone());
+        self.ask_extension(
+            async move { is_focused(&session_bus().await?, &marker, pid, flash).await },
+            move |desktop| is_target_focused(desktop, &target),
+        )
+        .unwrap_or(false)
     }
 }
 
-/// The extension's answer. `None` when there is none in time.
-fn ask_extension<T: Send + 'static>(
-    question: impl Future<Output = zbus::Result<T>> + Send + 'static,
-) -> Option<T> {
-    ask(EXTENSION, || block_on(question))
+impl GnomeShellFocuser {
+    /// The extension's answer, or that of `without_it` when there is no extension
+    /// to ask, which only X11 allows. `None` when there is none in time. An
+    /// extension that is only slow may still act, so nothing else does then.
+    fn ask_extension<T: Send + 'static>(
+        &self,
+        question: impl Future<Output = zbus::Result<T>> + Send + 'static,
+        without_it: impl FnOnce(&mut GnomeOnX11) -> Result<T> + Send + 'static,
+    ) -> Option<T> {
+        let on_x11 = self.on_x11;
+        ask(EXTENSION, move || match block_on(question) {
+            Err(e) if on_x11 => {
+                debug!("asking {EXTENSION} failed, so using X11: {e:#}");
+                without_it(&mut GnomeOnX11::connect()?)
+            }
+            answer => Ok(answer?),
+        })
+    }
 }
 
 /// What `doctor` asks. `None` when there is no answer, or not in time.
@@ -192,17 +219,35 @@ pub(crate) fn introspect() -> Option<String> {
     })
 }
 
+/// A property of GNOME Shell itself.
+async fn shell_property(name: &str) -> zbus::Result<OwnedVariant> {
+    let property = (DEST, name);
+    let reply = session_bus()
+        .await?
+        .call_method(Some(DEST), SHELL_PATH, Some(PROPERTIES), "Get", &property)
+        .await?;
+    reply.body().deserialize()
+}
+
 /// The version of the running GNOME Shell, such as `49.1`.
 pub(crate) fn shell_version() -> Option<String> {
-    ask_for_doctor(async {
-        let bus = session_bus().await?;
-        let properties = "org.freedesktop.DBus.Properties";
-        let property = ("org.gnome.Shell", "ShellVersion");
-        let reply = bus
-            .call_method(Some(DEST), SHELL_PATH, Some(properties), "Get", &property)
+    ask_for_doctor(async { String::try_from(shell_property("ShellVersion").await?) })
+}
+
+/// Whether GNOME Shell shows its overview. Without an answer it doesn't.
+pub(crate) fn is_overview_open() -> bool {
+    let is_open = async { bool::try_from(shell_property("OverviewActive").await?) };
+    block_on(is_open).unwrap_or(false)
+}
+
+pub(crate) fn close_overview() -> zbus::Result<()> {
+    block_on(async {
+        let property = (DEST, "OverviewActive", Variant::from(false));
+        session_bus()
+            .await?
+            .call_method(Some(DEST), SHELL_PATH, Some(PROPERTIES), "Set", &property)
             .await?;
-        let version: OwnedVariant = reply.body().deserialize()?;
-        String::try_from(version)
+        Ok(())
     })
 }
 

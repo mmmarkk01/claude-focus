@@ -8,6 +8,7 @@ mod dirs;
 mod doctor;
 mod files;
 mod focus;
+mod gnome_x11;
 mod hooks_cmd;
 mod kwin;
 mod notification;

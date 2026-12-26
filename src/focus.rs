@@ -87,8 +87,10 @@ fn is_gnome(current_desktop: Option<&str>) -> bool {
 /// What raises a window on this desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
-    /// Our extension in GNOME Shell.
-    GnomeShell,
+    /// Our extension in GNOME Shell. On X11, its window manager can do without.
+    GnomeShell {
+        on_x11: bool,
+    },
     Sway,
     /// KDE Plasma on Wayland.
     KWin,
@@ -106,15 +108,17 @@ impl Backend {
     /// The preflight in scripts/install.sh has the same tests.
     fn pick(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let desktop = get("XDG_CURRENT_DESKTOP");
+        // DISPLAY is there on Wayland too, for older programs. Only their windows can
+        // be seen through it.
+        let on_wayland = get("WAYLAND_DISPLAY").is_some();
+        let on_x11 = !on_wayland && get("DISPLAY").is_some();
         let is_kde = |d: &str| d.split(':').any(|name| name.eq_ignore_ascii_case("KDE"));
         if is_gnome(desktop.as_deref()) {
-            Ok(Self::GnomeShell)
+            Ok(Self::GnomeShell { on_x11 })
         // Sway doesn't set XDG_CURRENT_DESKTOP.
         } else if get(sway::SOCKET).is_some() {
             Ok(Self::Sway)
-        // Before DISPLAY, which is there on Wayland too, for older programs. Only
-        // their windows can be seen through it.
-        } else if get("WAYLAND_DISPLAY").is_some() {
+        } else if on_wayland {
             if desktop.as_deref().is_some_and(is_kde) {
                 return Ok(Self::KWin);
             }
@@ -122,7 +126,7 @@ impl Backend {
             Err(format!(
                 "on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP {found}"
             ))
-        } else if get("DISPLAY").is_some() {
+        } else if on_x11 {
             Ok(Self::X11)
         } else {
             Err("it needs a desktop, and neither WAYLAND_DISPLAY nor DISPLAY is set".into())
@@ -131,7 +135,7 @@ impl Backend {
 
     fn focuser(self) -> Box<dyn Focuser> {
         match self {
-            Self::GnomeShell => Box::new(GnomeShellFocuser),
+            Self::GnomeShell { on_x11 } => Box::new(GnomeShellFocuser { on_x11 }),
             Self::Sway => Box::new(WindowFocuser::<Sway>::new()),
             Self::KWin => Box::new(WindowFocuser::<KWin>::new()),
             Self::X11 => Box::new(WindowFocuser::<X11>::new()),
@@ -258,9 +262,9 @@ mod tests {
         const X: (&str, &str) = ("DISPLAY", ":0");
         const DESKTOP: &str = "XDG_CURRENT_DESKTOP";
         // The extension works on Wayland and X11.
-        for display in [WAYLAND, X] {
-            let env = [(DESKTOP, "ubuntu:GNOME"), display];
-            assert_eq!(pick(&env), Ok(Backend::GnomeShell));
+        for (display, on_x11) in [(&[WAYLAND, X][..], false), (&[X], true), (&[], false)] {
+            let env = [&[(DESKTOP, "ubuntu:GNOME")], display].concat();
+            assert_eq!(pick(&env), Ok(Backend::GnomeShell { on_x11 }));
         }
         for desktop in ["XFCE", "KDE", "Budgie:GNOME", "GNOME-Flashback:GNOME", "i3"] {
             assert_eq!(pick(&[(DESKTOP, desktop), X]), Ok(Backend::X11));

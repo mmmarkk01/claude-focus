@@ -7,6 +7,7 @@ use crate::config::{config_path, read_text, Config, Mode};
 use crate::dbus::{self, IFACE};
 use crate::dirs;
 use crate::focus::{on_path, Backend};
+use crate::gnome_x11::GnomeOnX11;
 use crate::kwin::KWin;
 use crate::notify::SOUND_PLAYERS;
 use crate::output::outln;
@@ -58,6 +59,15 @@ impl Check {
         }
     }
 
+    /// The same, but something wrong isn't in the way of alerts. `more` goes after
+    /// how to fix it.
+    fn or_warn(self, more: &str) -> Self {
+        match self {
+            Self::Fail { label, fix } => Self::warn(label, format!("{fix}{more}")),
+            other => other,
+        }
+    }
+
     fn warn_unless(ok: bool, label: &str, note: &str) -> Self {
         if ok {
             Self::pass(label)
@@ -97,10 +107,9 @@ pub fn run() {
     // Unless the user chose notifications only.
     if config.mode.focuses() {
         match Backend::detect() {
-            Ok(Backend::GnomeShell) => {
+            Ok(Backend::GnomeShell { on_x11 }) => {
                 print(&[Check::pass("desktop is GNOME")]);
-                print(&check_extension());
-                print(&[check_extension_enabled()]);
+                print(&check_gnome(on_x11));
             }
             Ok(Backend::Sway) => print(&[check_desktop::<Sway>()]),
             Ok(Backend::KWin) => print(&[check_desktop::<KWin>()]),
@@ -237,6 +246,22 @@ fn check_programs(config: &Config) -> Vec<Check> {
     checks
 }
 
+/// The GNOME Shell extension, and what auto-focus uses without it.
+fn check_gnome(on_x11: bool) -> Vec<Check> {
+    let extension = check_extension();
+    let enabled = check_extension_enabled();
+    if !on_x11 || matches!(extension[0], Check::Pass { .. }) {
+        return [extension, vec![enabled]].concat();
+    }
+    let x11 = check_desktop::<GnomeOnX11>();
+    if matches!(x11, Check::Fail { .. }) {
+        return [extension, vec![enabled, x11]].concat();
+    }
+    const MISSING: &str = ". Without it auto-focus still works, but the tile, the settings window and the list of waiting sessions aren't there";
+    let extension = extension.into_iter().map(|check| check.or_warn(MISSING));
+    extension.chain([enabled.or_warn(""), x11]).collect()
+}
+
 /// The GNOME Shell extension: loaded and up to date.
 fn check_extension() -> Vec<Check> {
     const ANSWERING: &str = "extension answering on D-Bus";
@@ -266,13 +291,25 @@ fn how_to_load(shell: Option<&str>, metadata: Option<&str>) -> String {
     let Some(shell) = shell else {
         return RELOGIN.into();
     };
-    match metadata.and_then(supported_shells) {
-        Some(supported) if !supports(&supported, shell) => format!(
+    let supported = metadata.and_then(supported_shells).unwrap_or_default();
+    if supported.is_empty() || supports(&supported, shell) {
+        return format!("{RELOGIN} (GNOME Shell {shell} is running)");
+    }
+    // Later versions of the extension are for newer Shells, not for older ones.
+    match supported.iter().filter_map(|v| major(v)).min() {
+        Some(oldest) if major(shell).is_some_and(|m| m < oldest) => format!(
+            "upgrade GNOME — GNOME Shell {shell} is running, but the extension needs {oldest} or newer"
+        ),
+        _ => format!(
             "update claude-focus — GNOME Shell {shell} is running, but the installed extension is only for {}",
             supported.join(", ")
         ),
-        _ => format!("{RELOGIN} (GNOME Shell {shell} is running)"),
     }
+}
+
+/// The first number of a GNOME Shell version.
+fn major(version: &str) -> Option<u32> {
+    version.split('.').next()?.parse().ok()
 }
 
 /// Whether GNOME Shell version `shell` loads an extension made for `supported`.
@@ -456,6 +493,13 @@ mod tests {
             how_to_load(Some("49.1"), metadata),
             "update claude-focus — GNOME Shell 49.1 is running, but the installed extension is only for 45, 46"
         );
+        // No version of claude-focus helps an older one.
+        for shell in ["42.9", "3.38.4"] {
+            assert_eq!(
+                how_to_load(Some(shell), metadata),
+                format!("upgrade GNOME — GNOME Shell {shell} is running, but the extension needs 45 or newer")
+            );
+        }
         // One that fits isn't loaded yet. Pre-releases are called "46.rc".
         for shell in ["46", "46.10", "46.rc"] {
             assert_eq!(

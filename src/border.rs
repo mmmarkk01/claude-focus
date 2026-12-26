@@ -170,7 +170,10 @@ pub fn show(id: &str, flash: Flash) -> Result<()> {
     let end = Instant::now() + flash.duration();
     let mut border: Box<dyn Border> = match Backend::detect().map_err(|e| anyhow!(e))? {
         Backend::Sway => Box::new(sway::SwayBorder::new(id.parse()?, flash)?),
-        Backend::X11 => Box::new(x11::X11Border::new(id.parse()?, flash)?),
+        // The extension draws its own, but isn't always there.
+        Backend::X11 | Backend::GnomeShell { on_x11: true } => {
+            Box::new(x11::X11Border::new(id.parse()?, flash)?)
+        }
         other => bail!("{other:?} draws the border itself"),
     };
     while Instant::now() < end {
