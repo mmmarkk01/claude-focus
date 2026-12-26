@@ -423,10 +423,7 @@ mod tests {
         ] {
             let e = result.unwrap_err().to_string();
             assert!(e.contains("nothing was changed"), "{e}");
-            assert!(
-                e.contains("column 7: unexpected character or end of file"),
-                "{e}"
-            );
+            assert!(e.contains("line 1, column 7: string values must"), "{e}");
         }
     }
 
@@ -622,14 +619,8 @@ mod tests {
         assert!(missing["config"]["quiet_hours"].is_null());
 
         let broken = get_json(p, p, ok("[ nope"));
-        assert!(broken["error"].is_string());
-        // toml gives no reason of its own here; the UI shows ours, like doctor.
-        let no_reason = get_json(p, p, ok("mode ="));
-        let error = no_reason["error"].as_str().unwrap();
-        assert!(
-            error.contains("unexpected character or end of file"),
-            "{error}"
-        );
+        let error = broken["error"].as_str().unwrap();
+        assert!(error.contains("column 7: unclosed table"), "{error}");
 
         // Unreadable is an error, not "not created yet".
         let unreadable = get_json(p, p, Err(anyhow!("can't read: invalid UTF-8")));

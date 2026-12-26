@@ -145,18 +145,10 @@ impl Config {
 /// from the file. toml prints the reason last, on lines of its own that aren't
 /// indented, and the settings window drops those.
 pub fn describe_toml_error(message: &str, full: &str) -> String {
-    let reason = match message.trim() {
-        // toml gives none for e.g. `mode =` at the very end of the file.
-        "" => "unexpected character or end of file".to_string(),
-        message => message.lines().collect::<Vec<_>>().join(", "),
-    };
-    let before_reason = full
-        .trim_end()
-        .strip_suffix(message.trim_end())
-        .unwrap_or_default();
+    let before_reason = full.trim_end().strip_suffix(message).unwrap_or_default();
     match before_reason.trim_end().split_once('\n') {
-        Some((position, excerpt)) => format!("{position}: {reason}\n{excerpt}"),
-        None => reason,
+        Some((position, excerpt)) => format!("{position}: {message}\n{excerpt}"),
+        None => message.to_string(),
     }
 }
 
@@ -266,32 +258,23 @@ mod tests {
     }
 
     #[test]
-    fn a_toml_reason_over_several_lines_stays_next_to_the_position() {
-        let e = toml::from_str::<Config>("[ broken\n").unwrap_err();
-        assert!(e.message().contains('\n'), "{e:?}");
-        let text = describe_toml_error(e.message(), &e.to_string());
-        let first = text.lines().next().unwrap_or_default();
-        assert!(
-            first.starts_with("TOML parse error at line 1, column "),
-            "{text}"
-        );
-        assert!(
-            first.ends_with(&format!(": {}", e.message().replace('\n', ", "))),
-            "{text}"
-        );
-        assert!(text.contains("1 | [ broken"), "{text}");
-    }
-
-    #[test]
-    fn a_toml_error_without_a_reason_still_says_something() {
-        let e = toml::from_str::<Config>("mode =").unwrap_err();
-        assert_eq!(e.message(), "");
-        let text = describe_toml_error(e.message(), &e.to_string());
-        assert_eq!(
-            text.lines().next(),
-            Some("TOML parse error at line 1, column 7: unexpected character or end of file")
-        );
-        assert!(text.contains("1 | mode ="), "{text}");
+    fn a_toml_reason_is_next_to_the_position() {
+        // toml 0.8 gave the first in two lines, and none for the second.
+        for contents in ["[ broken\n", "mode ="] {
+            let e = toml::from_str::<Config>(contents).unwrap_err();
+            assert!(!e.message().is_empty(), "{e:?}");
+            let text = describe_toml_error(e.message(), &e.to_string());
+            let first = text.lines().next().unwrap_or_default();
+            assert!(
+                first.starts_with("TOML parse error at line 1, column "),
+                "{text}"
+            );
+            assert!(first.ends_with(&format!(": {}", e.message())), "{text}");
+            assert!(
+                text.contains(&format!("1 | {}", contents.trim_end())),
+                "{text}"
+            );
+        }
     }
 
     #[test]
