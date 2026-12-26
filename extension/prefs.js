@@ -10,7 +10,7 @@ import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import * as Cli from './cli.js';
-import {doctorRows} from './cliOutput.js';
+import {doctorRows, howToUpdate} from './cliOutput.js';
 
 Gio._promisify(Gtk.FileDialog.prototype, 'open', 'open_finish');
 
@@ -401,7 +401,7 @@ class PrefsUi {
         const checkNow = new Gtk.Button({label: 'Check now', valign: Gtk.Align.CENTER, css_classes: ['flat']});
         checkNow.connect('clicked', () => this.checkUpdates(true));
         updates.set_header_suffix(checkNow);
-        this._updateRow = new Adw.ActionRow({title: 'Checking for updates…'});
+        this._updateRow = new Adw.ActionRow({title: 'Checking for updates…', subtitle_selectable: true});
         this._updateNotes = new Gtk.Button({
             icon_name: 'web-browser-symbolic',
             valign: Gtk.Align.CENTER,
@@ -511,7 +511,7 @@ class PrefsUi {
                 this._updateInstall.sensitive = true;
                 this._updateInstall.label = 'Install';
             } else {
-                this._updateRow.subtitle = esc(`You have ${info.current}, built from source: update with git pull && make update`);
+                this._updateRow.subtitle = esc(`You have ${info.current}, ${howToUpdate(info)}`);
             }
         } else {
             this._updateRow.title = 'Up to date';

@@ -1,6 +1,8 @@
 //! `claude-focus hooks …`: puts our hooks in Claude Code's settings.json and
 //! takes them out again, for scripts/install.sh and scripts/uninstall.sh.
+//! `claude-focus setup` does it for the user's own settings.
 
+use crate::claude_code;
 use crate::config::read_text;
 use crate::files::{resolve_symlinks, write_atomic};
 use crate::output::outln;
@@ -12,7 +14,7 @@ use std::path::{Path, PathBuf};
 /// Both scripts look for this text, to tell a binary that has these commands
 /// from an older one. That shows its help instead, and exits 0.
 const USAGE: &str = "usage:\n  \
-    claude-focus hooks install [--tracking] <settings.json> <binary>\n  \
+    claude-focus hooks install <settings.json> <binary>\n  \
     claude-focus hooks uninstall <settings.json> <binary>";
 
 /// The tracking hooks take milliseconds. This is so that they can never hold up
@@ -27,32 +29,42 @@ pub struct HooksCmd {
     command: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Action {
-    /// `tracking`: also the hooks for the list of waiting sessions, which only
-    /// newer versions of Claude Code know.
-    Install {
-        tracking: bool,
-    },
+    Install,
     Uninstall,
+}
+
+impl HooksCmd {
+    pub fn install(settings: PathBuf, command: String) -> Self {
+        Self {
+            action: Action::Install,
+            settings,
+            command,
+        }
+    }
+
+    pub fn uninstall(settings: PathBuf, command: String) -> Self {
+        Self {
+            action: Action::Uninstall,
+            settings,
+            command,
+        }
+    }
 }
 
 /// Parse the words after `hooks`. Err carries a usage message.
 pub fn parse(args: &[String]) -> Result<HooksCmd> {
     let rest: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (action, settings, command) = match rest.as_slice() {
-        ["install", "--tracking", settings, command] => {
-            (Action::Install { tracking: true }, settings, command)
+    match rest.as_slice() {
+        ["install", settings, command] => {
+            Ok(HooksCmd::install(settings.into(), command.to_string()))
         }
-        ["install", settings, command] => (Action::Install { tracking: false }, settings, command),
-        ["uninstall", settings, command] => (Action::Uninstall, settings, command),
+        ["uninstall", settings, command] => {
+            Ok(HooksCmd::uninstall(settings.into(), command.to_string()))
+        }
         _ => bail!(USAGE),
-    };
-    Ok(HooksCmd {
-        action,
-        settings: settings.into(),
-        command: command.to_string(),
-    })
+    }
 }
 
 pub fn run(cmd: &HooksCmd) -> Result<()> {
@@ -60,7 +72,10 @@ pub fn run(cmd: &HooksCmd) -> Result<()> {
     // A symlink (dotfile managers) stays one.
     let target = resolve_symlinks(path)?;
     let text = read_text(&target)?;
-    let edited = edit(text.as_deref().unwrap_or("{}"), cmd)
+    // Only newer versions of Claude Code know the hooks for the list of waiting
+    // sessions.
+    let tracking = cmd.action == Action::Install && claude_code::knows_tracking_hooks();
+    let edited = edit(text.as_deref().unwrap_or("{}"), cmd, tracking)
         .with_context(|| format!("can't change {} (it's left as it was)", path.display()))?;
     for line in &edited.report {
         outln!("    {line}");
@@ -95,13 +110,14 @@ struct Edited {
     report: Vec<String>,
 }
 
-/// Pure: do `cmd` to the settings in `text`.
-fn edit(text: &str, cmd: &HooksCmd) -> Result<Edited> {
+/// Pure: do `cmd` to the settings in `text`. `tracking`: also add the hooks for the
+/// list of waiting sessions.
+fn edit(text: &str, cmd: &HooksCmd, tracking: bool) -> Result<Edited> {
     let old: Value = serde_json::from_str(text).context("it is not valid JSON")?;
     let mut new = old.clone();
     let settings = new.as_object_mut().context("it is not a JSON object")?;
     let report = match cmd.action {
-        Action::Install { tracking } => add(settings, &cmd.command, tracking)?,
+        Action::Install => add(settings, &cmd.command, tracking)?,
         Action::Uninstall => remove(settings, &cmd.command),
     };
     let text = (new != old).then(|| format!("{new:#}\n"));
@@ -231,13 +247,15 @@ mod tests {
 
     /// The settings after `args`, and what was reported.
     fn run(text: &str, args: &[&str]) -> (Value, String) {
-        let edited = edit(text, &cmd(args)).unwrap();
+        let edited = edit(text, &cmd(args), false).unwrap();
         let new = edited.text.as_deref().unwrap_or(text);
         (serde_json::from_str(new).unwrap(), edited.report.join("\n"))
     }
 
     fn fails(text: &str) -> String {
-        let error = edit(text, &cmd(&["install"])).err().expect("an error");
+        let error = edit(text, &cmd(&["install"]), false)
+            .err()
+            .expect("an error");
         format!("{error:#}")
     }
 
@@ -264,7 +282,8 @@ mod tests {
 
     #[test]
     fn install_with_tracking_adds_the_rest_with_a_timeout() {
-        let (new, _) = run("{}", &["install", "--tracking"]);
+        let edited = edit("{}", &cmd(&["install"]), true).unwrap();
+        let new: Value = serde_json::from_str(&edited.text.unwrap()).unwrap();
         assert_eq!(new["hooks"].as_object().unwrap().len(), 11);
         for event in TRACKING_EVENTS {
             assert_eq!(
@@ -276,8 +295,8 @@ mod tests {
 
     #[test]
     fn installing_again_changes_nothing() {
-        let first = edit("{}", &cmd(&["install", "--tracking"])).unwrap();
-        let again = edit(&first.text.unwrap(), &cmd(&["install", "--tracking"])).unwrap();
+        let first = edit("{}", &cmd(&["install"]), true).unwrap();
+        let again = edit(&first.text.unwrap(), &cmd(&["install"]), true).unwrap();
         assert_eq!(again.text, None);
         assert!(again.report.iter().all(|l| l.contains("already present")));
     }
@@ -285,12 +304,15 @@ mod tests {
     #[test]
     fn the_rest_of_the_file_stays_in_its_order() {
         let old = r#"{"z": 1, "hooks": {"Stop": [], "PreToolUse": []}, "a": "é", "b": [1.5]}"#;
-        let new = edit(old, &cmd(&["install"])).unwrap().text.unwrap();
+        let new = edit(old, &cmd(&["install"]), false).unwrap().text.unwrap();
         let at = |s: &str| new.find(s).unwrap_or_else(|| panic!("{s} not in {new}"));
         let places = ["\"z\"", "\"Stop\"", "\"PreToolUse\"", "\"é\"", "1.5"].map(at);
         assert!(places.is_sorted(), "{new}");
         // Taking them out again gives the same file, laid out by us.
-        let back = edit(&new, &cmd(&["uninstall"])).unwrap().text.unwrap();
+        let back = edit(&new, &cmd(&["uninstall"]), false)
+            .unwrap()
+            .text
+            .unwrap();
         let old: Value = serde_json::from_str(old).unwrap();
         assert_eq!(back, format!("{old:#}\n"));
     }

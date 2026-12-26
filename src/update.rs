@@ -9,6 +9,7 @@
 //! is one installer.
 
 use crate::dirs;
+use crate::installed::Channel;
 use crate::output::outln;
 use anyhow::{bail, ensure, Context, Result};
 use semver::Version;
@@ -56,12 +57,20 @@ const USAGE: &str = "usage:\n  \
      claude-focus update --check [--refresh] [--json]   is a newer release out?\n  \
      claude-focus update [--force] [--json]             download and install it";
 
-/// "release" for binaries built by the release workflow, "source" otherwise.
-/// `update` won't silently swap a developer's source build for a release.
-fn channel() -> &'static str {
-    match option_env!("CLAUDE_FOCUS_CHANNEL") {
-        Some("release") => "release",
-        _ => "source",
+/// Pure: how to get a newer version. The settings window shows it too, after "You
+/// have 0.6.0, ".
+fn how_to_update(channel: &Channel) -> String {
+    let arch = std::env::consts::ARCH;
+    match channel {
+        Channel::Source => "built from source: update with git pull && make update".into(),
+        Channel::Release => "update with claude-focus update".into(),
+        Channel::Package(kind) => match kind.as_str() {
+            // There is no repository with these, so apt and dnf don't find a new one.
+            "deb" => format!("from the .deb package: download claude-focus-{arch}.deb from the release page, then sudo apt install ./claude-focus-{arch}.deb"),
+            "rpm" => format!("from the .rpm package: update with sudo dnf install https://github.com/{REPO}/releases/latest/download/claude-focus-{arch}.rpm"),
+            "aur" => "from the AUR: update claude-focus-bin the way you installed it".into(),
+            _ => "from a package: update with the package manager that installed it".into(),
+        },
     }
 }
 
@@ -204,9 +213,11 @@ fn check_json(result: &Result<Option<Latest>>) -> serde_json::Value {
         Ok(l) => (l.as_ref(), None),
         Err(e) => (None, Some(format!("{e:#}"))),
     };
+    let channel = Channel::detect();
     serde_json::json!({
         "current": CURRENT,
-        "channel": channel(),
+        "channel": channel.name(),
+        "how_to_update": how_to_update(&channel),
         "latest": latest.map(|l| &l.version),
         "release_url": latest.map(|l| &l.url),
         "update_available": latest.is_some_and(|l| is_newer(&l.version, CURRENT)),
@@ -218,17 +229,12 @@ fn check_json(result: &Result<Option<Latest>>) -> serde_json::Value {
 fn check_message(latest: Option<&Latest>) -> String {
     match latest {
         None => format!("claude-focus {CURRENT}: no release has been published yet"),
-        Some(l) if is_newer(&l.version, CURRENT) => {
-            let how = if channel() == "release" {
-                "run: claude-focus update"
-            } else {
-                "this is a source build: git pull && make update"
-            };
-            format!(
-                "Update available: {CURRENT} → {} ({how})\n{}",
-                l.version, l.url
-            )
-        }
+        Some(l) if is_newer(&l.version, CURRENT) => format!(
+            "Update available: {CURRENT} → {} ({})\n{}",
+            l.version,
+            how_to_update(&Channel::detect()),
+            l.url
+        ),
         Some(_) => format!("claude-focus {CURRENT} is up to date"),
     }
 }
@@ -288,11 +294,18 @@ fn arch() -> Result<&'static str> {
 }
 
 fn install(force: bool) -> Result<Installed> {
-    ensure!(
-        channel() == "release" || force,
-        "this claude-focus was built from source; update it with `git pull && make update` \
-         (or `claude-focus update --force` to switch to the prebuilt release)"
-    );
+    let channel = Channel::detect();
+    match channel {
+        Channel::Release => {}
+        // Also with `force`: that would put a second copy in the home folder.
+        Channel::Package(_) => bail!("this claude-focus is {}", how_to_update(&channel)),
+        // Don't silently swap a developer's build for a release.
+        Channel::Source => ensure!(
+            force,
+            "this claude-focus is {} (or `claude-focus update --force` to switch to the prebuilt release)",
+            how_to_update(&channel)
+        ),
+    }
     let arch = arch()?;
     for tool in ["curl", "tar", "sha256sum"] {
         ensure!(runs(tool), "{tool} is needed to update but wasn't found");
@@ -590,7 +603,11 @@ mod tests {
     }
 
     #[test]
-    fn test_builds_are_source_channel() {
-        assert_eq!(channel(), "source");
+    fn a_package_is_updated_by_the_package_manager() {
+        let how = |kind: &str| how_to_update(&Channel::Package(kind.into()));
+        assert!(how("deb").contains("sudo apt install ./claude-focus-"));
+        assert!(how("rpm").contains("sudo dnf install https://github.com/"));
+        assert!(how("aur").contains("claude-focus-bin"));
+        assert!(how("nix").contains("the package manager that installed it"));
     }
 }

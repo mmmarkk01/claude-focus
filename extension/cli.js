@@ -73,7 +73,7 @@ export const unsetValue = key => serialWrite(['config', 'unset', key]);
 export const setEnabled = on => serialWrite([on ? 'on' : 'off']);
 export const sendTest = () => run(['test', 'permission_prompt']);
 
-// {current, latest, update_available, channel, release_url, error} or
+// {current, latest, update_available, channel, how_to_update, release_url, error} or
 // {error} when the binary predates `update` or the check failed. `refresh`
 // skips the binary's 6-hour cache (it otherwise asks GitHub at most that often).
 export async function checkUpdate(refresh = false, cancellable = null) {

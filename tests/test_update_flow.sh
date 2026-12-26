@@ -50,7 +50,7 @@ make_sandbox() {
 mkdir -p target/release
 cat > target/release/claude-focus <<'BIN'
 #!/usr/bin/env bash
-[ "$1" = hooks ] && exec "$REAL_BIN" "$@"
+case "$1" in hooks|enable-extension) exec "$REAL_BIN" "$@" ;; esac
 [ "$1" = doctor ] && { echo "claude-focus doctor (stub) — DOCTOR RAN"; exit 1; }
 exit 0
 BIN
@@ -404,7 +404,7 @@ for v in "2.1.100 (Claude Code)" "2.0.30 (Claude Code)" "" "command not found"; 
   assert_eq     "'$v': install still exits 0"        "$RC" "0"
   assert_eq     "'$v': Notification hook added"      "$(hook_count Notification)" "1"
   assert_eq     "'$v': no tracking hook"             "$(hook_count PermissionRequest)" "0"
-  assert_contains "'$v': says how to add them later" "$OUT" "install.sh --hooks"
+  assert_contains "'$v': says how to add them later" "$OUT" "claude-focus setup"
   rm -rf "$SB"
 done
 make_sandbox

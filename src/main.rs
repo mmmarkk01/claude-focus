@@ -1,4 +1,5 @@
 mod border;
+mod claude_code;
 mod claude_settings;
 mod config;
 mod config_cmd;
@@ -6,10 +7,12 @@ mod dbus;
 mod debug_log;
 mod dirs;
 mod doctor;
+mod extension;
 mod files;
 mod focus;
 mod gnome_x11;
 mod hooks_cmd;
+mod installed;
 mod kwin;
 mod notification;
 mod notify;
@@ -17,6 +20,7 @@ mod output;
 mod process_tree;
 mod quiet_hours;
 mod sessions;
+mod setup;
 mod subprocess;
 mod sway;
 mod text;
@@ -125,6 +129,8 @@ fn run(command: Command) -> Result<()> {
         Command::Config(cmd) => config_cmd::run(cmd)?,
         Command::Enable(on) => config_cmd::set_enabled(on)?,
         Command::Hooks(cmd) => hooks_cmd::run(&cmd)?,
+        Command::EnableExtension => extension::enable(),
+        Command::Setup(cmd) => setup::run(&cmd)?,
         Command::Update(cmd) => update::run(cmd)?,
         Command::List { json } => sessions::list(json),
         Command::Focus(cmd) => sessions::focus(&cmd)?,
@@ -168,6 +174,9 @@ enum Command {
     Enable(bool),
     /// For install.sh and uninstall.sh, so not in the help either.
     Hooks(hooks_cmd::HooksCmd),
+    /// For install.sh.
+    EnableExtension,
+    Setup(setup::SetupCmd),
     Update(update::UpdateCmd),
     List {
         json: bool,
@@ -215,6 +224,8 @@ fn parse_args(args: &[String]) -> Result<Command> {
         },
         "config" => Command::Config(config_cmd::parse(rest)?),
         "hooks" => Command::Hooks(hooks_cmd::parse(rest)?),
+        "enable-extension" => Command::EnableExtension,
+        "setup" => Command::Setup(setup::parse(rest)?),
         "update" => Command::Update(update::parse(rest)?),
         "list" => Command::List {
             json: rest.first().is_some_and(|a| a == "--json"),
@@ -238,6 +249,7 @@ fn print_help() {
          claude-focus focus <s>  Go to that session's window (and tmux pane)\n  \
          claude-focus on|off     Turn alerts on or off (the hook stays installed)\n  \
          claude-focus update     Install the latest release (`update --check` to just look)\n  \
+         claude-focus setup      Add the hooks, config and extension for you (`--remove` to undo that)\n  \
          claude-focus config     Show settings; `config set <key> <value>` to change one\n  \
          claude-focus --version  Print version\n\n\
          License: {}",

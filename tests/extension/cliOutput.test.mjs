@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {URL} from 'node:url';
-import {REQUIRED_API, doctorRows, stateOf} from '../../extension/cliOutput.js';
+import {REQUIRED_API, doctorRows, howToUpdate, stateOf} from '../../extension/cliOutput.js';
 
 // What `run` in cli.js returns once the binary has finished.
 const finished = (stdout, ok = true) => ({ok, missing: false, stdout, stderr: ''});
@@ -58,7 +58,7 @@ test('the health check shows what doctor says, with each fix or note', () => {
             note: 'auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, ' +
                 "and XDG_CURRENT_DESKTOP isn't set",
         },
-        {level: 'fail', label: 'Notification hook registered', note: 'Fix: run scripts/install.sh'},
+        {level: 'fail', label: 'Notification hook registered', note: 'Fix: claude-focus setup'},
     ]);
 });
 
@@ -66,4 +66,11 @@ test('no report is a row that says why', () => {
     const label = 'Could not run claude-focus doctor';
     assert.deepEqual(doctorRows({error: 'too old'}), [{level: 'fail', label, note: 'too old'}]);
     assert.deepEqual(doctorRows({}), [{level: 'fail', label, note: ''}]);
+});
+
+test('a claude-focus from a package says how to update it', () => {
+    const how = 'from the AUR: update claude-focus-bin the way you installed it';
+    assert.equal(howToUpdate({channel: 'aur', how_to_update: how}), how);
+    // Older ones only had something to say about a build from source.
+    assert.match(howToUpdate({channel: 'source'}), /git pull && make update/);
 });

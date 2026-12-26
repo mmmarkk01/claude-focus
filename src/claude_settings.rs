@@ -1,35 +1,40 @@
 //! Claude Code's own `settings.json`: which hooks are registered in it.
 
 use crate::dirs;
+use crate::installed::hook_command;
 use crate::sessions::TRACKING_EVENTS;
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::PathBuf;
+
+/// `~/.claude/settings.json`.
+pub fn path() -> Result<PathBuf> {
+    let home = dirs::home().context("can't find settings.json: HOME isn't set")?;
+    Ok(home.join(".claude/settings.json"))
+}
 
 pub struct ClaudeSettings {
     json: Value,
-    /// The command install.sh registers for each event.
+    /// The command that install.sh and `setup` register for each event.
     hook_command: String,
 }
 
 impl ClaudeSettings {
     /// Read `~/.claude/settings.json`. `None` when it doesn't exist.
     pub fn load() -> Result<Option<Self>> {
-        let home = dirs::home().context("can't find settings.json: HOME isn't set")?;
-        let path = home.join(".claude/settings.json");
+        let path = path()?;
         let Some(text) = crate::config::read_text(&path)? else {
             return Ok(None);
         };
-        Self::parse(&text, &home)
+        Self::parse(&text, hook_command().unwrap_or_default())
             .with_context(|| format!("{} is not valid JSON", path.display()))
             .map(Some)
     }
 
-    fn parse(text: &str, home: &Path) -> serde_json::Result<Self> {
+    fn parse(text: &str, hook_command: String) -> serde_json::Result<Self> {
         Ok(Self {
             json: serde_json::from_str(text)?,
-            // Not `join`: it must be the text that install.sh makes of $HOME.
-            hook_command: format!("{}/.local/bin/claude-focus", home.display()),
+            hook_command,
         })
     }
 
@@ -59,7 +64,7 @@ mod tests {
     use super::*;
 
     fn settings(json: &str) -> ClaudeSettings {
-        ClaudeSettings::parse(json, Path::new("/home/u")).unwrap()
+        ClaudeSettings::parse(json, "/home/u/.local/bin/claude-focus".into()).unwrap()
     }
 
     /// Settings with one hook, `command`, for `event`.
@@ -103,7 +108,7 @@ mod tests {
 
     #[test]
     fn broken_json_is_an_error() {
-        assert!(ClaudeSettings::parse("{not json", Path::new("/")).is_err());
+        assert!(ClaudeSettings::parse("{not json", String::new()).is_err());
     }
 
     #[test]

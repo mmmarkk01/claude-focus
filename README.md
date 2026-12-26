@@ -187,7 +187,7 @@ Claude Code emits notification, or a prompt has been open for alert_delay_ms
 
 **Three components:**
 
-- **Rust CLI** (`~/.local/bin/claude-focus`) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
+- **Rust CLI** (`~/.local/bin/claude-focus`, or `/usr/bin/claude-focus` from a package) — the hook binary. Reads JSON from stdin, loads config, dispatches notifications and focus requests. No runtime dependencies beyond standard Linux tools.
 - **GNOME Shell Extension** (`focus-by-pid@claude.local`) — runs inside GNOME Shell, exposes D-Bus methods to raise a terminal window by session marker or PID (see [Security](#security)). Auto-focus on GNOME goes through it. On Wayland it can't do without, because a program outside the compositor can't raise another program's window there. On X11 it [can](#gnome-without-the-extension). On other desktops the CLI does this itself (see [Supported desktops](#supported-desktops)).
 - **Config file** (`~/.config/claude-focus/config.toml`) — controls all behavior.
 
@@ -263,7 +263,51 @@ If you give untrusted software access to your session bus (for example a Flatpak
 
 ## Installation
 
-### Prebuilt release (no Rust needed)
+| | Install | Update | Remove |
+|---|---|---|---|
+| Ubuntu, Debian | [`.deb`](#ubuntu-and-debian-deb) | install the new `.deb` | `claude-focus setup --remove`, then `sudo apt remove claude-focus` |
+| Fedora | [`.rpm`](#fedora-rpm) | the same `dnf` command again | `claude-focus setup --remove`, then `sudo dnf remove claude-focus` |
+| Any distribution, in your home folder | [tarball](#any-distribution-tarball) | `claude-focus update`, or **Install** in Settings | `uninstall.sh` |
+| | [from source](#from-source) | `git pull && make update` | `make uninstall` |
+
+None of these need Rust, except building from source. They are for x86_64 and aarch64.
+
+Use one of them. If you have claude-focus from a tarball or from source and want the package, run `uninstall.sh` first: a copy in your home folder is used instead of the package's. `claude-focus doctor` warns when there are two.
+
+### Ubuntu and Debian (.deb)
+
+There are packages from the first release after 0.5.0.
+
+```bash
+ARCH=$(uname -m)
+curl -fsSLO https://github.com/mmmarkk01/claude-focus/releases/latest/download/claude-focus-$ARCH.deb
+sudo apt install ./claude-focus-$ARCH.deb
+claude-focus setup        # as yourself, without sudo
+```
+
+### Fedora (.rpm)
+
+```bash
+sudo dnf install https://github.com/mmmarkk01/claude-focus/releases/latest/download/claude-focus-$(uname -m).rpm
+claude-focus setup        # as yourself, without sudo
+```
+
+### What `claude-focus setup` does
+
+A package is installed for everyone on the computer, and can't change your own settings. So each user runs `claude-focus setup` once. It:
+
+1. creates the default config at `~/.config/claude-focus/config.toml`, if there is none
+2. merges the hooks into `~/.claude/settings.json`, like [the installer](#what-the-installer-does)
+3. enables the GNOME Shell extension, from your next log-in
+4. runs `claude-focus doctor`
+
+You can run it again at any time, such as when `doctor` says that a hook is missing.
+
+**Before you remove the package, run `claude-focus setup --remove`.** It takes the hooks out again, disables the extension, and deletes the debug log and other files that aren't your config. Without it, Claude Code reports an error for each hook, as the program is gone. Did you forget? Install the package again, run it, and remove the package.
+
+There is no apt or dnf repository, so your system's updates don't include claude-focus. The Quick Settings menu shows *Update available* when there is a newer release, and Settings ▸ Diagnostics ▸ Updates says how to install it.
+
+### Any distribution (tarball)
 
 Pick your architecture (`uname -m` prints `x86_64` or `aarch64`), then download, verify and install:
 
@@ -276,7 +320,7 @@ tar xzf claude-focus-$ARCH-linux.tar.gz
 ./claude-focus/install.sh
 ```
 
-`SHA256SUMS` only shows that the download isn't damaged. To check that this repository's release workflow built it, use the [GitHub CLI](https://cli.github.com) (older releases, 0.5.0 among them, don't have this):
+`SHA256SUMS`, which has the packages too, only shows that a download isn't damaged. To check that this repository's release workflow built it, use the [GitHub CLI](https://cli.github.com), also for a package (older releases, 0.5.0 among them, don't have this):
 
 ```bash
 gh attestation verify claude-focus-$ARCH-linux.tar.gz --repo mmmarkk01/claude-focus
@@ -292,7 +336,7 @@ Your config is left as it is. In your Claude Code settings it only adds claude-f
 
 **Update checks:** the tile asks the GitHub API for the latest release about once every 6 hours. That is a plain request with nothing about you or your setup. Turn it off in Settings ▸ Diagnostics, or with `claude-focus config set check_for_updates false`. `claude-focus update --check` works either way.
 
-`claude-focus update` only replaces binaries installed from a release. A build from source says so and leaves itself alone (update it with `git pull && make update`). Pass `--force` to switch it to the prebuilt release.
+`claude-focus update` only replaces binaries installed from a release's tarball. One from a package or built from source leaves itself alone and says how to update it. Pass `--force` to switch a build from source to the prebuilt release.
 
 **Uninstalling:** `./claude-focus/uninstall.sh` (from any release's tarball).
 
@@ -383,9 +427,10 @@ Releases come from `staging`, and [release-please](https://github.com/googleapis
    - runs the full CI suite
    - builds static x86_64 and aarch64 binaries
    - packages them with `scripts/package-release.sh`, which adds the licenses of everything compiled into the binary and stops if a crate has none
-   - test-installs each tarball with no Rust present
-   - signs a record of where the tarballs were built (build provenance), for `gh attestation verify`
-   - attaches the tarballs and `SHA256SUMS`, then publishes the release
+   - makes a `.deb` and an `.rpm` from each tarball, with `scripts/package-native.sh`
+   - test-installs each tarball with no Rust present, and each package in a clean Ubuntu or Fedora container (`tests/test_packages.sh`)
+   - signs a record of where the files were built (build provenance), for `gh attestation verify`
+   - attaches the files and `SHA256SUMS`, then publishes the release
 
 Don't push version tags by hand. To choose the version yourself, such as 1.0.0, add `Release-As: 1.0.0` in the merge box, as the last line of the message, below any `Co-authored-by` lines.
 
@@ -403,10 +448,10 @@ gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z
 - If only the build failed, "Re-run failed jobs" on the Release Please run works too. "Re-run all jobs" doesn't: it ends green without publishing, because release-please has nothing left to create.
 - If the `release PR` job failed, use "Re-run failed jobs". If that ends green and the release is still a draft without files, use the command above. If a second draft for the version appears, delete the one without files on the Releases page.
 - If the code in that tag is the problem, running it again won't help. Merge a `fix:` pull request, release the next version, and delete the stuck draft on the Releases page. Its changes stay in `CHANGELOG.md`.
-- If only the last step fails, with a 403 or 404, GitHub may be refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Check that `gh release view vX.Y.Z` lists both tarballs and `SHA256SUMS`. If it does, publish with `gh release edit vX.Y.Z --draft=false` (your `gh` login needs the `workflow` scope), adding `--latest=false` if a newer version is already published. If not, run the workflow again.
+- If only the last step fails, with a 403 or 404, GitHub may be refusing to let the workflow publish because the workflow files changed on `staging` after the tag. Check that `gh release view vX.Y.Z` lists a tarball, a `.deb` and an `.rpm` for both architectures, and `SHA256SUMS`. If it does, publish with `gh release edit vX.Y.Z --draft=false` (your `gh` login needs the `workflow` scope), adding `--latest=false` if a newer version is already published. If not, run the workflow again.
 - If a draft was published by hand before its files were attached, the workflow refuses to fill it. Run `gh release edit vX.Y.Z --draft`, then run the workflow again.
 
-The asset names (`claude-focus-<arch>-linux.tar.gz`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable. Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them.
+The asset names (`claude-focus-<arch>-linux.tar.gz`, `claude-focus-<arch>.deb` and `.rpm`, no version in the name) are what make the `releases/latest/download/…` links in [Installation](#installation) and `claude-focus update` work. Keep them stable. Release binaries are built with `CLAUDE_FOCUS_CHANNEL=release`, which is what lets `claude-focus update` replace them. The packages have the same binary. It knows that it's from a package by `share/claude-focus/channel` next to its `bin` folder, which holds `deb` or `rpm`. If you package claude-focus yourself, for the AUR for example, put that file in too, with a name of your own: then it leaves updating to the package manager, and `claude-focus setup` has the hooks run your binary.
 
 The repository needs two settings for this:
 - **Settings ▸ Actions ▸ General ▸ Allow GitHub Actions to create and approve pull requests** is on. Without it release-please can't open its pull request.
@@ -453,9 +498,9 @@ cp target/release/claude-focus ~/.local/bin/
 # Add the hooks.Notification entry shown above to ~/.claude/settings.json
 ```
 
-With only that entry you get alerts, but no [list of waiting sessions](#which-sessions-are-waiting), and prompts alert [a few seconds later](#how-soon-it-alerts). `./scripts/install.sh --hooks` adds all the hooks and nothing else.
+With only that entry you get alerts, but no [list of waiting sessions](#which-sessions-are-waiting), and prompts alert [a few seconds later](#how-soon-it-alerts). `./scripts/install.sh --hooks` adds all the hooks and nothing else. `claude-focus setup` adds them too, with the [rest that you need](#what-claude-focus-setup-does).
 
-Whenever the scripts change `settings.json`, they keep the previous version next to it, in `settings.json.claude-focus.bak`. A hook for a claude-focus that is installed elsewhere is changed to the new one, so that you don't get two alerts.
+Whenever the scripts or `claude-focus setup` change `settings.json`, they keep the previous version next to it, in `settings.json.claude-focus.bak`. A hook for a claude-focus that is installed elsewhere is changed to the new one, so that you don't get two alerts.
 
 ### One project
 
@@ -642,12 +687,14 @@ echo '{"notification_type":"auth_success","message":"Logged in"}' | ~/.local/bin
 
 ## Uninstalling
 
+A package: `claude-focus setup --remove`, then remove it with your [package manager](#installation). A tarball: its `uninstall.sh`. From source:
+
 ```bash
 cd ~/git_repos/claude-focus
 ./scripts/uninstall.sh
 ```
 
-This takes its hooks out of Claude Code settings first, and stops if it can't. Then it removes the binary, GNOME extension, update-check cache, debug log and list of waiting sessions. Other tools' hooks are left alone. So is `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which you or an older version can have set: the script tells you if it's there, and removing it gives Claude's own terminal title back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
+The script takes its hooks out of Claude Code settings first, and stops if it can't. Then it removes the binary, GNOME extension, update-check cache, debug log and list of waiting sessions. Other tools' hooks are left alone. So is `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`, which you or an older version can have set: the script tells you if it's there, and removing it gives Claude's own terminal title back. Your config file at `~/.config/claude-focus/config.toml` is preserved (delete it manually if you want).
 
 Did you set `BIN_DIR`, `EXT_DIR`, `CONFIG_DIR` or `SETTINGS_FILE` for `install.sh`? Then set the same ones for this script.
 
@@ -713,7 +760,7 @@ On GNOME:
 
 **Hook not triggering?**
 - Verify the hook is in `~/.claude/settings.json`
-- Check that `~/.local/bin/claude-focus` exists and is executable
+- Check that the program it runs exists and is executable: `~/.local/bin/claude-focus`, or `/usr/bin/claude-focus` from a package
 - Run `claude-focus` manually with test JSON to check for errors
 
 ## Project Structure
@@ -732,7 +779,11 @@ claude-focus/
 │   ├── quiet_hours.rs          # the quiet-hours window: parsing it, and whether a time is in it
 │   ├── notification.rs         # Claude Code's notification types, and the banner for each
 │   ├── claude_settings.rs      # Claude Code's settings.json: which of our hooks are in it
-│   ├── hooks_cmd.rs            # `hooks install/uninstall`: adds and removes them, for the scripts
+│   ├── hooks_cmd.rs            # `hooks install/uninstall`: adds and removes them, for the scripts and `setup`
+│   ├── claude_code.rs          # Claude Code's version, which decides which hooks are safe to add
+│   ├── setup.rs                # `setup [--remove]`: the hooks, config and extension for one user
+│   ├── extension.rs            # The GNOME extension: where its files are, switching it on and off
+│   ├── installed.rs            # Whether this is from a package, a release or source, and where its files are
 │   ├── files.rs                # Safe changes to a settings file: atomic, through symlinks
 │   ├── update.rs               # `update [--check]`: GitHub Releases check + verified install
 │   ├── doctor.rs               # `doctor` self-diagnosis (deps, config, desktop, hook)
@@ -769,12 +820,14 @@ claude-focus/
 │   ├── extension_contract.rs   # the extension offers the D-Bus methods that the binary calls
 │   ├── focus_cli.rs            # which window `focus` raises on each desktop, and what it says when it can't
 │   ├── odd_surroundings.rs     # closed output, odd arguments, no HOME, a config that can't be read
+│   ├── setup.rs                # `setup`, and what a claude-focus from a package does otherwise
 │   ├── update_cli.rs           # update against a fake on-disk release (checksum, cache, refusal)
 │   ├── pr_title.rs             # the pull request title check, run from its workflow file
 │   ├── release_publish.rs      # the release workflow's publish step against a stub gh
 │   ├── session_start.rs        # SessionStart title tagging
 │   ├── skip_alert.rs           # when an "already focused" answer, Do Not Disturb or quiet hours drop the alert
 │   ├── test_update_flow.sh     # `make check`: the install and update flow in a sandbox
+│   ├── test_packages.sh        # the .deb and .rpm in clean containers (needs docker)
 │   ├── extension/*.test.mjs    # `npm test`: cliOutput.js, windowMatch.js and metadata.json in extension/, and src/kwin.js
 │   ├── third_party_licenses.rs # the licenses that go in the release tarballs
 │   ├── version_truth.rs        # version-scheme invariants
@@ -796,8 +849,11 @@ claude-focus/
 │   ├── install.sh              # Build + install everything
 │   ├── uninstall.sh            # Remove everything
 │   ├── package-release.sh      # Build a release tarball around a compiled binary
+│   ├── package-native.sh       # Build the .deb and .rpm from that tarball
+│   ├── install-nfpm.sh         # Download the tool that builds those
 │   ├── third-party-licenses.py # The licenses of what's in that binary, for the tarball
 │   └── check-extension-version.sh  # CI: enforce the metadata.json bump rule
+├── packaging/                  # What is in the .deb and .rpm, and what they say when installed or removed
 ├── docs/                       # Designs and plans, and the picture above
 ├── licenses/
 │   └── musl.txt                # Of the C library in the release binaries (musl 1.2.5's COPYRIGHT)
@@ -811,10 +867,10 @@ claude-focus/
     ├── pull_request_template.md
     └── workflows/
         ├── audit.yml           # known vulnerabilities in Cargo.lock: weekly, and when it changes
-        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax, lint and tests · shellcheck
+        ├── ci.yml              # fmt · clippy · build · tests · smoke · JS syntax, lint and tests · shellcheck · packages
         ├── pr-title.yml        # PR titles into staging follow Conventional Commits
         ├── release-please.yml  # on a push to staging: release PR; once merged, tag + draft release
-        └── release.yml         # for a tag: CI, static builds, tarballs, publish the draft
+        └── release.yml         # for a tag: CI, static builds, tarballs and packages, publish the draft
 ```
 
 ## License

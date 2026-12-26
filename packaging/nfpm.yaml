@@ -1,0 +1,63 @@
+# What is in the .deb and the .rpm. scripts/package-native.sh runs nfpm with this,
+# in the folder that a release's tarball unpacks to.
+name: claude-focus
+arch: ${GOARCH}
+version: ${VERSION}
+section: utils
+maintainer: mmmarkk01 <mmmarkk01@users.noreply.github.com>
+homepage: https://github.com/mmmarkk01/claude-focus
+license: MIT
+description: |-
+  Alerts you when Claude Code needs your attention
+  Shows a notification, plays a sound and brings the terminal to the front, on
+  GNOME, KDE Plasma, Sway and X11. Comes with a GNOME Shell extension.
+  .
+  After installing, each user runs "claude-focus setup" once.
+
+contents:
+  - src: bin/claude-focus
+    dst: /usr/bin/claude-focus
+    file_info:
+      mode: 0755
+  # GNOME Shell loads it from here, unless the user's home has one too.
+  - src: extension/
+    dst: /usr/share/gnome-shell/extensions/focus-by-pid@claude.local/
+  # Tells claude-focus which package it's from: see src/installed.rs.
+  - src: channel
+    dst: /usr/share/claude-focus/channel
+  - src: config/claude-focus.toml
+    dst: /usr/share/claude-focus/claude-focus.toml
+  - src: README.md
+    dst: /usr/share/doc/claude-focus/README.md
+  - src: LICENSE
+    dst: /usr/share/doc/claude-focus/copyright
+  - src: THIRD-PARTY-LICENSES*
+    dst: /usr/share/doc/claude-focus/
+  # Folders of our own, for rpm to remove. dpkg does that by itself.
+  - dst: /usr/share/claude-focus
+    type: dir
+  - dst: /usr/share/doc/claude-focus
+    type: dir
+  - dst: /usr/share/gnome-shell/extensions/focus-by-pid@claude.local
+    type: dir
+
+scripts:
+  postinstall: packaging/postinstall.sh
+  preremove: packaging/preremove.sh
+
+# notify-send shows the banner. Sound is off by default, and curl is only for
+# looking for updates.
+overrides:
+  deb:
+    depends:
+      - libnotify-bin
+    recommends:
+      - curl
+      - pipewire-bin | pulseaudio-utils
+  rpm:
+    # Not a package's name, which isn't the same in Fedora and openSUSE.
+    depends:
+      - /usr/bin/notify-send
+    recommends:
+      - curl
+      - /usr/bin/pw-play

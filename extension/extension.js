@@ -100,10 +100,10 @@ class FocusToggle extends QuickMenuToggle {
         });
     }
 
-    // `info` from Cli.checkUpdate, or null to hide. Source builds are updated
-    // with git, so they don't get the prompt.
+    // `info` from Cli.checkUpdate, or null to hide. Who builds from source gets
+    // updates with git, so they don't get the prompt.
     setUpdate(info) {
-        const show = Boolean(info?.update_available && info.channel === 'release');
+        const show = Boolean(info?.update_available && info.channel !== 'source');
         this._update.visible = show;
         if (show)
             this._update.label.text = `Update available: ${info.latest} — open Settings`;

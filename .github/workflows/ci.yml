@@ -88,7 +88,16 @@ jobs:
           sudo apt-get install -y shellcheck
 
       - name: Shellcheck scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh packaging/*.sh tests/test_packages.sh
+
+      # As in release.yml, where a mistake would only show at the next release.
+      - name: Build the .deb and .rpm, and install them in clean containers
+        run: |
+          scripts/install-nfpm.sh "$RUNNER_TEMP/nfpm"
+          export PATH="$RUNNER_TEMP/nfpm:$PATH"
+          scripts/package-release.sh target/release/claude-focus x86_64 dist
+          scripts/package-native.sh dist/claude-focus-x86_64-linux.tar.gz x86_64 dist
+          tests/test_packages.sh dist
 
   version-bump:
     name: extension version bump

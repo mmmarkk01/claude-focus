@@ -33,6 +33,13 @@ pub fn state() -> Option<PathBuf> {
     ours(from_env("XDG_STATE_HOME"), home(), ".local/state")
 }
 
+/// Where packages put their files, `/usr/share` among them. The first goes before
+/// the others.
+pub fn system_data() -> Vec<PathBuf> {
+    let dirs = from_env("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    std::env::split_paths(&dirs).collect()
+}
+
 /// Make `dir`, and the folders above it that aren't there yet, for this user only.
 pub fn create_private(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()

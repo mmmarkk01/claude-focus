@@ -12,6 +12,6 @@
       "label": "auto-focus works on this desktop",
       "note": "auto-focus is off: on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP isn't set"
     },
-    { "level": "fail", "label": "Notification hook registered", "fix": "run scripts/install.sh" }
+    { "level": "fail", "label": "Notification hook registered", "fix": "claude-focus setup" }
   ]
 }
