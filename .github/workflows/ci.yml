@@ -57,7 +57,7 @@ jobs:
           payload='{"notification_type":"permission_prompt","message":"ci smoke"}'
           # Empty PATH so the fire-and-forget notify spawns are no-ops; the
           # binary is invoked by relative path, so it still execs. It doesn't try
-          # to focus a window, as the runner has no GNOME desktop.
+          # to focus a window, as the runner has no desktop.
           echo "$payload" | PATH= ./target/release/claude-focus
           echo "permission_prompt payload exited 0"
 
@@ -76,10 +76,10 @@ jobs:
       - name: Install ESLint
         run: npm ci --ignore-scripts
 
-      - name: Lint the extension's JavaScript
+      - name: Lint the JavaScript
         run: npm run lint
 
-      - name: Unit-test the parts of the extension that run outside GNOME
+      - name: Unit-test the JavaScript that runs outside GNOME and KDE
         run: npm test
 
       - name: Install shellcheck

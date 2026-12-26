@@ -58,6 +58,10 @@ fake_claude() {
 }
 
 # Run install.sh inside the sandbox. Captures combined output in $OUT and exit code in $RC.
+# What the installer says depends on the desktop. Here it can't tell, except where
+# a test sets these.
+unset XDG_CURRENT_DESKTOP WAYLAND_DISPLAY DISPLAY SWAYSOCK
+
 run_install() {
   OUT="$(PATH="$SB/fakebin:$PATH" PROJECT_DIR="$PROJECT_DIR" BIN_DIR="$BIN_DIR" \
          EXT_DIR="$EXT_DIR" CONFIG_DIR="$CONFIG_DIR" SETTINGS_FILE="$SETTINGS_FILE" \
@@ -605,9 +609,14 @@ assert_not_contains "paplay only: no sound warning"        "$OUT" "sound player"
 assert_not_contains "paplay only: no pw-play warning"      "$OUT" "pw-play not found"
 rm -rf "$SB"
 
-echo "== install.sh: GNOME warning depends on the desktop, not the session type =="
+echo "== install.sh: warns on a desktop without auto-focus =="
 make_sandbox
-gnome_install() { XDG_SESSION_TYPE="$1" XDG_CURRENT_DESKTOP="$2" run_install; }
+gnome_install() {
+    local wayland="" x11=:0
+    if [ "$1" = wayland ]; then wayland=wayland-0; fi
+    if [ "$1" = none ]; then x11=""; fi
+    WAYLAND_DISPLAY="$wayland" DISPLAY="$x11" SWAYSOCK="${3:-}" XDG_CURRENT_DESKTOP="$2" run_install
+}
 GNOME_WARN="auto-focus needs GNOME"
 gnome_install wayland "ubuntu:GNOME"
 assert_eq           "ubuntu:GNOME on Wayland: install exits 0"   "$RC" "0"
@@ -615,7 +624,11 @@ assert_not_contains "ubuntu:GNOME on Wayland: no warning"        "$OUT" "$GNOME_
 gnome_install wayland "gnome-classic:GNOME"
 assert_not_contains "gnome-classic:GNOME on Wayland: no warning" "$OUT" "$GNOME_WARN"
 gnome_install wayland "KDE"
-assert_contains     "KDE on Wayland: warns"                      "$OUT" "$GNOME_WARN"
+assert_not_contains "KDE on Wayland: no warning"                 "$OUT" "$GNOME_WARN"
+gnome_install wayland "" /run/sway.sock
+assert_not_contains "Sway: no warning"                           "$OUT" "$GNOME_WARN"
+gnome_install wayland "Hyprland"
+assert_contains     "Hyprland: warns"                            "$OUT" "$GNOME_WARN"
 gnome_install wayland "Budgie:GNOME"
 assert_contains     "Budgie on Wayland: warns"                   "$OUT" "$GNOME_WARN"
 gnome_install wayland "GNOME-Flashback:GNOME"
@@ -625,15 +638,37 @@ assert_contains     "empty desktop name: warns"                  "$OUT" "$GNOME_
 gnome_install x11 "ubuntu:GNOME"
 assert_eq           "GNOME on X11: install exits 0"              "$RC" "0"
 assert_not_contains "GNOME on X11: no warning"                   "$OUT" "$GNOME_WARN"
-gnome_install x11 "KDE"
-assert_contains     "KDE on X11: warns"                          "$OUT" "$GNOME_WARN"
-gnome_install "" "ubuntu:GNOME"
-assert_not_contains "GNOME, session type unset: no warning"      "$OUT" "$GNOME_WARN"
+gnome_install x11 "Budgie:GNOME"
+assert_not_contains "Budgie on X11: no warning"                  "$OUT" "$GNOME_WARN"
+gnome_install x11 ""
+assert_not_contains "X11 without a desktop name: no warning"     "$OUT" "$GNOME_WARN"
+gnome_install none "KDE"
+assert_contains     "KDE without a display: warns"               "$OUT" "$GNOME_WARN"
+gnome_install none "ubuntu:GNOME"
+assert_not_contains "GNOME without a display: no warning"        "$OUT" "$GNOME_WARN"
 # Longer than a pipe holds (64 KB): with `printf | grep -q` under pipefail, grep
 # exits at the match, printf is cut off, and the check wrongly reports no GNOME.
 gnome_install wayland "GNOME"$'\n'"$(printf '%*s' 120000 '')"
 assert_eq           "very long GNOME value: install exits 0"     "$RC" "0"
 assert_not_contains "very long GNOME value: no warning"          "$OUT" "$GNOME_WARN"
+rm -rf "$SB"
+
+echo "== install.sh --ext: only GNOME needs a log-out for the extension =="
+for desktop in KDE Hyprland Budgie:GNOME GNOME; do
+    make_sandbox
+    XDG_CURRENT_DESKTOP="$desktop" run_install --ext
+    assert_present "$desktop: installs extension.js" "$EXT_DIR/extension.js"
+    if [ "$desktop" = GNOME ]; then
+        assert_contains     "$desktop: says relogin" "$OUT" "Log out/in to load"
+    else
+        assert_not_contains "$desktop: no log-out"   "$OUT" "Log out/in"
+        assert_contains     "$desktop: says why"     "$OUT" "Only GNOME uses it"
+    fi
+    rm -rf "$SB"
+done
+make_sandbox
+SWAYSOCK=/run/sway.sock run_install --ext
+assert_not_contains "Sway: no log-out" "$OUT" "Log out/in"
 rm -rf "$SB"
 
 echo "== Makefile: targets map to the right commands =="

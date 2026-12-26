@@ -2,7 +2,7 @@
 name = "claude-focus"
 version = "0.5.0"
 edition = "2021"
-description = "Focuses your terminal and alerts you when Claude Code needs your attention (GNOME on Linux)"
+description = "Focuses your terminal and alerts you when Claude Code needs your attention (Linux: GNOME, KDE Plasma, Sway and X11)"
 repository = "https://github.com/mmmarkk01/claude-focus"
 license = "MIT"
 keywords = ["claude", "claude-code", "notifications", "gnome", "terminal"]
@@ -18,6 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 toml = "1.2"
 toml_edit = "0.25"
+# Pure Rust, so the static release builds need no C library for it.
+x11rb = { version = "0.14", default-features = false }
 zbus = { version = "6.8", default-features = false, features = ["default-rt"] }
 
 [dev-dependencies]

@@ -1,5 +1,5 @@
-//! Stub programs, and a session bus with only GNOME Shell on it, for tests that run
-//! the real binary.
+//! Stub programs, and a session bus with only GNOME Shell or KWin on it, for tests
+//! that run the real binary.
 
 #![allow(dead_code)] // no test file uses all of it
 
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use zbus::{block_on, connection, interface, Guid};
+use zbus::{block_on, connection, interface, Connection, Guid, Message, ObjectServer};
 
 /// Make the program `name` in `dir`, a shell script that runs `body`.
 ///
@@ -222,6 +222,101 @@ pub fn without_extension(dir: &Path) {
             // that takes an object below it.
             .serve_at(format!("{EXTENSION_PATH}/below"), Below)
     });
+}
+
+/// A window that the fake KWin has.
+#[derive(Clone)]
+pub struct KWinWindow {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub pid: u32,
+    pub focused: bool,
+}
+
+/// KWin as far as we use it. It doesn't run the script it gets, but answers what
+/// the script would (tests/extension/kwin.test.mjs runs it).
+struct Scripting {
+    calls: Calls,
+    windows: Vec<KWinWindow>,
+}
+
+#[interface(name = "org.kde.kwin.Scripting")]
+impl Scripting {
+    #[zbus(name = "loadScript")]
+    async fn load_script(
+        &self,
+        path: &str,
+        name: &str,
+        #[zbus(object_server)] server: &ObjectServer,
+    ) -> i32 {
+        assert!(name.starts_with("claude-focus-"), "{name}");
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let script = std::fs::read_to_string(path).unwrap();
+        let constants = script.lines().next().unwrap();
+        let wanted = constants.strip_prefix("const caller = \":1.1\"; const wanted = ");
+        let wanted = wanted.expect(constants).trim_end_matches(';').to_string();
+        let (calls, windows) = (self.calls.clone(), self.windows.clone());
+        let script = LoadedScript {
+            calls,
+            windows,
+            wanted,
+        };
+        server.at("/Scripting/Script3", script).await.unwrap();
+        3
+    }
+
+    #[zbus(name = "unloadScript")]
+    async fn unload_script(
+        &self,
+        _name: &str,
+        #[zbus(object_server)] server: &ObjectServer,
+    ) -> bool {
+        let path = "/Scripting/Script3";
+        server.remove::<LoadedScript, _>(path).await.unwrap()
+    }
+}
+
+struct LoadedScript {
+    calls: Calls,
+    windows: Vec<KWinWindow>,
+    wanted: String,
+}
+
+#[interface(name = "org.kde.kwin.Script")]
+impl LoadedScript {
+    #[zbus(name = "run")]
+    async fn run(&self, #[zbus(connection)] bus: &Connection) {
+        if self.wanted != "null" {
+            self.calls.add(format!("raise {}", self.wanted));
+        }
+        let windows: Vec<_> = self
+            .windows
+            .iter()
+            .map(|w| {
+                serde_json::json!({
+                    "id": w.id, "title": w.title, "pid": w.pid, "focused": w.focused,
+                })
+            })
+            .collect();
+        let answer = serde_json::Value::from(windows).to_string();
+        let answer = Message::method_call("/", "Answer")
+            .interface("local.ClaudeFocus")
+            .build(&answer)
+            .unwrap();
+        bus.send(&answer).await.unwrap();
+    }
+}
+
+/// A bus for `dir` with a KWin that has these windows. Returns which it raised.
+pub fn with_kwin(dir: &Path, windows: &[KWinWindow]) -> Calls {
+    let calls = Calls::default();
+    let (log, windows) = (calls.clone(), windows.to_vec());
+    serve(dir, move |bus| {
+        let (calls, windows) = (log.clone(), windows.clone());
+        bus.serve_at("/Scripting", Scripting { calls, windows })
+    });
+    calls
 }
 
 /// A bus for `dir` that takes connections and then says nothing. It lasts as long

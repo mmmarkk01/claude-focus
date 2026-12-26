@@ -57,6 +57,23 @@ same_but() {
     new="$(grep -vE "$line" "$2")" && old="$(grep -vE "$line" "$3")" && [ "$new" = "$old" ]
 }
 
+# Same tests as Backend::pick in src/focus.rs. The first is for GNOME Shell, on
+# Wayland or X11: Budgie and GNOME Flashback name GNOME too, but don't run it.
+on_gnome() {
+    grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" &&
+        ! grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"
+}
+
+can_focus() {
+    if on_gnome || [ -n "${SWAYSOCK:-}" ]; then
+        return 0
+    elif [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        grep -qiE '(^|:)kde(:|$)' <<<"${XDG_CURRENT_DESKTOP:-}"
+    else
+        [ -n "${DISPLAY:-}" ]
+    fi
+}
+
 do_ext() {
     echo "==> Installing GNOME Shell extension..."
     mkdir -p "$EXT_DIR"
@@ -90,7 +107,10 @@ do_ext() {
     if [ "$version_changed" -eq 1 ] && [ "$prefs_changed" -eq 0 ]; then
         shell_changed=1
     fi
-    if [ "$shell_changed" -eq 1 ]; then
+    # Without a name for the desktop, such as over SSH, it may well be GNOME.
+    if [ "$shell_changed" -eq 1 ] && [ -n "${XDG_CURRENT_DESKTOP:-}${SWAYSOCK:-}" ] && ! on_gnome; then
+        echo "    Only GNOME uses it, from the next time you log in there."
+    elif [ "$shell_changed" -eq 1 ]; then
         echo "    Log out/in to load the updated extension."
     elif [ "$prefs_changed" -eq 1 ]; then
         echo "    Settings window updated — reopen it to see the change (no log-out needed)."
@@ -198,11 +218,8 @@ preflight() {
     if [ -z "$found_player" ]; then
         echo "    [warn] no sound player found (pw-play, paplay, canberra-gtk-play or ffplay) — sound alerts (off by default) won't play until you install one: sudo apt install pipewire-bin"
     fi
-    # Same test as is_gnome in src/focus.rs: Wayland and X11 both work. Budgie and
-    # GNOME Flashback name GNOME too, but don't run GNOME Shell.
-    if ! grep -qi gnome <<<"${XDG_CURRENT_DESKTOP:-}" ||
-        grep -qiE 'budgie|gnome-flashback' <<<"${XDG_CURRENT_DESKTOP:-}"; then
-        echo "    [warn] auto-focus needs GNOME; desktop notifications still work elsewhere"
+    if ! can_focus; then
+        echo "    [warn] auto-focus needs GNOME, KDE Plasma or Sway, or any desktop on X11; notifications still work elsewhere"
     fi
     if [ "$missing_hard" -eq 1 ]; then
         echo "    Aborting: install the hard requirement(s) above and re-run." >&2

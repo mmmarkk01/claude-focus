@@ -23,6 +23,10 @@ fn run_hook(payload: &str) -> (bool, String) {
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove("CLAUDE_FOCUS_DEBUG")
+        // Or it asks the developer's own desktop for the window.
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("SWAYSOCK")
         .env("PATH", "")
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
         .stdin(Stdio::piped())

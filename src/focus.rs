@@ -1,17 +1,24 @@
 //! The focus abstraction: a backend-agnostic way to raise the window a Claude
-//! session lives in. Phase 4 ships one real backend (the GNOME Shell extension);
-//! Phase 5 adds one for X11 desktops other than GNOME. Everything here that is
-//! pure is unit tested; the backend that talks to the extension lives in `dbus.rs`.
+//! session lives in, and which backend this desktop needs. Everything here that
+//! is pure is unit tested. The one that talks to the GNOME extension lives in
+//! `dbus.rs`, the others in `windows.rs`.
 
 use std::ffi::{c_char, c_int, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use crate::dbus::GnomeShellFocuser;
+use crate::kwin::KWin;
+use crate::sway::{self, Sway};
+use crate::windows::WindowFocuser;
+use crate::x11::X11;
+
 /// What `Focuser::focus` is asked to act on. `pid` is best-effort (gnome-terminal
 /// shares one server PID across windows, so it is only a fallback); `session_marker`
 /// is what the hooks put in the title (see `title.rs`). The extension also uses it to
-/// look up the window that the session was last typed in.
-#[derive(Debug)]
+/// look up the window that the session was last typed in. Only the extension can
+/// flash a border, for `duration_ms`.
+#[derive(Debug, Clone)]
 pub struct FocusTarget {
     pub pid: Option<u32>,
     pub session_marker: Option<String>,
@@ -29,10 +36,10 @@ pub enum FocusOutcome {
     AlreadyFocused,
     /// The backend ran but matched no window.
     NotFound,
-    /// The backend was asked, but the call failed/timed out.
-    Unavailable,
+    /// The backend with this name was asked, but the call failed/timed out.
+    Unavailable(&'static str),
     /// There is no backend to ask here, so nothing was tried. Holds what is
-    /// missing, from `needs_gnome`.
+    /// missing, from `Backend::detect`.
     NotAsked(String),
 }
 
@@ -65,26 +72,70 @@ pub fn current_desktop() -> Option<String> {
     std::env::var("XDG_CURRENT_DESKTOP").ok()
 }
 
-/// Whether `current_desktop` runs GNOME Shell, the only desktop where we can
-/// raise a window. Budgie (`Budgie:GNOME`) and GNOME Flashback
-/// (`GNOME-Flashback:GNOME`) name GNOME too, but have a shell of their own that
-/// can't load the extension. It works on both Wayland and X11, so we gate on the
-/// desktop, not the session type. The preflight in scripts/install.sh has the
-/// same test.
-pub fn is_gnome(current_desktop: Option<&str>) -> bool {
+/// Whether `current_desktop` runs GNOME Shell, which needs the extension. Budgie
+/// (`Budgie:GNOME`) and GNOME Flashback (`GNOME-Flashback:GNOME`) name GNOME too,
+/// but have a shell of their own that can't load the extension. It works on both
+/// Wayland and X11, so we gate on the desktop, not the session type.
+fn is_gnome(current_desktop: Option<&str>) -> bool {
     current_desktop.is_some_and(|d| {
         let d = d.to_ascii_lowercase();
         d.contains("gnome") && !d.contains("budgie") && !d.contains("gnome-flashback")
     })
 }
 
-/// What to tell the user when `is_gnome(current_desktop)` is false.
-pub fn needs_gnome(current_desktop: Option<&str>) -> String {
-    let found = match current_desktop {
-        Some(d) if !d.is_empty() => format!("is \"{d}\""),
-        _ => "isn't set".to_string(),
-    };
-    format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
+/// What raises a window on this desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Our extension in GNOME Shell.
+    GnomeShell,
+    Sway,
+    /// KDE Plasma on Wayland.
+    KWin,
+    /// The window manager of any other desktop on X11.
+    X11,
+}
+
+impl Backend {
+    /// The one to use here. Without any, what is missing for auto-focus.
+    pub fn detect() -> Result<Self, String> {
+        Self::pick(|name| std::env::var(name).ok().filter(|v| !v.is_empty()))
+    }
+
+    /// `detect` in an environment where `get` returns the variables that are set.
+    /// The preflight in scripts/install.sh has the same tests.
+    fn pick(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let desktop = get("XDG_CURRENT_DESKTOP");
+        let is_kde = |d: &str| d.split(':').any(|name| name.eq_ignore_ascii_case("KDE"));
+        if is_gnome(desktop.as_deref()) {
+            Ok(Self::GnomeShell)
+        // Sway doesn't set XDG_CURRENT_DESKTOP.
+        } else if get(sway::SOCKET).is_some() {
+            Ok(Self::Sway)
+        // Before DISPLAY, which is there on Wayland too, for older programs. Only
+        // their windows can be seen through it.
+        } else if get("WAYLAND_DISPLAY").is_some() {
+            if desktop.as_deref().is_some_and(is_kde) {
+                return Ok(Self::KWin);
+            }
+            let found = desktop.map_or_else(|| "isn't set".into(), |d| format!("is \"{d}\""));
+            Err(format!(
+                "on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP {found}"
+            ))
+        } else if get("DISPLAY").is_some() {
+            Ok(Self::X11)
+        } else {
+            Err("it needs a desktop, and neither WAYLAND_DISPLAY nor DISPLAY is set".into())
+        }
+    }
+
+    fn focuser(self) -> Box<dyn Focuser> {
+        match self {
+            Self::GnomeShell => Box::new(GnomeShellFocuser),
+            Self::Sway => Box::new(WindowFocuser::<Sway>::new()),
+            Self::KWin => Box::new(WindowFocuser::<KWin>::new()),
+            Self::X11 => Box::new(WindowFocuser::<X11>::new()),
+        }
+    }
 }
 
 /// 4.3b: suppress the banner+sound when the target window is already focused —
@@ -135,15 +186,12 @@ fn may_execute(path: &Path) -> bool {
         .is_ok_and(|p| unsafe { access(p.as_ptr(), X_OK) } == 0)
 }
 
-/// Pick a backend from the environment. GNOME desktop → the Shell-extension
-/// backend; anything else → `NoopFocuser` (so the binary never even attempts a
-/// D-Bus call into the void). X11 desktops other than GNOME are Phase 5.
+/// The backend for this desktop, or else `NoopFocuser`, so that we never even
+/// attempt a call into the void.
 pub fn detect_focuser() -> Box<dyn Focuser> {
-    let desktop = current_desktop();
-    if is_gnome(desktop.as_deref()) {
-        Box::new(crate::dbus::GnomeShellFocuser)
-    } else {
-        Box::new(NoopFocuser(needs_gnome(desktop.as_deref())))
+    match Backend::detect() {
+        Ok(backend) => backend.focuser(),
+        Err(missing) => Box::new(NoopFocuser(missing)),
     }
 }
 
@@ -195,19 +243,44 @@ mod tests {
         }
     }
 
+    /// The backend with these environment variables.
+    fn pick(env: &[(&str, &str)]) -> Result<Backend, String> {
+        Backend::pick(|name| {
+            let (_, value) = env.iter().find(|(set, _)| *set == name)?;
+            Some((*value).to_string())
+        })
+    }
+
     #[test]
-    fn another_desktop_is_the_reason_to_give() {
-        for (desktop, found) in [
-            (Some("KDE"), "is \"KDE\""),
-            (Some("XFCE"), "is \"XFCE\""),
-            (None, "isn't set"),
-            (Some(""), "isn't set"),
-        ] {
-            assert_eq!(
-                needs_gnome(desktop),
-                format!("it needs GNOME Shell, and XDG_CURRENT_DESKTOP {found}")
-            );
+    fn each_desktop_has_its_backend() {
+        const WAYLAND: (&str, &str) = ("WAYLAND_DISPLAY", "wayland-0");
+        const X: (&str, &str) = ("DISPLAY", ":0");
+        const DESKTOP: &str = "XDG_CURRENT_DESKTOP";
+        // The extension works on Wayland and X11.
+        for display in [WAYLAND, X] {
+            let env = [(DESKTOP, "ubuntu:GNOME"), display];
+            assert_eq!(pick(&env), Ok(Backend::GnomeShell));
         }
+        for desktop in ["XFCE", "KDE", "Budgie:GNOME", "GNOME-Flashback:GNOME", "i3"] {
+            assert_eq!(pick(&[(DESKTOP, desktop), X]), Ok(Backend::X11));
+        }
+        assert_eq!(pick(&[X]), Ok(Backend::X11));
+        // Wayland desktops have a DISPLAY too.
+        let sway = [("SWAYSOCK", "/run/sway.sock"), WAYLAND, X];
+        assert_eq!(pick(&sway), Ok(Backend::Sway));
+        assert_eq!(pick(&[(DESKTOP, "KDE"), WAYLAND, X]), Ok(Backend::KWin));
+    }
+
+    #[test]
+    fn without_a_backend_it_says_what_is_missing() {
+        const NEEDS: &str =
+            "on Wayland it needs GNOME, KDE Plasma or Sway, and XDG_CURRENT_DESKTOP ";
+        let wayland = [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")];
+        assert_eq!(pick(&wayland), Err(format!("{NEEDS}isn't set")));
+        let hyprland = [("XDG_CURRENT_DESKTOP", "Hyprland"), wayland[0], wayland[1]];
+        assert_eq!(pick(&hyprland), Err(format!("{NEEDS}is \"Hyprland\"")));
+        let no_desktop = pick(&[("XDG_CURRENT_DESKTOP", "KDE")]).unwrap_err();
+        assert!(no_desktop.contains("neither"), "{no_desktop}");
     }
 
     #[test]
@@ -249,7 +322,7 @@ mod tests {
         for o in [
             FocusOutcome::Raised,
             FocusOutcome::NotFound,
-            FocusOutcome::Unavailable,
+            FocusOutcome::Unavailable("Sway"),
             FocusOutcome::NotAsked("no GNOME".into()),
         ] {
             assert!(!focus_suppresses_notify(&o, false));
