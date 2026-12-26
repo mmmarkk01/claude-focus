@@ -2,7 +2,11 @@
 name = "claude-focus"
 version = "0.5.0"
 edition = "2021"
+description = "Focuses your terminal and alerts you when Claude Code needs your attention (GNOME on Linux)"
+repository = "https://github.com/mmmarkk01/claude-focus"
 license = "MIT"
+keywords = ["claude", "claude-code", "notifications", "gnome", "terminal"]
+categories = ["command-line-utilities"]
 # What zbus needs.
 rust-version = "1.89"
 
@@ -22,6 +26,10 @@ zbus = { version = "6.8", default-features = false, features = ["default-rt", "p
 [profile.release]
 # Smaller release binaries; nothing here needs debug symbols in production.
 strip = true
+lto = true
+codegen-units = 1
+# No `panic = "abort"`, which would save another 12%: when a thread that asks the
+# extension panics, the alert must still come (see `Pending` in src/dbus.rs).
 
 [lints.clippy]
 # These panic when the reader is gone; use `outln!` and `errln!` (src/output.rs).

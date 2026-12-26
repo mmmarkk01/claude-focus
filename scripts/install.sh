@@ -42,18 +42,19 @@ do_bin() {
 }
 
 # Files GNOME Shell itself loads: a change needs a log-out/in on Wayland, except
-# a new version in metadata.json that only comes with a settings window change.
+# a new version in metadata.json that only comes with a settings window change,
+# and a new version-name.
 SHELL_FILES=(metadata.json extension.js cli.js cliOutput.js highlight.js waitingMenu.js windowMatch.js claude-focus-symbolic.svg stylesheet.css)
 # Loaded by the separate preferences process: reopening the window is enough.
 PREFS_FILES=(prefs.js)
 
-# Whether two metadata.json files are the same apart from the version number.
-# A layout this doesn't recognise, or a file it can't read, counts as a
-# difference, which asks for a log-out.
-same_but_version() {
-    local version_line='^[[:space:]]*"version"[[:space:]]*:[[:space:]]*[0-9]+[[:space:]]*,?[[:space:]]*$'
+# Whether two metadata.json files ($2 and $3) are the same apart from the fields
+# that the regex $1 matches. A layout this doesn't recognise, or a file it can't
+# read, counts as a difference, which asks for a log-out.
+same_but() {
+    local line="^[[:space:]]*\"($1)\"[[:space:]]*:[[:space:]]*([0-9]+|\"[^\"]*\")[[:space:]]*,?[[:space:]]*\$"
     local new old
-    new="$(grep -vE "$version_line" "$1")" && old="$(grep -vE "$version_line" "$2")" && [ "$new" = "$old" ]
+    new="$(grep -vE "$line" "$2")" && old="$(grep -vE "$line" "$3")" && [ "$new" = "$old" ]
 }
 
 do_ext() {
@@ -64,7 +65,12 @@ do_ext() {
         if [ ! -f "$EXT_DIR/$f" ]; then
             shell_changed=1
         elif ! cmp -s "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
-            if [ "$f" = metadata.json ] && same_but_version "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+            if [ "$f" != metadata.json ]; then
+                shell_changed=1
+            # Every release has a new version-name, also without a change here.
+            elif same_but version-name "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
+                :
+            elif same_but 'version|version-name' "$PROJECT_DIR/extension/$f" "$EXT_DIR/$f"; then
                 version_changed=1
             else
                 shell_changed=1
