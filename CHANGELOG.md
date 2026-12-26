@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.6.0](https://github.com/mmmarkk01/claude-focus/compare/v0.5.0...v0.6.0) (2026-12-26)
+
+
+### Features
+
+* add `doctor --json`, and exit with 1 when a check fails ([#161](https://github.com/mmmarkk01/claude-focus/issues/161)) ([3b911d5](https://github.com/mmmarkk01/claude-focus/commit/3b911d58171c101978689cd4110852dcd1d30924))
+* auto-focus on GNOME with X11 without the extension ([#159](https://github.com/mmmarkk01/claude-focus/issues/159)) ([cd5f985](https://github.com/mmmarkk01/claude-focus/commit/cd5f9853398b014806f0c2fda7addcc9bc113e0e))
+* auto-focus on KDE Plasma, Sway and X11 ([#155](https://github.com/mmmarkk01/claude-focus/issues/155)) ([8670e75](https://github.com/mmmarkk01/claude-focus/commit/8670e753b4187aa8ac96da4f62523b325480b5d7)), refs [#17](https://github.com/mmmarkk01/claude-focus/issues/17)
+* flash the border on KDE Plasma, Sway and X11 too ([#157](https://github.com/mmmarkk01/claude-focus/issues/157)) ([2b19e9d](https://github.com/mmmarkk01/claude-focus/commit/2b19e9dedc9ce105a178f2d133e46f21e3d9df90)), refs [#153](https://github.com/mmmarkk01/claude-focus/issues/153)
+* install with apt or dnf, and set up with claude-focus setup ([#167](https://github.com/mmmarkk01/claude-focus/issues/167)) ([181036f](https://github.com/mmmarkk01/claude-focus/commit/181036fac2c338c3ec12e9a14815fbdb9cc61848))
+* keep a debug log of what alerts do ([#136](https://github.com/mmmarkk01/claude-focus/issues/136)) ([c2d4e00](https://github.com/mmmarkk01/claude-focus/commit/c2d4e00b458b2fbeadf6ddfacd07d93171702379))
+* only show a banner for alerts right after another one ([#146](https://github.com/mmmarkk01/claude-focus/issues/146)) ([0d4d109](https://github.com/mmmarkk01/claude-focus/commit/0d4d109c76b0d766aaac6edd67ae04f7fa1da666)), refs [#18](https://github.com/mmmarkk01/claude-focus/issues/18)
+* recognize more terminals, and let users add their own ([#164](https://github.com/mmmarkk01/claude-focus/issues/164)) ([457b094](https://github.com/mmmarkk01/claude-focus/commit/457b094ccbe4bdfe9b56159860ad1d1eec7e38dd))
+* set the color and width of the border ([#158](https://github.com/mmmarkk01/claude-focus/issues/158)) ([0667919](https://github.com/mmmarkk01/claude-focus/commit/0667919efaaa3e9b96880d319a33bf9e11791fdd)), refs [#20](https://github.com/mmmarkk01/claude-focus/issues/20)
+* settings per notification type ([#152](https://github.com/mmmarkk01/claude-focus/issues/152)) ([0d36c93](https://github.com/mmmarkk01/claude-focus/commit/0d36c9342c50961b620fec997f556f48cfaf620a))
+
+
+### Bug Fixes
+
+* check settings that were edited by hand ([#162](https://github.com/mmmarkk01/claude-focus/issues/162)) ([c97fe93](https://github.com/mmmarkk01/claude-focus/commit/c97fe93738a2dfc6bfb35bad22bbd932f124a26e))
+* **doctor:** only check what alerts use in this mode and on this desktop ([#142](https://github.com/mmmarkk01/claude-focus/issues/142)) ([cd020da](https://github.com/mmmarkk01/claude-focus/commit/cd020daba9c7a58470411bff6890b82fbb57f54a)), refs [#99](https://github.com/mmmarkk01/claude-focus/issues/99)
+* **extension:** focus the terminal when GNOME's overview is open ([#156](https://github.com/mmmarkk01/claude-focus/issues/156)) ([5c5837f](https://github.com/mmmarkk01/claude-focus/commit/5c5837f0ae7727404fce1cba957ae59f942ace08)), refs [#154](https://github.com/mmmarkk01/claude-focus/issues/154)
+* **extension:** say in the settings which alerts each choice is for ([#150](https://github.com/mmmarkk01/claude-focus/issues/150)) ([d0497e9](https://github.com/mmmarkk01/claude-focus/commit/d0497e9aa40c5f504951db9f6880b2e472aeddfe))
+* **extension:** support GNOME Shell 49, 50 and 51 ([#132](https://github.com/mmmarkk01/claude-focus/issues/132)) ([d887834](https://github.com/mmmarkk01/claude-focus/commit/d88783461d8b831b6f1c4a78e660f7c971e859f1)), refs [#47](https://github.com/mmmarkk01/claude-focus/issues/47)
+* **install:** change Claude Code's settings with the binary, not python ([#151](https://github.com/mmmarkk01/claude-focus/issues/151)) ([74890a4](https://github.com/mmmarkk01/claude-focus/commit/74890a4026c26b1e22ab8d2b92240303b6514585)), refs [#26](https://github.com/mmmarkk01/claude-focus/issues/26) [#48](https://github.com/mmmarkk01/claude-focus/issues/48)
+* keep the flashing border on its window ([#131](https://github.com/mmmarkk01/claude-focus/issues/131)) ([0b2e699](https://github.com/mmmarkk01/claude-focus/commit/0b2e6996ec1e9a9d57cbb7804c39c8293d1f16d1))
+* never hold up Claude Code for more than 4 seconds ([#163](https://github.com/mmmarkk01/claude-focus/issues/163)) ([8858f66](https://github.com/mmmarkk01/claude-focus/commit/8858f669ba0ea4868fa1dfd11cc7015f0a89abce))
+* say in the alert when your settings are ignored ([#144](https://github.com/mmmarkk01/claude-focus/issues/144)) ([36679d8](https://github.com/mmmarkk01/claude-focus/commit/36679d86b5219763db9824c99fd0483505247d5a)), refs [#9](https://github.com/mmmarkk01/claude-focus/issues/9)
+* uninstall from custom folders, and keep the title setting ([#166](https://github.com/mmmarkk01/claude-focus/issues/166)) ([a79fbbb](https://github.com/mmmarkk01/claude-focus/commit/a79fbbb257874faa4301d2f830dfbea7e16f9f5c))
+
 ## [0.5.0](https://github.com/mmmarkk01/claude-focus/compare/v0.4.0...v0.5.0) (2026-12-25)
 
 
