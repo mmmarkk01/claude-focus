@@ -147,7 +147,7 @@ fn settings_window_only_update_needs_no_relogin() {
     let f = Fake::new("prefs", "v9.9.9", "9.9.9");
     f.json(&["update", "--force", "--json"]);
     // Make the installed copy an older one that differs only in the settings
-    // window and the version number.
+    // window and the versions.
     let ext = f
         .home()
         .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local");
@@ -157,12 +157,36 @@ fn settings_window_only_update_needs_no_relogin() {
     let version = serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].to_string();
     let older = text.replace(&format!("\"version\": {version}"), "\"version\": 1");
     assert_ne!(older, text);
-    std::fs::write(&meta, older).unwrap();
+    std::fs::write(&meta, with_older_name(&older)).unwrap();
 
     let v = f.json(&["update", "--force", "--json"]);
     assert_eq!(v["updated"], true, "{v}");
     assert_eq!(v["relogin_needed"], false, "{v}");
     assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+}
+
+#[test]
+fn update_without_extension_changes_needs_no_relogin() {
+    let f = Fake::new("name", "v9.9.9", "9.9.9");
+    f.json(&["update", "--force", "--json"]);
+    let meta = f
+        .home()
+        .join(".local/share/gnome-shell/extensions/focus-by-pid@claude.local/metadata.json");
+    let text = std::fs::read_to_string(&meta).unwrap();
+    std::fs::write(&meta, with_older_name(&text)).unwrap();
+
+    let v = f.json(&["update", "--force", "--json"]);
+    assert_eq!(v["updated"], true, "{v}");
+    assert_eq!(v["relogin_needed"], false, "{v}");
+    assert_eq!(std::fs::read_to_string(&meta).unwrap(), text);
+}
+
+/// The text of a `metadata.json`, with the `version-name` of an older release.
+fn with_older_name(metadata: &str) -> String {
+    let name = concat!("\"version-name\": \"", env!("CARGO_PKG_VERSION"), "\"");
+    let older = metadata.replace(name, "\"version-name\": \"0.0.1\"");
+    assert_ne!(older, metadata);
+    older
 }
 
 #[test]

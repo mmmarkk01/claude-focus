@@ -289,7 +289,7 @@ claude-focus doctor
 Already installed and just want your local changes live? The two artifacts update very differently:
 
 - **The binary** (`src/*.rs`) hot-swaps instantly — the Notification hook spawns a fresh process on every event, so a rebuilt binary is used on the very next notification. No restart.
-- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed. A new version number in `metadata.json` doesn't count when it comes with a settings window change and nothing else.
+- **The GNOME extension** (everything in `extension/` but `prefs.js`) needs GNOME Shell to reload it. On **Wayland** that means **log out and back in** (`Alt+F2 → r` is X11-only). The tooling only nags you to log back in when one of these actually changed. A new version number in `metadata.json` doesn't count when it comes with a settings window change and nothing else, and a new `version-name` never does.
 - **The settings window** (`prefs.js`) runs in its own process: just close it, wait a few seconds and reopen it. If the Extensions app is open, close that too, or you get the old window again. `make ext` says so instead of asking for a log-out when only `prefs.js` and the version number changed. Until your next log-in, the window's Version row keeps showing the old number and `claude-focus doctor` still warns that the running extension is older than the installed one: `doctor` compares version numbers and can't see which files changed.
 
 A `Makefile` wraps `scripts/install.sh` with granular targets:
@@ -317,9 +317,11 @@ claude-focus carries **two independent version numbers on purpose** — they use
 | CLI binary | `Cargo.toml` `version` | semver `MAJOR.MINOR.PATCH` (e.g. `0.1.0`) | the released tool — printed by `claude-focus --version` |
 | GNOME extension | `extension/metadata.json` `version` | bare integer (e.g. `1`), **mandated by GNOME**, which rejects non-integer extension versions | the extension revision GNOME Shell has loaded |
 
-**Bump rule:** whenever you change anything under `extension/` (any `.js` file, the stylesheet, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
+`extension/metadata.json` also has a `version-name`, which is the CLI's version again. GNOME's Extensions app shows it instead of the integer. Nothing in claude-focus reads it.
 
-CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest, and a pull-request check fails if a file in `extension/`, `metadata.json` included, changed without the `metadata.json` integer being bumped.
+**Bump rule:** whenever you change anything under `extension/` (any `.js` file, the stylesheet, the icon, or `metadata.json` itself), increment the `metadata.json` integer `version` by one. Only `version-name` doesn't count: [release-please](#releasing) sets it for every release. The crate's semver in `Cargo.toml` is unrelated to the extension integer: [release-please](#releasing) bumps it, so don't edit it by hand.
+
+CI enforces both halves: `tests/version_truth.rs` checks each scheme stays well-formed and that `Cargo.toml` matches release-please's manifest and the `version-name`, and a pull-request check fails if a file in `extension/`, `metadata.json` included, changed without the `metadata.json` integer being bumped.
 
 The settings UI and the binary are separate pieces that can briefly disagree: the binary updates instantly, but GNOME Shell keeps the old extension until you log out. `claude-focus config get --json` reports an `api` number and the UI only drives a binary whose `api` matches its own exactly. If the binary is older, the tile says "Update needed"; if it's newer, "Log out to finish update". Bump `API_VERSION` in `src/config_cmd.rs` (and `REQUIRED_API` in `extension/cliOutput.js`) when that JSON shape or a key's meaning changes incompatibly.
 
@@ -328,7 +330,7 @@ The settings UI and the binary are separate pieces that can briefly disagree: th
 Releases come from `staging`, and [release-please](https://github.com/googleapis/release-please) does the version, changelog and tag.
 
 1. Merge pull requests into `staging`. Their titles decide the next version (see [CONTRIBUTING.md](https://github.com/mmmarkk01/claude-focus/blob/staging/CONTRIBUTING.md)). Leave the title as it is in the merge box: release-please reads the commit, which the title check doesn't see.
-2. release-please opens a pull request titled `chore(staging): release X.Y.Z` and keeps it up to date. It bumps `Cargo.toml`, `Cargo.lock` and `.release-please-manifest.json`, and adds to `CHANGELOG.md`. Types that don't release, such as `docs` and `ci`, don't open one.
+2. release-please opens a pull request titled `chore(staging): release X.Y.Z` and keeps it up to date. It bumps `Cargo.toml`, `Cargo.lock`, `.release-please-manifest.json` and the `version-name` in `extension/metadata.json`, and adds to `CHANGELOG.md`. Types that don't release, such as `docs` and `ci`, don't open one.
 3. On that pull request, click **Approve workflows to run** to start its checks. GitHub asks for this again each time release-please updates it.
 4. Merge it when you want to release. First wait for the Release Please run of your last merge to finish, and check that the pull request lists that change (if its type releases). Merge too early and the change ships under the old version, missing from every changelog. `.github/workflows/release-please.yml` tags `vX.Y.Z` and creates a draft release with the changelog, then calls `.github/workflows/release.yml`, which:
    - checks that the tag matches `Cargo.toml`
@@ -343,7 +345,7 @@ Don't push version tags by hand. To choose the version yourself, such as 1.0.0, 
 
 The release stays a draft until its files are attached, so `claude-focus update` and the install links never see one without them. Don't publish the draft yourself while it builds.
 
-`extension/metadata.json` isn't part of this. Bump it by hand in the pull request that changes the extension (see [Versioning](#versioning)).
+The integer `version` in `extension/metadata.json` isn't part of this. Bump it by hand in the pull request that changes the extension (see [Versioning](#versioning)).
 
 **If a build fails**, the release stays a draft and users keep getting the previous one. Run it again for the same tag:
 

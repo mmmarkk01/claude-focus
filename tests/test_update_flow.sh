@@ -148,6 +148,19 @@ assert_contains     "prefs + version installs the new version" "$(cat "$EXT_DIR/
 set_version 902
 run_install --ext
 assert_contains "version alone says relogin"            "$OUT" "Log out/in to load"
+# Every release has a new version-name, also when nothing in the extension changed.
+set_name() { sed -i -E "s/\"version-name\": \"[^\"]*\"/\"version-name\": \"$1\"/" "$META"; }
+set_name 9.0.1
+run_install --ext
+assert_not_contains "version-name alone skips relogin"  "$OUT" "Log out/in"
+assert_contains     "version-name alone is installed"   "$(cat "$EXT_DIR/metadata.json")" '"version-name": "9.0.1"'
+echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 9021; set_name 9.0.2
+run_install --ext
+assert_contains     "prefs + version + version-name says reopen"   "$OUT" "reopen it"
+assert_not_contains "prefs + version + version-name skips relogin" "$OUT" "Log out/in"
+set_version 9022; set_name 9.0.3
+run_install --ext
+assert_contains "version + version-name says relogin"   "$OUT" "Log out/in to load"
 echo "// ext" >> "$PROJECT_DIR/extension/extension.js"
 echo "// prefs" >> "$PROJECT_DIR/extension/prefs.js"; set_version 903
 run_install --ext
@@ -198,6 +211,15 @@ sed -i -E 's/"version": ([0-9]+)/"version": 999/' "$VB/extension/metadata.json"
 VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
 assert_eq       "metadata.json change with bump passes"   "$VRC" "0"
 assert_contains "metadata.json bump was checked"          "$VOUT" "version bumped"
+# The release pull request sets version-name, which is no change to the extension.
+git -C "$VB" checkout -q -- extension
+sed -i -E 's/"version-name": "[^"]*"/"version-name": "9.9.9"/' "$VB/extension/metadata.json"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "version-name change needs no bump"       "$VRC" "0"
+assert_contains "version-name change is recognised"       "$VOUT" "nothing to enforce"
+echo "// x" >> "$VB/extension/prefs.js"
+VOUT="$(cd "$VB" && bash "$REPO/scripts/check-extension-version.sh" HEAD 2>&1)"; VRC=$?
+assert_eq       "version-name + prefs.js still needs a bump" "$VRC" "1"
 rm -rf "$VB"
 
 echo "== install.sh: malformed settings.json fails loudly, leaves file intact =="
