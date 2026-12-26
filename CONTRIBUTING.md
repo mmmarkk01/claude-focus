@@ -14,6 +14,12 @@ Pull requests are squash-merged, and the title becomes the commit message. [rele
 
 A change that breaks existing use gets a `!` after the type (`feat!: …`). It raises the minor version while we're below 1.0, and the major version after that. A `BREAKING CHANGE:` line in any commit of the branch counts too, because commit messages end up in the squash commit.
 
+## Dependency updates
+
+Dependabot opens pull requests each week for the crates, for the Rust version in `rust-toolchain.toml` and for the GitHub Actions, which are pinned to a commit. Their `build(deps)` and `ci(deps)` titles don't start a release, so the update ships with the next one. If users need it sooner, for example because it fixes a vulnerability, change the title to `fix(deps): …` before merging.
+
+The `cargo audit` check looks for known vulnerabilities in `Cargo.lock`, each week and when a pull request changes that file. To run it yourself: `cargo install cargo-audit --locked`, then `cargo audit`.
+
 ## Before you push
 
 - Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `make check`.

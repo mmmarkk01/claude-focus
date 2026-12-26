@@ -1,0 +1,33 @@
+name: Audit
+
+# Checks the crates in Cargo.lock for known vulnerabilities (rustsec.org). Not
+# part of ci.yml: that also runs for a release, and a vulnerability published
+# that day would then stop the release, which may well be the one with the fix.
+on:
+  pull_request:
+    paths: [Cargo.lock, .github/workflows/audit.yml]
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (rust-toolchain.toml says which)
+        run: rustup toolchain install --no-self-update
+
+      # The newest version on purpose: old ones can't always read new advisories.
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Check for known vulnerabilities
+        run: cargo audit
